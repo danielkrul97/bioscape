@@ -43,6 +43,7 @@ pub struct StdpEncodePreGpu {
     pipeline: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     params_buf: wgpu::Buffer,
+    bg: BindGroupCache,
 }
 
 /// Sprint 166: trace decay + accumulate. Mirror of `Brain::stdp_step`.
@@ -52,6 +53,7 @@ pub struct StdpStepGpu {
     pipeline: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     params_buf: wgpu::Buffer,
+    bg: BindGroupCache,
 }
 
 /// Sprint 167: reward-modulated STDP weight update. Mirror of
@@ -62,6 +64,7 @@ pub struct StdpApplyGpu {
     pipeline: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     params_buf: wgpu::Buffer,
+    bg: BindGroupCache,
 }
 
 impl StdpEncodePreGpu {
@@ -108,10 +111,11 @@ impl StdpEncodePreGpu {
             pipeline,
             bind_group_layout,
             params_buf,
+            bg: BindGroupCache::new(),
         })
     }
 
-    pub fn dispatch(&self, cells_gpu: &CellsGpu, n: usize, tick: u32) {
+    pub fn dispatch(&mut self, cells_gpu: &CellsGpu, n: usize, tick: u32) {
         if n == 0 {
             return;
         }
@@ -122,28 +126,17 @@ impl StdpEncodePreGpu {
         };
         self.queue
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("stdp-encode-pre-bg"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: cells_gpu.last_inputs_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: cells_gpu.neuron_models_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: cells_gpu.pre_spike_times_buffer().as_entire_binding(),
-                },
+        let bind_group = self.bg.get(
+            &self.device,
+            &self.bind_group_layout,
+            "stdp-encode-pre-bg",
+            &[
+                &self.params_buf,
+                cells_gpu.last_inputs_buffer(),
+                cells_gpu.neuron_models_buffer(),
+                cells_gpu.pre_spike_times_buffer(),
             ],
-        });
+        );
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -155,7 +148,7 @@ impl StdpEncodePreGpu {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, bind_group, &[]);
             pass.dispatch_workgroups(((n as u32) + 63) / 64, 1, 1);
         }
         self.queue.submit(Some(encoder.finish()));
@@ -206,10 +199,11 @@ impl StdpStepGpu {
             pipeline,
             bind_group_layout,
             params_buf,
+            bg: BindGroupCache::new(),
         })
     }
 
-    pub fn dispatch(&self, cells_gpu: &CellsGpu, n: usize, tick: u32, tau_ticks: f32) {
+    pub fn dispatch(&mut self, cells_gpu: &CellsGpu, n: usize, tick: u32, tau_ticks: f32) {
         if n == 0 {
             return;
         }
@@ -222,36 +216,19 @@ impl StdpStepGpu {
         };
         self.queue
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("stdp-step-bg"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: cells_gpu.pre_spike_times_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: cells_gpu.post_spike_times_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: cells_gpu.pre_trace_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: cells_gpu.post_trace_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: cells_gpu.neuron_models_buffer().as_entire_binding(),
-                },
+        let bind_group = self.bg.get(
+            &self.device,
+            &self.bind_group_layout,
+            "stdp-step-bg",
+            &[
+                &self.params_buf,
+                cells_gpu.pre_spike_times_buffer(),
+                cells_gpu.post_spike_times_buffer(),
+                cells_gpu.pre_trace_buffer(),
+                cells_gpu.post_trace_buffer(),
+                cells_gpu.neuron_models_buffer(),
             ],
-        });
+        );
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -263,7 +240,7 @@ impl StdpStepGpu {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, bind_group, &[]);
             pass.dispatch_workgroups(((n as u32) + 63) / 64, 1, 1);
         }
         self.queue.submit(Some(encoder.finish()));
@@ -319,10 +296,11 @@ impl StdpApplyGpu {
             pipeline,
             bind_group_layout,
             params_buf,
+            bg: BindGroupCache::new(),
         })
     }
 
-    pub fn dispatch(&self, cells_gpu: &CellsGpu, n: usize, tick: u32, a_plus: f32, a_minus: f32) {
+    pub fn dispatch(&mut self, cells_gpu: &CellsGpu, n: usize, tick: u32, a_plus: f32, a_minus: f32) {
         if n == 0 {
             return;
         }
@@ -334,44 +312,21 @@ impl StdpApplyGpu {
         };
         self.queue
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("stdp-apply-bg"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: cells_gpu.brain_weights_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: cells_gpu.pre_trace_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: cells_gpu.post_trace_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: cells_gpu.pre_spike_times_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: cells_gpu.post_spike_times_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: cells_gpu.rewards_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: cells_gpu.neuron_models_buffer().as_entire_binding(),
-                },
+        let bind_group = self.bg.get(
+            &self.device,
+            &self.bind_group_layout,
+            "stdp-apply-bg",
+            &[
+                &self.params_buf,
+                cells_gpu.brain_weights_buffer(),
+                cells_gpu.pre_trace_buffer(),
+                cells_gpu.post_trace_buffer(),
+                cells_gpu.pre_spike_times_buffer(),
+                cells_gpu.post_spike_times_buffer(),
+                cells_gpu.rewards_buffer(),
+                cells_gpu.neuron_models_buffer(),
             ],
-        });
+        );
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -383,7 +338,7 @@ impl StdpApplyGpu {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, bind_group, &[]);
             pass.dispatch_workgroups(((n as u32) + 63) / 64, 1, 1);
         }
         self.queue.submit(Some(encoder.finish()));

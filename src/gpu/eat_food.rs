@@ -3,7 +3,7 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
-use super::{GpuContext, SpatialHashGpu};
+use super::{BindGroupCache, GpuContext, SpatialHashGpu};
 
 // GPU eat_food candidate selection. Mirror of headless `eat_food` Pass 1:
 // per cell, walk `food_hash` buckets within `EAT_RADIUS × max_axis` and
@@ -71,6 +71,7 @@ pub struct EatFoodGpu {
     out_value_buf: wgpu::Buffer,
     out_food_idx_rb: wgpu::Buffer,
     out_value_rb: wgpu::Buffer,
+    bg: BindGroupCache,
 }
 
 impl EatFoodGpu {
@@ -202,6 +203,7 @@ impl EatFoodGpu {
             out_value_buf,
             out_food_idx_rb,
             out_value_rb,
+            bg: BindGroupCache::new(),
         })
     }
 
@@ -306,72 +308,28 @@ impl EatFoodGpu {
             );
         }
 
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("eat-food-bg"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.cell_positions_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.cell_headings_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.cell_pitches_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: self.cell_body_dims_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: self.cell_carnivore_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: self.cell_max_axes_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: self.food_positions_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: self.food_kinds_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: self.food_age_ticks_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: food_hash.offsets_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 11,
-                    resource: food_hash.sorted_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 12,
-                    resource: self.world_map_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 13,
-                    resource: self.out_food_idx_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 14,
-                    resource: self.out_value_buf.as_entire_binding(),
-                },
+        let bind_group = self.bg.get(
+            &self.device,
+            &self.bind_group_layout,
+            "eat-food-bg",
+            &[
+                &self.params_buf,
+                &self.cell_positions_buf,
+                &self.cell_headings_buf,
+                &self.cell_pitches_buf,
+                &self.cell_body_dims_buf,
+                &self.cell_carnivore_buf,
+                &self.cell_max_axes_buf,
+                &self.food_positions_buf,
+                &self.food_kinds_buf,
+                &self.food_age_ticks_buf,
+                food_hash.offsets_buffer(),
+                food_hash.sorted_buffer(),
+                &self.world_map_buf,
+                &self.out_food_idx_buf,
+                &self.out_value_buf,
             ],
-        });
+        );
 
         let mut encoder = self
             .device
@@ -384,7 +342,7 @@ impl EatFoodGpu {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, bind_group, &[]);
             let workgroups = ((n_cells as u32) + 63) / 64;
             pass.dispatch_workgroups(workgroups, 1, 1);
         }

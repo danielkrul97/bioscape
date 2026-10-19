@@ -612,6 +612,7 @@ impl CellsGpu {
     pub fn download_full_batch_into(
         &self,
         n: usize,
+        with_inputs: bool,
         inputs_out: &mut Vec<[f32; BRAIN_INPUTS]>,
         hidden_out: &mut Vec<[f32; BRAIN_HIDDEN]>,
         outputs_out: &mut Vec<[f32; BRAIN_OUTPUTS]>,
@@ -641,10 +642,11 @@ impl CellsGpu {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("cells-download-full"),
             });
-        self.download_full_copy_into(&mut encoder, n);
+        self.download_full_copy_into(&mut encoder, n, with_inputs);
         self.queue.submit(Some(encoder.finish()));
         self.download_full_read_into(
             n,
+            with_inputs,
             inputs_out,
             hidden_out,
             outputs_out,
@@ -658,7 +660,12 @@ impl CellsGpu {
         );
     }
 
-    pub fn download_full_copy_into(&self, encoder: &mut wgpu::CommandEncoder, n: usize) {
+    pub fn download_full_copy_into(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        n: usize,
+        with_inputs: bool,
+    ) {
         if n == 0 {
             return;
         }
@@ -673,7 +680,9 @@ impl CellsGpu {
         let age_bytes = (n * 4) as u64;
         let cd_bytes = (n * 4) as u64;
         let e_bytes = (n * 4) as u64;
-        encoder.copy_buffer_to_buffer(&self.last_inputs_buf, 0, &self.last_inputs_rb, 0, i_bytes);
+        if with_inputs {
+            encoder.copy_buffer_to_buffer(&self.last_inputs_buf, 0, &self.last_inputs_rb, 0, i_bytes);
+        }
         encoder.copy_buffer_to_buffer(&self.last_hidden_buf, 0, &self.last_hidden_rb, 0, h_bytes);
         encoder.copy_buffer_to_buffer(&self.last_outputs_buf, 0, &self.last_outputs_rb, 0, o_bytes);
         encoder.copy_buffer_to_buffer(&self.velocities_buf, 0, &self.velocities_rb, 0, v_bytes);
@@ -703,6 +712,7 @@ impl CellsGpu {
     pub fn download_full_read_into(
         &self,
         n: usize,
+        with_inputs: bool,
         inputs_out: &mut Vec<[f32; BRAIN_INPUTS]>,
         hidden_out: &mut Vec<[f32; BRAIN_HIDDEN]>,
         outputs_out: &mut Vec<[f32; BRAIN_OUTPUTS]>,
@@ -714,7 +724,9 @@ impl CellsGpu {
         cooldowns_out: &mut Vec<u32>,
         energies_out: &mut Vec<f32>,
     ) {
-        inputs_out.clear();
+        if with_inputs {
+            inputs_out.clear();
+        }
         hidden_out.clear();
         outputs_out.clear();
         velocities_out.clear();
@@ -739,6 +751,9 @@ impl CellsGpu {
         let cd_bytes = (n * 4) as u64;
         let e_bytes = (n * 4) as u64;
         let i_s = self.last_inputs_rb.slice(0..i_bytes);
+        if with_inputs {
+            i_s.map_async(wgpu::MapMode::Read, |_| {});
+        }
         let h_s = self.last_hidden_rb.slice(0..h_bytes);
         let o_s = self.last_outputs_rb.slice(0..o_bytes);
         let v_s = self.velocities_rb.slice(0..v_bytes);
@@ -748,15 +763,20 @@ impl CellsGpu {
         let age_s = self.age_rb.slice(0..age_bytes);
         let cd_s = self.cooldown_rb.slice(0..cd_bytes);
         let e_s = self.energy_rb.slice(0..e_bytes);
-        for s in [
-            &i_s, &h_s, &o_s, &v_s, &a_s, &p_s, &pos_s, &age_s, &cd_s, &e_s,
-        ] {
+        for s in [&h_s, &o_s, &v_s, &a_s, &p_s, &pos_s, &age_s, &cd_s, &e_s] {
             s.map_async(wgpu::MapMode::Read, |_| {});
         }
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
-        let i_data = i_s.get_mapped_range();
+        if with_inputs {
+            let i_data = i_s.get_mapped_range();
+            let i_f: &[f32] = bytemuck::cast_slice(&i_data);
+            let inputs_chunks: &[[f32; BRAIN_INPUTS]] = bytemuck::cast_slice(i_f);
+            inputs_out.extend_from_slice(&inputs_chunks[..n]);
+            drop(i_data);
+            self.last_inputs_rb.unmap();
+        }
         let h_data = h_s.get_mapped_range();
         let o_data = o_s.get_mapped_range();
         let v_data = v_s.get_mapped_range();
@@ -766,7 +786,6 @@ impl CellsGpu {
         let age_data = age_s.get_mapped_range();
         let cd_data = cd_s.get_mapped_range();
         let e_data = e_s.get_mapped_range();
-        let i_f: &[f32] = bytemuck::cast_slice(&i_data);
         let h_f: &[f32] = bytemuck::cast_slice(&h_data);
         let o_f: &[f32] = bytemuck::cast_slice(&o_data);
         let v_f: &[f32] = bytemuck::cast_slice(&v_data);
@@ -778,8 +797,6 @@ impl CellsGpu {
         let e_f: &[f32] = bytemuck::cast_slice(&e_data);
         // Reinterpret flat readback slices as arrays of fixed-size chunks; one
         // memcpy per output Vec instead of per-element pushes.
-        let inputs_chunks: &[[f32; BRAIN_INPUTS]] = bytemuck::cast_slice(i_f);
-        inputs_out.extend_from_slice(&inputs_chunks[..n]);
         let hidden_chunks: &[[f32; BRAIN_HIDDEN]] = bytemuck::cast_slice(h_f);
         hidden_out.extend_from_slice(&hidden_chunks[..n]);
         let outputs_chunks: &[[f32; BRAIN_OUTPUTS]] = bytemuck::cast_slice(o_f);
@@ -793,7 +810,6 @@ impl CellsGpu {
         ages_out.extend_from_slice(&age_u[..n]);
         cooldowns_out.extend_from_slice(&cd_u[..n]);
         energies_out.extend_from_slice(&e_f[..n]);
-        drop(i_data);
         drop(h_data);
         drop(o_data);
         drop(v_data);
@@ -803,7 +819,6 @@ impl CellsGpu {
         drop(age_data);
         drop(cd_data);
         drop(e_data);
-        self.last_inputs_rb.unmap();
         self.last_hidden_rb.unmap();
         self.last_outputs_rb.unmap();
         self.velocities_rb.unmap();
@@ -813,6 +828,36 @@ impl CellsGpu {
         self.age_rb.unmap();
         self.cooldown_rb.unmap();
         self.energy_rb.unmap();
+    }
+
+    /// Standalone `last_inputs` readback (one blocking poll). Used by headless
+    /// once per generation instead of the per-tick batch copy.
+    pub fn download_last_inputs_into(&self, n: usize, inputs_out: &mut Vec<[f32; BRAIN_INPUTS]>) {
+        inputs_out.clear();
+        if n == 0 {
+            return;
+        }
+        assert!(n <= self.capacity);
+        let i_bytes = (n * BRAIN_INPUTS * 4) as u64;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("cells-download-inputs"),
+            });
+        encoder.copy_buffer_to_buffer(&self.last_inputs_buf, 0, &self.last_inputs_rb, 0, i_bytes);
+        self.queue.submit(Some(encoder.finish()));
+        let i_s = self.last_inputs_rb.slice(0..i_bytes);
+        i_s.map_async(wgpu::MapMode::Read, |_| {});
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        {
+            let i_data = i_s.get_mapped_range();
+            let i_f: &[f32] = bytemuck::cast_slice(&i_data);
+            let chunks: &[[f32; BRAIN_INPUTS]] = bytemuck::cast_slice(i_f);
+            inputs_out.extend_from_slice(&chunks[..n]);
+        }
+        self.last_inputs_rb.unmap();
     }
 
     /// `turn_rate` is a per-cell genome constant — uploaded once at sim

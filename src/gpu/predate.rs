@@ -122,6 +122,7 @@ pub struct PredateGpu {
     victim_attacker_count_rb: wgpu::Buffer,
     victim_attackers_rb: wgpu::Buffer,
     pos_packed: Vec<f32>,
+    bg: BindGroupCache,
 }
 
 impl PredateGpu {
@@ -303,6 +304,7 @@ impl PredateGpu {
             victim_attacker_count_rb,
             victim_attackers_rb,
             pos_packed: Vec::new(),
+            bg: BindGroupCache::new(),
         })
     }
 
@@ -362,25 +364,6 @@ impl PredateGpu {
             self.pos_packed.extend_from_slice(p);
         }
 
-        // Reset herd_counts + energy_delta + damage_delta na 0 (atomic add must
-        // start from clean slate per dispatch).
-        let zero_bytes = vec![0u8; (n * 4) as usize];
-        self.queue.write_buffer(&self.herd_buf, 0, &zero_bytes);
-        self.queue
-            .write_buffer(&self.energy_gain_buf, 0, &zero_bytes);
-        self.queue
-            .write_buffer(&self.damage_delta_buf, 0, &zero_bytes);
-        // Sprint 186: per-attacker / per-victim diagnostics zero-init.
-        self.queue
-            .write_buffer(&self.attacker_event_count_buf, 0, &zero_bytes);
-        self.queue
-            .write_buffer(&self.attacker_gain_sum_buf, 0, &zero_bytes);
-        self.queue
-            .write_buffer(&self.victim_attacker_count_buf, 0, &zero_bytes);
-        let victim_attackers_zero = vec![0u8; n * MAX_ATTACKERS_PER_VICTIM * 4];
-        self.queue
-            .write_buffer(&self.victim_attackers_buf, 0, &victim_attackers_zero);
-
         self.queue
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
         self.queue
@@ -421,110 +404,55 @@ impl PredateGpu {
         self.queue
             .write_buffer(&self.lineage_ids_buf, 0, bytemuck::cast_slice(lineage_ids));
 
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("predate-bg"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.pos_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.eff_radii_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.headings_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: self.spikes_packed_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: self.attack_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: cell_hash.offsets_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: cell_hash.sorted_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: self.herd_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: self.energy_gain_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: self.damage_delta_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 11,
-                    resource: self.spike_counts_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 12,
-                    resource: self.pitches_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 13,
-                    resource: self.attacker_event_count_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 14,
-                    resource: self.attacker_gain_sum_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: self.victim_attacker_count_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: self.victim_attackers_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 17,
-                    resource: self.bucket_min_radius_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 18,
-                    resource: self.attack_gates_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 19,
-                    resource: self.predation_size_ratios_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 20,
-                    resource: self.defense_pool_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 21,
-                    resource: bond_partner_idx_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 22,
-                    resource: self.lineage_ids_buf.as_entire_binding(),
-                },
+        let bind_group = self.bg.get(
+            &self.device,
+            &self.bind_group_layout,
+            "predate-bg",
+            &[
+                &self.params_buf,
+                &self.pos_buf,
+                &self.eff_radii_buf,
+                &self.headings_buf,
+                &self.spikes_packed_buf,
+                &self.attack_buf,
+                cell_hash.offsets_buffer(),
+                cell_hash.sorted_buffer(),
+                &self.herd_buf,
+                &self.energy_gain_buf,
+                &self.damage_delta_buf,
+                &self.spike_counts_buf,
+                &self.pitches_buf,
+                &self.attacker_event_count_buf,
+                &self.attacker_gain_sum_buf,
+                &self.victim_attacker_count_buf,
+                &self.victim_attackers_buf,
+                &self.bucket_min_radius_buf,
+                &self.attack_gates_buf,
+                &self.predation_size_ratios_buf,
+                &self.defense_pool_buf,
+                bond_partner_idx_buf,
+                &self.lineage_ids_buf,
             ],
-        });
+        );
 
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("predate-encoder"),
             });
+        // Atomic accumulators and diagnostics start from zero each dispatch.
+        let zero_len = Some((n * 4) as u64);
+        encoder.clear_buffer(&self.herd_buf, 0, zero_len);
+        encoder.clear_buffer(&self.energy_gain_buf, 0, zero_len);
+        encoder.clear_buffer(&self.damage_delta_buf, 0, zero_len);
+        encoder.clear_buffer(&self.attacker_event_count_buf, 0, zero_len);
+        encoder.clear_buffer(&self.attacker_gain_sum_buf, 0, zero_len);
+        encoder.clear_buffer(&self.victim_attacker_count_buf, 0, zero_len);
+        encoder.clear_buffer(
+            &self.victim_attackers_buf,
+            0,
+            Some((n * MAX_ATTACKERS_PER_VICTIM * 4) as u64),
+        );
         let workgroups = ((n as u32) + 63) / 64;
         // NUM_BUCKETS = 8192 → 128 workgroups of 64 threads each.
         const NUM_BUCKETS_WG: u32 = 8192 / 64;
@@ -534,7 +462,7 @@ impl PredateGpu {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline_bucket_min);
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, bind_group, &[]);
             pass.dispatch_workgroups(NUM_BUCKETS_WG, 1, 1);
         }
         {
@@ -543,7 +471,7 @@ impl PredateGpu {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline_herd);
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, bind_group, &[]);
             pass.dispatch_workgroups(workgroups, 1, 1);
         }
         {
@@ -552,7 +480,7 @@ impl PredateGpu {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline_attack);
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, bind_group, &[]);
             pass.dispatch_workgroups(workgroups, 1, 1);
         }
         let bytes = (n as u64) * 4;

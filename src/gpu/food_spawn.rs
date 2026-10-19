@@ -64,12 +64,18 @@ pub struct FoodSpawnGpu {
     valid_mask_buf: wgpu::Buffer,
     candidates_rb: wgpu::Buffer,
     valid_mask_rb: wgpu::Buffer,
+    cell_capacity: usize,
+    cell_positions_buf: wgpu::Buffer,
+    cell_max_axes_buf: wgpu::Buffer,
+    pos_packed: Vec<f32>,
+    bg: BindGroupCache,
 }
 
 impl FoodSpawnGpu {
     pub fn with_context(
         ctx: &GpuContext,
         capacity: usize,
+        cell_capacity: usize,
         world_map_size: u64,
         obstacle_mask_size: u64,
     ) -> Result<Self, String> {
@@ -77,6 +83,7 @@ impl FoodSpawnGpu {
             Arc::clone(&ctx.device),
             Arc::clone(&ctx.queue),
             capacity,
+            cell_capacity,
             world_map_size,
             obstacle_mask_size,
         )
@@ -84,6 +91,7 @@ impl FoodSpawnGpu {
 
     pub fn new(
         capacity: usize,
+        cell_capacity: usize,
         world_map_size: u64,
         obstacle_mask_size: u64,
     ) -> Result<Self, String> {
@@ -92,6 +100,7 @@ impl FoodSpawnGpu {
             ctx.device,
             ctx.queue,
             capacity,
+            cell_capacity,
             world_map_size,
             obstacle_mask_size,
         )
@@ -101,10 +110,12 @@ impl FoodSpawnGpu {
         device: Arc<wgpu::Device>,
         queue: Arc<wgpu::Queue>,
         capacity: usize,
+        cell_capacity: usize,
         world_map_size: u64,
         obstacle_mask_size: u64,
     ) -> Result<Self, String> {
         assert!(capacity > 0, "food_spawn capacity must be > 0");
+        assert!(cell_capacity > 0, "food_spawn cell capacity must be > 0");
         assert!(world_map_size > 0, "world_map_size must be > 0");
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("food-spawn"),
@@ -182,6 +193,9 @@ impl FoodSpawnGpu {
         let valid_mask_buf = mk("food-spawn-valid-mask", k * 4, stor_dst_src);
         let candidates_rb = mk("food-spawn-candidates-rb", k * 3 * f, read);
         let valid_mask_rb = mk("food-spawn-valid-mask-rb", k * 4, read);
+        let nc = cell_capacity as u64;
+        let cell_positions_buf = mk("food-spawn-cell-positions", nc * 3 * f, stor_dst);
+        let cell_max_axes_buf = mk("food-spawn-cell-max-axes", nc * f, stor_dst);
 
         Ok(Self {
             device,
@@ -197,6 +211,11 @@ impl FoodSpawnGpu {
             valid_mask_buf,
             candidates_rb,
             valid_mask_rb,
+            cell_capacity,
+            cell_positions_buf,
+            cell_max_axes_buf,
+            pos_packed: Vec::new(),
+            bg: BindGroupCache::new(),
         })
     }
 
@@ -259,78 +278,43 @@ impl FoodSpawnGpu {
         self.queue
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
 
-        // Per-tick read-only inputs. cell_positions/max_axes are CPU-side
-        // because the spawn dispatch runs before the rest of the GPU
-        // pipeline this tick — caller hasn't refreshed the persistent
-        // cells.position buffer at this point.
-        let mut pos_packed: Vec<f32> = Vec::with_capacity(n_cells * 3);
+        assert!(n_cells <= self.cell_capacity, "food-spawn cell overflow");
+        self.pos_packed.clear();
+        self.pos_packed.reserve(n_cells * 3);
         for p in cell_positions {
-            pos_packed.extend_from_slice(p);
+            self.pos_packed.extend_from_slice(p);
         }
-        // We reuse the candidates / valid_mask buffers as read-write
-        // outputs, so they don't need clearing — every thread unconditionally
-        // writes to its slot.
-        let cell_positions_buf =
-            self.device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("food-spawn-cell-positions-tick"),
-                    contents: bytemuck::cast_slice(&pos_packed),
-                    usage: wgpu::BufferUsages::STORAGE,
-                });
-        let cell_max_axes_buf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("food-spawn-cell-max-axes-tick"),
-                contents: bytemuck::cast_slice(cell_max_axes),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("food-spawn-bg"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.xoshiro_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.world_map_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.obstacle_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: cell_positions_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: cell_max_axes_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: cell_hash.offsets_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: cell_hash.sorted_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: self.candidates_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: self.valid_mask_buf.as_entire_binding(),
-                },
+        if n_cells > 0 {
+            self.queue.write_buffer(
+                &self.cell_positions_buf,
+                0,
+                bytemuck::cast_slice(&self.pos_packed),
+            );
+            self.queue.write_buffer(
+                &self.cell_max_axes_buf,
+                0,
+                bytemuck::cast_slice(cell_max_axes),
+            );
+        }
+        // candidates / valid_mask are fully overwritten by every thread, so
+        // they need no clearing between dispatches.
+        let bind_group = self.bg.get(
+            &self.device,
+            &self.bind_group_layout,
+            "food-spawn-bg",
+            &[
+                &self.params_buf,
+                &self.xoshiro_buf,
+                &self.world_map_buf,
+                &self.obstacle_buf,
+                &self.cell_positions_buf,
+                &self.cell_max_axes_buf,
+                cell_hash.offsets_buffer(),
+                cell_hash.sorted_buffer(),
+                &self.candidates_buf,
+                &self.valid_mask_buf,
             ],
-        });
+        );
 
         let mut encoder = self
             .device
@@ -343,7 +327,7 @@ impl FoodSpawnGpu {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, bind_group, &[]);
             let workgroups = ((num_attempts as u32) + 63) / 64;
             pass.dispatch_workgroups(workgroups, 1, 1);
         }

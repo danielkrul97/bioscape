@@ -82,6 +82,7 @@ pub struct SensorGatherGpu {
     pos_packed: Vec<f32>,
     food_packed: Vec<f32>,
     epoch: u64,
+    bg: BindGroupCache,
 }
 
 impl SensorGatherGpu {
@@ -220,6 +221,7 @@ impl SensorGatherGpu {
             pos_packed: Vec::new(),
             food_packed: Vec::new(),
             epoch: 0,
+            bg: BindGroupCache::new(),
         })
     }
 
@@ -374,95 +376,39 @@ impl SensorGatherGpu {
         self.queue
             .write_buffer(&self.pitches_buf, 0, bytemuck::cast_slice(pitches));
 
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sensor-bg"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.positions_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.eff_radii_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.vision_radii_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: self.food_positions_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: cell_hash.offsets_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: cell_hash.sorted_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: food_hash.offsets_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: food_hash.sorted_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: smell.current_grid_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: pheromone.current_grid_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 11,
-                    resource: self.output_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 12,
-                    resource: vibration.current_grid_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 13,
-                    resource: self.maze_mask_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 14,
-                    resource: self.headings_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: self.pitches_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: pheromone_ch1.current_grid_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 17,
-                    resource: pheromone_ch2.current_grid_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 18,
-                    resource: whisker_state.as_entire_binding(),
-                },
+        let bind_group = self.bg.get(
+            &self.device,
+            &self.bind_group_layout,
+            "sensor-bg",
+            &[
+                &self.params_buf,
+                &self.positions_buf,
+                &self.eff_radii_buf,
+                &self.vision_radii_buf,
+                &self.food_positions_buf,
+                cell_hash.offsets_buffer(),
+                cell_hash.sorted_buffer(),
+                food_hash.offsets_buffer(),
+                food_hash.sorted_buffer(),
+                smell.current_grid_buffer(),
+                pheromone.current_grid_buffer(),
+                &self.output_buf,
+                vibration.current_grid_buffer(),
+                &self.maze_mask_buf,
+                &self.headings_buf,
+                &self.pitches_buf,
+                pheromone_ch1.current_grid_buffer(),
+                pheromone_ch2.current_grid_buffer(),
+                whisker_state,
             ],
-        });
+        );
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("sensor-pass"),
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
+        pass.set_bind_group(0, bind_group, &[]);
         pass.dispatch_workgroups(((n as u32) + 63) / 64, 1, 1);
     }
 

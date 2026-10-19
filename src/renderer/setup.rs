@@ -375,6 +375,7 @@ pub(super) fn setup(
             let food_spawn = bioscape::gpu::FoodSpawnGpu::with_context(
                 &ctx,
                 food_spawn_cap,
+                cap,
                 world_map_size,
                 obstacle_mask_cap,
             )?;

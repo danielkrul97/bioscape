@@ -28,6 +28,7 @@ pub struct ExcitabilityGpu {
     params_buf: wgpu::Buffer,
     activity_buf: wgpu::Buffer,
     capacity: usize,
+    bg: BindGroupCache,
 }
 
 impl ExcitabilityGpu {
@@ -134,10 +135,11 @@ impl ExcitabilityGpu {
             params_buf,
             activity_buf,
             capacity,
+            bg: BindGroupCache::new(),
         })
     }
 
-    pub fn dispatch(&self, cells_gpu: &CellsGpu, n: usize, alpha: f32, drift: f32) {
+    pub fn dispatch(&mut self, cells_gpu: &CellsGpu, n: usize, alpha: f32, drift: f32) {
         if n == 0 {
             return;
         }
@@ -150,28 +152,17 @@ impl ExcitabilityGpu {
         };
         self.queue
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("excitability-bg"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: cells_gpu.last_hidden_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.activity_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: cells_gpu.brain_weights_buffer().as_entire_binding(),
-                },
+        let bind_group = self.bg.get(
+            &self.device,
+            &self.bind_group_layout,
+            "excitability-bg",
+            &[
+                &self.params_buf,
+                cells_gpu.last_hidden_buffer(),
+                &self.activity_buf,
+                cells_gpu.brain_weights_buffer(),
             ],
-        });
+        );
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -183,7 +174,7 @@ impl ExcitabilityGpu {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, bind_group, &[]);
             pass.dispatch_workgroups(((n as u32) + 63) / 64, 1, 1);
         }
         self.queue.submit(Some(encoder.finish()));

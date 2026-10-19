@@ -44,10 +44,6 @@ pub struct SpatialHashGpu {
     offsets_readback: wgpu::Buffer,
     sorted_readback: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
-    /// Persistent zero buffer used to reset `counts` between rebuilds.
-    /// Allocating 32 KB per rebuild (× 2 grids per tick) showed up in
-    /// profiles, so we keep one buffer alive for the lifetime of the hash.
-    counts_zero: Vec<u8>,
     epoch: u64,
 }
 
@@ -201,7 +197,6 @@ impl SpatialHashGpu {
             offsets_readback,
             sorted_readback,
             bind_group,
-            counts_zero: vec![0u8; GPU_HASH_NUM_BUCKETS * 4],
             epoch: 0,
         })
     }
@@ -343,11 +338,6 @@ impl SpatialHashGpu {
         }
         self.ensure_capacity(n);
 
-        // Reset counts to 0 (rebuild expects fresh state). Persistent
-        // counts_zero buffer — pre-fix alokoval čerstvě 32 KB / dispatch.
-        self.queue
-            .write_buffer(&self.counts_buf, 0, &self.counts_zero);
-
         // Direct cast `&[[f32; 3]]` → `&[f32]` přes bytemuck — `[f32;3]` má
         // identický layout, takže positions_packed kopie odpadá. Necháváme
         // pole ve struktu (potenciální fallback), ale nevyplňujeme.
@@ -367,6 +357,7 @@ impl SpatialHashGpu {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("hash-encoder"),
             });
+        encoder.clear_buffer(&self.counts_buf, 0, None);
         let workgroups = ((n as u32) + 63) / 64;
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -464,8 +455,9 @@ impl SpatialHashGpu {
         }
         self.ensure_capacity(n);
 
-        self.queue
-            .write_buffer(&self.counts_buf, 0, &self.counts_zero);
+        // Counting sort starts from zeroed bucket counts; a GPU-side clear
+        // avoids staging a 32 KB zero upload on every rebuild.
+        encoder.clear_buffer(&self.counts_buf, 0, None);
         let params = HashParams {
             num_cells: n as u32,
             cell_size: self.cell_size,

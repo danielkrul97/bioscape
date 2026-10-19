@@ -28,6 +28,7 @@ pub struct SynapticScaleGpu {
     pipeline: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     params_buf: wgpu::Buffer,
+    bg: BindGroupCache,
 }
 
 impl SynapticScaleGpu {
@@ -110,11 +111,12 @@ impl SynapticScaleGpu {
             pipeline,
             bind_group_layout,
             params_buf,
+            bg: BindGroupCache::new(),
         })
     }
 
     pub fn dispatch(
-        &self,
+        &mut self,
         cells_gpu: &CellsGpu,
         n: usize,
         cap: f32,
@@ -136,24 +138,12 @@ impl SynapticScaleGpu {
         };
         self.queue
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("synaptic-scale-bg"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: cells_gpu.brain_weights_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: hidden_n.as_entire_binding(),
-                },
-            ],
-        });
+        let bind_group = self.bg.get(
+            &self.device,
+            &self.bind_group_layout,
+            "synaptic-scale-bg",
+            &[&self.params_buf, cells_gpu.brain_weights_buffer(), hidden_n],
+        );
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -165,7 +155,7 @@ impl SynapticScaleGpu {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, bind_group, &[]);
             pass.dispatch_workgroups(((n as u32) + 63) / 64, 1, 1);
         }
         self.queue.submit(Some(encoder.finish()));

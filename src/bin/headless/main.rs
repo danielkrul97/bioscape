@@ -467,6 +467,7 @@ fn main() {
             // GPU CPPN keeps child brains GPU-resident; sync to CPU before the
             // stats pass reads `Genome.brain` for diagnostic metrics.
             world.sync_brains_from_gpu();
+            world.sync_last_inputs_from_gpu();
             // V7: the vibration field lives on the GPU in --gpu-full mode
             // (sensor gather reads it inline). Pull it back to the CPU shadow
             // so the per-gen CSV write samples real values, not zeros.
@@ -549,6 +550,7 @@ fn main() {
         }
     }
     log.flush().unwrap();
+    world.sync_last_inputs_from_gpu();
 
     if let Some(path) = save_path.as_ref() {
         match world.save_checkpoint(Path::new(path)) {

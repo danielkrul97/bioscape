@@ -326,6 +326,11 @@ pub struct World {
     /// persist even when their niche empties). Runtime-only — rebuilt from the
     /// live population, so it is intentionally not part of `Checkpoint`.
     pub elite_archive: rustc_hash::FxHashMap<u32, (crate::Genome, u64)>,
+    /// Whether the per-tick GPU batch readback includes `last_inputs`
+    /// (510 KB at the population cap). Only the renderer inspector reads it
+    /// live; headless pulls it once per generation via
+    /// `sync_last_inputs_from_gpu` before the CSV/dump pass.
+    pub download_inputs_each_tick: bool,
     /// Cells running `NeuronModel::Izhikevich`, counted each tick in
     /// `brain_act_gpu_full`. Gates the Izhikevich / STDP dispatches, which are
     /// per-lane no-ops for perceptron cells.
@@ -608,6 +613,7 @@ impl World {
             gpu: None,
             gpu_full: None,
             elite_archive: rustc_hash::FxHashMap::default(),
+            download_inputs_each_tick: true,
             izhikevich_count: 0,
         }
     }
@@ -703,8 +709,13 @@ impl World {
         let world_map_size =
             (crate::WORLD_MAP_RES * crate::WORLD_MAP_RES * crate::WORLD_MAP_RES_Z) as u64;
         let obstacle_mask_cap: u64 = 256 * 256 * 4;
-        let food_spawn =
-            FoodSpawnGpu::with_context(&ctx, food_spawn_cap, world_map_size, obstacle_mask_cap)?;
+        let food_spawn = FoodSpawnGpu::with_context(
+            &ctx,
+            food_spawn_cap,
+            cap,
+            world_map_size,
+            obstacle_mask_cap,
+        )?;
         food_spawn.upload_world_map(self.map.field());
         if let Some(obs) = self.obstacles.as_ref() {
             food_spawn.upload_obstacle(&obs.packed_for_gpu());
@@ -1009,6 +1020,7 @@ impl World {
             gpu: None,
             gpu_full: None,
             elite_archive: rustc_hash::FxHashMap::default(),
+            download_inputs_each_tick: true,
             izhikevich_count: 0,
         })
     }
@@ -2060,8 +2072,10 @@ impl World {
         // Phase 10: single batch readback (Sprint 63: 9 buffers fused do
         // jednoho Wait barrier). Pre-fix path 9 fresh Vec collect/to_vec —
         // teď přepíše persistent scratch sloty, 0 alloc/free při stable cap.
+        let download_inputs = self.download_inputs_each_tick;
         gpu.cells.download_full_batch_into(
             n,
+            download_inputs,
             &mut gpu.scratch.dl_inputs,
             &mut gpu.scratch.dl_hiddens,
             &mut gpu.scratch.dl_outputs,
@@ -2089,7 +2103,9 @@ impl World {
         let new_cooldowns = &dl.dl_cooldowns;
         let new_energies = &dl.dl_energies;
         self.cells.par_iter_mut().enumerate().for_each(|(i, cell)| {
-            cell.last_inputs = inputs[i];
+            if download_inputs {
+                cell.last_inputs = inputs[i];
+            }
             cell.last_hidden = hiddens[i];
             cell.last_outputs = outputs[i];
             cell.velocity = new_vels[i];
@@ -3870,8 +3886,6 @@ impl World {
             return;
         }
         let k = budget * crate::MAX_SPAWN_ATTEMPTS;
-        let positions: Vec<[f32; 3]> = self.cells.iter().map(|c| c.position).collect();
-        let max_axes: Vec<f32> = self.cells.iter().map(|c| c.phenotype.max_axis()).collect();
         let seeds: Vec<[u32; 4]> = (0..k)
             .map(|_| {
                 [
@@ -3917,13 +3931,22 @@ impl World {
             food_patch_drift: crate::FOOD_PATCH_DRIFT,
         };
         let result = {
+            let cells = &self.cells;
             let gpu = self.gpu_full.as_mut().expect("gpu_full Some");
+            let s = &mut gpu.scratch;
+            s.lt_positions.clear();
+            s.lt_max_axes.clear();
+            for c in cells.iter() {
+                s.lt_positions.push(c.position);
+                s.lt_max_axes.push(c.phenotype.max_axis());
+            }
             gpu.profiler.resume();
-            gpu.cell_hash.dispatch(&positions);
+            // `cell_hash` still holds predate's rebuild from these same
+            // positions: nothing moves cells between predate and here.
             gpu.food_spawn.seed_attempts(&seeds);
             let r = gpu
                 .food_spawn
-                .compute(k, &positions, &max_axes, &gpu.cell_hash, params);
+                .compute(k, &s.lt_positions, &s.lt_max_axes, &gpu.cell_hash, params);
             gpu.profiler.mark("food_spawn");
             r
         };
@@ -4006,6 +4029,28 @@ impl World {
         self.cells[cell_idx].genome.brain.b2 = brain.b2;
         self.cells[cell_idx].genome.brain.hidden_n = hidden_n;
         true
+    }
+
+    /// Pull `last_inputs` for every cell from the GPU into the CPU mirror.
+    /// Headless skips the per-tick readback of this array (see
+    /// `download_inputs_each_tick`) and calls this before each CSV / dump /
+    /// checkpoint pass instead.
+    pub fn sync_last_inputs_from_gpu(&mut self) {
+        if self.download_inputs_each_tick {
+            return;
+        }
+        let n = self.cells.len();
+        let Some(gpu) = self.gpu_full.as_mut() else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        gpu.cells
+            .download_last_inputs_into(n, &mut gpu.scratch.dl_inputs);
+        for (cell, inputs) in self.cells.iter_mut().zip(gpu.scratch.dl_inputs.iter()) {
+            cell.last_inputs = *inputs;
+        }
     }
 
     /// Refresh the CPU vibration shadow from the GPU without ever blocking on a

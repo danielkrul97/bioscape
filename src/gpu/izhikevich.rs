@@ -29,6 +29,7 @@ pub struct IzhikevichGpu {
     /// dead-zone slots at zero (matches the Perceptron path).
     hidden_n_buf: wgpu::Buffer,
     hidden_n_capacity: usize,
+    bg: BindGroupCache,
 }
 
 impl IzhikevichGpu {
@@ -111,6 +112,7 @@ impl IzhikevichGpu {
             params_buf,
             hidden_n_buf,
             hidden_n_capacity,
+            bg: BindGroupCache::new(),
         })
     }
 
@@ -151,52 +153,23 @@ impl IzhikevichGpu {
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
         self.queue
             .write_buffer(&self.hidden_n_buf, 0, bytemuck::cast_slice(hidden_n));
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("izhikevich-bg"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: cells_gpu.last_inputs_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: cells_gpu.brain_weights_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: cells_gpu.last_hidden_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: cells_gpu.last_outputs_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: cells_gpu.membrane_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: cells_gpu.recovery_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: cells_gpu.neuron_models_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: cells_gpu.post_spike_times_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: self.hidden_n_buf.as_entire_binding(),
-                },
+        let bind_group = self.bg.get(
+            &self.device,
+            &self.bind_group_layout,
+            "izhikevich-bg",
+            &[
+                &self.params_buf,
+                cells_gpu.last_inputs_buffer(),
+                cells_gpu.brain_weights_buffer(),
+                cells_gpu.last_hidden_buffer(),
+                cells_gpu.last_outputs_buffer(),
+                cells_gpu.membrane_buffer(),
+                cells_gpu.recovery_buffer(),
+                cells_gpu.neuron_models_buffer(),
+                cells_gpu.post_spike_times_buffer(),
+                &self.hidden_n_buf,
             ],
-        });
+        );
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -208,7 +181,7 @@ impl IzhikevichGpu {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, bind_group, &[]);
             // Post-S190: 1 workgroup = 1 cell so the 64 threads can co-op
             // on workgroup-shared inputs/current/hidden and keep each
             // neuron's (v, u, spike_count) in scalar registers across

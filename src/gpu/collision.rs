@@ -117,6 +117,7 @@ pub struct CollisionGpu {
     cached_max_axes: Vec<f32>,
     cached_body_dims: Vec<f32>,
     cached_adhesion_types: Vec<u32>,
+    cells_bg: BindGroupCache,
 }
 
 impl CollisionGpu {
@@ -331,6 +332,7 @@ impl CollisionGpu {
             cached_max_axes: Vec::new(),
             cached_body_dims: Vec::new(),
             cached_adhesion_types: Vec::new(),
+            cells_bg: BindGroupCache::new(),
         })
     }
 
@@ -548,13 +550,13 @@ impl CollisionGpu {
             bytemuck::cast_slice(bond_damping),
         );
         // Atomic counters and the partners array start clean each dispatch.
-        let zero_count = vec![0u8; (n * 4) as usize];
-        self.queue
-            .write_buffer(&self.contact_count_buf, 0, &zero_count);
         let contacts_total = n * self.max_contacts_per_cell as usize;
-        let zero_partners = vec![0u8; contacts_total * 4];
-        self.queue
-            .write_buffer(&self.contact_partners_buf, 0, &zero_partners);
+        encoder.clear_buffer(&self.contact_count_buf, 0, Some((n * 4) as u64));
+        encoder.clear_buffer(
+            &self.contact_partners_buf,
+            0,
+            Some((contacts_total * 4) as u64),
+        );
 
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("collision-bg"),
@@ -799,13 +801,13 @@ impl CollisionGpu {
             0,
             bytemuck::cast_slice(bond_damping),
         );
-        let zero_count = vec![0u8; (n * 4) as usize];
-        self.queue
-            .write_buffer(&self.contact_count_buf, 0, &zero_count);
         let contacts_total = n * self.max_contacts_per_cell as usize;
-        let zero_partners = vec![0u8; contacts_total * 4];
-        self.queue
-            .write_buffer(&self.contact_partners_buf, 0, &zero_partners);
+        encoder.clear_buffer(&self.contact_count_buf, 0, Some((n * 4) as u64));
+        encoder.clear_buffer(
+            &self.contact_partners_buf,
+            0,
+            Some((contacts_total * 4) as u64),
+        );
         // Sprint 203: body_dims content-cached (changes on morph only). Heading
         // is bound from the persistent cells buffer (holds the post-step value).
         if self.cached_body_dims != body_dims {
@@ -815,101 +817,37 @@ impl CollisionGpu {
             self.cached_body_dims.extend_from_slice(body_dims);
         }
 
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("collision-bg-cells"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.params_buf.as_entire_binding(),
-                },
-                // Positions / velocities come from persistent `CellsGpu`
-                // buffers — no per-tick upload. `eff_radii` stays on the
-                // internal cached buffer because `apply_morph` runs between
-                // `brain_act` (which last uploaded `cells.eff_radius_buf`)
-                // and this dispatch and may mutate a cell's effective
-                // radius — binding the cells buffer would feed stale values.
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: cells_gpu.position_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.eff_radii_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.max_axes_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: cell_hash.offsets_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: cell_hash.sorted_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: self.deltas_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: cells_gpu.velocities_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: self.vel_deltas_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: self.adhesion_types_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: self.bond_partner_idx_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 11,
-                    resource: self.bond_rest_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 12,
-                    resource: self.bond_stiffness_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 13,
-                    resource: self.bond_damping_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 14,
-                    resource: self.contact_count_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: self.contact_partners_buf.as_entire_binding(),
-                },
-                // S202: mass + bend-rest-cos bound from the persistent cells +
-                // internal buffers respectively. The cells buffer was already
-                // uploaded in `brain_act_gpu_full` Phase 2.
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: cells_gpu.mass_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 17,
-                    resource: self.bond_rest_cos_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 18,
-                    resource: cells_gpu.heading_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 19,
-                    resource: self.body_dims_buf.as_entire_binding(),
-                },
+        // Positions / velocities / mass / heading come from the persistent
+        // `CellsGpu` buffers (uploaded in brain_act); eff_radii stays on the
+        // internal content-cached buffer because `apply_morph` runs between
+        // brain_act and this dispatch.
+        let bind_group = self.cells_bg.get(
+            &self.device,
+            &self.bind_group_layout,
+            "collision-bg-cells",
+            &[
+                &self.params_buf,
+                cells_gpu.position_buffer(),
+                &self.eff_radii_buf,
+                &self.max_axes_buf,
+                cell_hash.offsets_buffer(),
+                cell_hash.sorted_buffer(),
+                &self.deltas_buf,
+                cells_gpu.velocities_buffer(),
+                &self.vel_deltas_buf,
+                &self.adhesion_types_buf,
+                &self.bond_partner_idx_buf,
+                &self.bond_rest_buf,
+                &self.bond_stiffness_buf,
+                &self.bond_damping_buf,
+                &self.contact_count_buf,
+                &self.contact_partners_buf,
+                cells_gpu.mass_buffer(),
+                &self.bond_rest_cos_buf,
+                cells_gpu.heading_buffer(),
+                &self.body_dims_buf,
             ],
-        });
+        );
 
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -917,7 +855,7 @@ impl CollisionGpu {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, bind_group, &[]);
             pass.dispatch_workgroups(((n as u32) + 63) / 64, 1, 1);
         }
         let bytes = (n as u64) * 3 * 4;
