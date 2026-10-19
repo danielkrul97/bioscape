@@ -126,6 +126,8 @@ pub struct CellsGpu {
     pitch_velocity_buf: wgpu::Buffer,
     angular_velocity_rb: wgpu::Buffer,
     pitch_velocity_rb: wgpu::Buffer,
+    heading_rb: wgpu::Buffer,
+    pitch_rb: wgpu::Buffer,
     /// Step pipeline buffers. Position is mutated each tick by integrate +
     /// bounce; age/cooldown are incremented; `body_dims` only changes on
     /// morph; `aux` (spike/shell/vision/attack) is recomputed each tick.
@@ -143,12 +145,15 @@ pub struct CellsGpu {
     last_outputs_rb: wgpu::Buffer,
     velocities_rb: wgpu::Buffer,
     brain_weights_rb: wgpu::Buffer,
-    /// Staging buffers for `swap_to` — wgpu disallows same-buffer copies.
+    /// Staging buffers for slot swaps — wgpu disallows same-buffer copies.
+    /// `swap_brain_temp` holds one weight/trace block, `swap_small_temp` any
+    /// other per-slot record (≤ `SWAP_SMALL_TEMP_BYTES`).
     swap_brain_temp: wgpu::Buffer,
-    swap_xoshiro_temp: wgpu::Buffer,
-    swap_turn_rate_temp: wgpu::Buffer,
+    swap_small_temp: wgpu::Buffer,
     epoch: u64,
 }
+
+const SWAP_SMALL_TEMP_BYTES: u64 = 1024;
 
 impl CellsGpu {
     pub fn with_context(ctx: &GpuContext, capacity: usize) -> Self {
@@ -338,6 +343,8 @@ impl CellsGpu {
         let pitch_velocity_buf = mk("cells-pitch-vel", n * f, stor_dst_src);
         let angular_velocity_rb = mk("cells-ang-vel-rb", n * f, read);
         let pitch_velocity_rb = mk("cells-pitch-vel-rb", n * f, read);
+        let heading_rb = mk("cells-heading-rb", n * f, read);
+        let pitch_rb = mk("cells-pitch-rb", n * f, read);
         // Step.
         let position_buf = mk("cells-position", n * 3 * f, stor_dst_src);
         let age_buf = mk("cells-age", n * 4, stor_dst_src);
@@ -364,16 +371,9 @@ impl CellsGpu {
                 | wgpu::BufferUsages::COPY_SRC
                 | wgpu::BufferUsages::COPY_DST,
         );
-        let swap_xoshiro_temp = mk(
-            "cells-swap-xoshiro-temp",
-            16,
-            wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
-        );
-        let swap_turn_rate_temp = mk(
-            "cells-swap-turn-rate-temp",
-            f,
+        let swap_small_temp = mk(
+            "cells-swap-small-temp",
+            SWAP_SMALL_TEMP_BYTES,
             wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_SRC
                 | wgpu::BufferUsages::COPY_DST,
@@ -416,6 +416,8 @@ impl CellsGpu {
             pitch_velocity_buf,
             angular_velocity_rb,
             pitch_velocity_rb,
+            heading_rb,
+            pitch_rb,
             position_buf,
             age_buf,
             cooldown_buf,
@@ -431,8 +433,7 @@ impl CellsGpu {
             velocities_rb,
             brain_weights_rb,
             swap_brain_temp,
-            swap_xoshiro_temp,
-            swap_turn_rate_temp,
+            swap_small_temp,
             epoch: 0,
         }
     }
@@ -619,6 +620,8 @@ impl CellsGpu {
         velocities_out: &mut Vec<[f32; 3]>,
         angular_out: &mut Vec<f32>,
         pitch_out: &mut Vec<f32>,
+        headings_out: &mut Vec<f32>,
+        pitches_out: &mut Vec<f32>,
         positions_out: &mut Vec<[f32; 3]>,
         ages_out: &mut Vec<u32>,
         cooldowns_out: &mut Vec<u32>,
@@ -626,6 +629,8 @@ impl CellsGpu {
     ) {
         if n == 0 {
             inputs_out.clear();
+            headings_out.clear();
+            pitches_out.clear();
             hidden_out.clear();
             outputs_out.clear();
             velocities_out.clear();
@@ -653,6 +658,8 @@ impl CellsGpu {
             velocities_out,
             angular_out,
             pitch_out,
+            headings_out,
+            pitches_out,
             positions_out,
             ages_out,
             cooldowns_out,
@@ -700,6 +707,8 @@ impl CellsGpu {
             0,
             p_bytes,
         );
+        encoder.copy_buffer_to_buffer(&self.heading_buf, 0, &self.heading_rb, 0, a_bytes);
+        encoder.copy_buffer_to_buffer(&self.pitch_buf, 0, &self.pitch_rb, 0, a_bytes);
         encoder.copy_buffer_to_buffer(&self.position_buf, 0, &self.position_rb, 0, pos_bytes);
         encoder.copy_buffer_to_buffer(&self.age_buf, 0, &self.age_rb, 0, age_bytes);
         encoder.copy_buffer_to_buffer(&self.cooldown_buf, 0, &self.cooldown_rb, 0, cd_bytes);
@@ -719,6 +728,8 @@ impl CellsGpu {
         velocities_out: &mut Vec<[f32; 3]>,
         angular_out: &mut Vec<f32>,
         pitch_out: &mut Vec<f32>,
+        headings_out: &mut Vec<f32>,
+        pitches_out: &mut Vec<f32>,
         positions_out: &mut Vec<[f32; 3]>,
         ages_out: &mut Vec<u32>,
         cooldowns_out: &mut Vec<u32>,
@@ -732,6 +743,8 @@ impl CellsGpu {
         velocities_out.clear();
         angular_out.clear();
         pitch_out.clear();
+        headings_out.clear();
+        pitches_out.clear();
         positions_out.clear();
         ages_out.clear();
         cooldowns_out.clear();
@@ -759,11 +772,15 @@ impl CellsGpu {
         let v_s = self.velocities_rb.slice(0..v_bytes);
         let a_s = self.angular_velocity_rb.slice(0..a_bytes);
         let p_s = self.pitch_velocity_rb.slice(0..p_bytes);
+        let hd_s = self.heading_rb.slice(0..a_bytes);
+        let pt_s = self.pitch_rb.slice(0..a_bytes);
         let pos_s = self.position_rb.slice(0..pos_bytes);
         let age_s = self.age_rb.slice(0..age_bytes);
         let cd_s = self.cooldown_rb.slice(0..cd_bytes);
         let e_s = self.energy_rb.slice(0..e_bytes);
-        for s in [&h_s, &o_s, &v_s, &a_s, &p_s, &pos_s, &age_s, &cd_s, &e_s] {
+        for s in [
+            &h_s, &o_s, &v_s, &a_s, &p_s, &hd_s, &pt_s, &pos_s, &age_s, &cd_s, &e_s,
+        ] {
             s.map_async(wgpu::MapMode::Read, |_| {});
         }
         self.device
@@ -782,6 +799,8 @@ impl CellsGpu {
         let v_data = v_s.get_mapped_range();
         let a_data = a_s.get_mapped_range();
         let p_data = p_s.get_mapped_range();
+        let hd_data = hd_s.get_mapped_range();
+        let pt_data = pt_s.get_mapped_range();
         let pos_data = pos_s.get_mapped_range();
         let age_data = age_s.get_mapped_range();
         let cd_data = cd_s.get_mapped_range();
@@ -791,6 +810,8 @@ impl CellsGpu {
         let v_f: &[f32] = bytemuck::cast_slice(&v_data);
         let a_f: &[f32] = bytemuck::cast_slice(&a_data);
         let p_f: &[f32] = bytemuck::cast_slice(&p_data);
+        let hd_f: &[f32] = bytemuck::cast_slice(&hd_data);
+        let pt_f: &[f32] = bytemuck::cast_slice(&pt_data);
         let pos_f: &[f32] = bytemuck::cast_slice(&pos_data);
         let age_u: &[u32] = bytemuck::cast_slice(&age_data);
         let cd_u: &[u32] = bytemuck::cast_slice(&cd_data);
@@ -807,6 +828,8 @@ impl CellsGpu {
         positions_out.extend_from_slice(&pos_chunks[..n]);
         angular_out.extend_from_slice(&a_f[..n]);
         pitch_out.extend_from_slice(&p_f[..n]);
+        headings_out.extend_from_slice(&hd_f[..n]);
+        pitches_out.extend_from_slice(&pt_f[..n]);
         ages_out.extend_from_slice(&age_u[..n]);
         cooldowns_out.extend_from_slice(&cd_u[..n]);
         energies_out.extend_from_slice(&e_f[..n]);
@@ -815,6 +838,8 @@ impl CellsGpu {
         drop(v_data);
         drop(a_data);
         drop(p_data);
+        drop(hd_data);
+        drop(pt_data);
         drop(pos_data);
         drop(age_data);
         drop(cd_data);
@@ -824,6 +849,8 @@ impl CellsGpu {
         self.velocities_rb.unmap();
         self.angular_velocity_rb.unmap();
         self.pitch_velocity_rb.unmap();
+        self.heading_rb.unmap();
+        self.pitch_rb.unmap();
         self.position_rb.unmap();
         self.age_rb.unmap();
         self.cooldown_rb.unmap();
@@ -1052,28 +1079,25 @@ impl CellsGpu {
 
     /// Bulk upload of `populate_inputs` metadata. Six per-cell f32 arrays
     /// in one call — slice lengths must all match.
+    /// Per-tick cell metadata. Heading and pitch are deliberately NOT part of
+    /// this upload: the step shader integrates them on the GPU and the batch
+    /// readback mirrors them back, so re-uploading the CPU copy every tick
+    /// would reset each cell's orientation to its previous value (this froze
+    /// every cell's heading at its birth value before the readback existed).
     pub fn upload_metadata(
         &self,
         energies: &[f32],
-        headings: &[f32],
-        pitches: &[f32],
         damage_accums: &[f32],
         max_speeds: &[f32],
         eff_radii: &[f32],
         masses: &[f32],
     ) {
-        debug_assert_eq!(energies.len(), headings.len());
-        debug_assert_eq!(energies.len(), pitches.len());
         debug_assert_eq!(energies.len(), damage_accums.len());
         debug_assert_eq!(energies.len(), max_speeds.len());
         debug_assert_eq!(energies.len(), eff_radii.len());
         debug_assert_eq!(energies.len(), masses.len());
         self.queue
             .write_buffer(&self.energy_buf, 0, bytemuck::cast_slice(energies));
-        self.queue
-            .write_buffer(&self.heading_buf, 0, bytemuck::cast_slice(headings));
-        self.queue
-            .write_buffer(&self.pitch_buf, 0, bytemuck::cast_slice(pitches));
         self.queue.write_buffer(
             &self.damage_accum_buf,
             0,
@@ -1085,6 +1109,16 @@ impl CellsGpu {
             .write_buffer(&self.eff_radius_buf, 0, bytemuck::cast_slice(eff_radii));
         self.queue
             .write_buffer(&self.mass_buf, 0, bytemuck::cast_slice(masses));
+    }
+
+    /// Full upload of heading / pitch — at init and checkpoint load only;
+    /// afterwards the GPU owns both (see `upload_metadata`).
+    pub fn upload_heading_pitch(&self, headings: &[f32], pitches: &[f32]) {
+        debug_assert_eq!(headings.len(), pitches.len());
+        self.queue
+            .write_buffer(&self.heading_buf, 0, bytemuck::cast_slice(headings));
+        self.queue
+            .write_buffer(&self.pitch_buf, 0, bytemuck::cast_slice(pitches));
     }
 
     /// Uploaduje brain weights pro N cells. Volá se na sim init + po reproduce
@@ -1344,26 +1378,24 @@ impl CellsGpu {
         self.queue.submit(Some(encoder.finish()));
     }
 
-    /// GPU-side copy `slot[src] → slot[dst]` for `brain_weights`,
-    /// `xoshiro_state`, and `turn_rate`. Used by the swap-remove pattern in
-    /// `die_and_drop_carrion`: when the cell at `dst` dies, `src` is the
-    /// last live cell moved into its place. Pure on-device memcpy — no
-    /// upload or download.
-    ///
-    /// The moved cell's `brain_traces` / `last_hidden` / `last_outputs` /
-    /// `last_inputs` do NOT follow — the previous occupant of `dst` left
-    /// stale data there, so we zero the destination after the copy. The
-    /// moved cell loses at most ~2 s of Hebbian trace context (which the
-    /// trace decay would have wiped anyway), but does not inherit the
-    /// dead cell's pre×post accumulator.
+    /// Move the whole GPU-resident record of slot `src` into slot `dst`:
+    /// brain weights, traces, recurrent activations, STDP state, whisker
+    /// state, Izhikevich membrane/recovery, RNG stream and every per-cell
+    /// genome constant. Used by the swap-remove pattern in
+    /// `die_and_drop_carrion`, so the survivor keeps exactly the state it had
+    /// (an earlier version copied only five fields and zeroed the rest, which
+    /// left the mover with the dead cell's `neuron_model` / reproduce
+    /// threshold and reset its recurrent context).
     pub fn swap_to(&self, dst: usize, src: usize) {
-        self.swap_slots_batch(&[(dst, src)]);
+        self.swap_slots_batch(&[(dst, src)], &[]);
     }
 
     /// `swap_to` for a whole death pass: every `(dst, src)` pair is encoded in
     /// order into one command buffer and submitted once, so a tick with many
-    /// deaths costs one submit instead of one per death.
-    pub fn swap_slots_batch(&self, pairs: &[(usize, usize)]) {
+    /// deaths costs one submit instead of one per death. `extra` lists
+    /// per-slot buffers owned by other pipelines (buffer, bytes per slot) that
+    /// must move with the cell.
+    pub fn swap_slots_batch(&self, pairs: &[(usize, usize)], extra: &[(&wgpu::Buffer, u64)]) {
         if pairs.is_empty() {
             return;
         }
@@ -1378,61 +1410,58 @@ impl CellsGpu {
                 continue;
             }
             self.encode_swap_copies(&mut encoder, dst, src);
-            // Hebbian traces + recurrent state belong to the slot's occupant;
-            // the dead cell's leftovers must not bleed into the moved cell.
-            self.encode_reset_slots(&mut encoder, dst, 1);
+            for &(buf, per_slot) in extra {
+                self.encode_slot_copy(&mut encoder, buf, per_slot, dst, src);
+            }
         }
         self.queue.submit(Some(encoder.finish()));
     }
 
+    fn encode_slot_copy(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        buf: &wgpu::Buffer,
+        per_slot: u64,
+        dst: usize,
+        src: usize,
+    ) {
+        let temp = if per_slot <= SWAP_SMALL_TEMP_BYTES {
+            &self.swap_small_temp
+        } else {
+            assert_eq!(per_slot, (BRAIN_WEIGHTS_PER_CELL * 4) as u64);
+            &self.swap_brain_temp
+        };
+        encoder.copy_buffer_to_buffer(buf, src as u64 * per_slot, temp, 0, per_slot);
+        encoder.copy_buffer_to_buffer(temp, 0, buf, dst as u64 * per_slot, per_slot);
+    }
+
     fn encode_swap_copies(&self, encoder: &mut wgpu::CommandEncoder, dst: usize, src: usize) {
-        let brain_bytes = (BRAIN_WEIGHTS_PER_CELL * 4) as u64;
-        let brain_src = (src * BRAIN_WEIGHTS_PER_CELL * 4) as u64;
-        let brain_dst = (dst * BRAIN_WEIGHTS_PER_CELL * 4) as u64;
-        let xosh_bytes = 4u64 * 4;
-        let xosh_src = (src * 4 * 4) as u64;
-        let xosh_dst = (dst * 4 * 4) as u64;
-        // wgpu nepovoluje same-buffer copy → routujeme přes staging temps.
-        encoder.copy_buffer_to_buffer(
-            &self.brain_weights_buf,
-            brain_src,
-            &self.swap_brain_temp,
-            0,
-            brain_bytes,
-        );
-        encoder.copy_buffer_to_buffer(
-            &self.swap_brain_temp,
-            0,
-            &self.brain_weights_buf,
-            brain_dst,
-            brain_bytes,
-        );
-        encoder.copy_buffer_to_buffer(
-            &self.xoshiro_state_buf,
-            xosh_src,
-            &self.swap_xoshiro_temp,
-            0,
-            xosh_bytes,
-        );
-        encoder.copy_buffer_to_buffer(
-            &self.swap_xoshiro_temp,
-            0,
-            &self.xoshiro_state_buf,
-            xosh_dst,
-            xosh_bytes,
-        );
-        let tr_bytes = std::mem::size_of::<f32>() as u64;
-        let tr_src = src as u64 * tr_bytes;
-        let tr_dst = dst as u64 * tr_bytes;
-        // All three are f32 / 4 B wide so the single staging slot fits; copies
-        // within one encoder are ordered.
-        for buf in [
-            &self.turn_rate_buf,
-            &self.learning_rates_buf,
-            &self.trace_decays_buf,
-        ] {
-            encoder.copy_buffer_to_buffer(buf, tr_src, &self.swap_turn_rate_temp, 0, tr_bytes);
-            encoder.copy_buffer_to_buffer(&self.swap_turn_rate_temp, 0, buf, tr_dst, tr_bytes);
+        let f = std::mem::size_of::<f32>() as u64;
+        let block = (BRAIN_WEIGHTS_PER_CELL as u64) * f;
+        let per_slot: [(&wgpu::Buffer, u64); 20] = [
+            (&self.heading_buf, f),
+            (&self.pitch_buf, f),
+            (&self.brain_weights_buf, block),
+            (&self.brain_traces_buf, block),
+            (&self.xoshiro_state_buf, 16),
+            (&self.turn_rate_buf, f),
+            (&self.learning_rates_buf, f),
+            (&self.trace_decays_buf, f),
+            (&self.reproduce_at_energies_buf, f),
+            (&self.neuron_models_buf, 4),
+            (&self.last_inputs_buf, BRAIN_INPUTS as u64 * f),
+            (&self.last_hidden_buf, BRAIN_HIDDEN as u64 * f),
+            (&self.last_outputs_buf, BRAIN_OUTPUTS as u64 * f),
+            (&self.pre_spike_times_buf, BRAIN_INPUTS as u64 * 4),
+            (&self.post_spike_times_buf, BRAIN_HIDDEN as u64 * 4),
+            (&self.pre_trace_buf, BRAIN_INPUTS as u64 * f),
+            (&self.post_trace_buf, BRAIN_HIDDEN as u64 * f),
+            (&self.whisker_state_buf, 12 * f),
+            (&self.membrane_buf, BRAIN_HIDDEN as u64 * f),
+            (&self.recovery_buf, BRAIN_HIDDEN as u64 * f),
+        ];
+        for (buf, bytes) in per_slot {
+            self.encode_slot_copy(encoder, buf, bytes, dst, src);
         }
     }
 
@@ -1505,6 +1534,8 @@ impl CellsGpu {
         let mut trace_decays: Vec<f32> = Vec::with_capacity(count);
         let mut reproduce_at: Vec<f32> = Vec::with_capacity(count);
         let mut models: Vec<u32> = Vec::with_capacity(count);
+        let mut headings: Vec<f32> = Vec::with_capacity(count);
+        let mut pitches: Vec<f32> = Vec::with_capacity(count);
         for child in children {
             xoshiro.extend_from_slice(&xoshiro_state_from_seed(child.cell_id));
             turn_rates.push(child.genome.turn_rate);
@@ -1512,8 +1543,14 @@ impl CellsGpu {
             trace_decays.push(child.genome.trace_decay_per_sec);
             reproduce_at.push(child.genome.reproduce_at_energy);
             models.push(child.genome.neuron_model.as_u32());
+            headings.push(child.heading);
+            pitches.push(child.pitch);
         }
         let off = start as u64 * f;
+        self.queue
+            .write_buffer(&self.heading_buf, off, bytemuck::cast_slice(&headings));
+        self.queue
+            .write_buffer(&self.pitch_buf, off, bytemuck::cast_slice(&pitches));
         self.queue.write_buffer(
             &self.xoshiro_state_buf,
             (start * 16) as u64,

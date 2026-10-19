@@ -121,7 +121,9 @@ impl ExcitabilityGpu {
         let activity_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("excitability-activity"),
             size: capacity as u64 * BRAIN_HIDDEN as u64 * f,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         // Zero-init activity buffer so first dispatch reads a clean EMA.
@@ -137,6 +139,12 @@ impl ExcitabilityGpu {
             capacity,
             bg: BindGroupCache::new(),
         })
+    }
+
+    /// Per-cell activity EMA (`BRAIN_HIDDEN` f32 per slot); moves with the
+    /// cell on slot swaps.
+    pub fn activity_buffer(&self) -> &wgpu::Buffer {
+        &self.activity_buf
     }
 
     pub fn dispatch(&mut self, cells_gpu: &CellsGpu, n: usize, alpha: f32, drift: f32) {

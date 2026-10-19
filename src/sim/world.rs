@@ -757,6 +757,9 @@ impl World {
         eat_food.upload_world_map(self.map.field());
         let turn_rates: Vec<f32> = self.cells.iter().map(|c| c.genome.turn_rate).collect();
         cells_gpu.upload_turn_rates(&turn_rates);
+        let headings: Vec<f32> = self.cells.iter().map(|c| c.heading).collect();
+        let pitches: Vec<f32> = self.cells.iter().map(|c| c.pitch).collect();
+        cells_gpu.upload_heading_pitch(&headings, &pitches);
         // Sprint 137: initial population may carry loaded-checkpoint or
         // sigma-drifted rates that differ from the buffer's default fill.
         let learning_rates: Vec<f32> = self.cells.iter().map(|c| c.genome.learning_rate).collect();
@@ -1901,8 +1904,6 @@ impl World {
         // Phase 2: upload cell metadata + velocities + angular/pitch velocities.
         gpu.cells.upload_metadata(
             &energies,
-            &headings,
-            &pitches,
             &damage_accums,
             &max_speeds,
             &eff_radii,
@@ -2015,20 +2016,24 @@ impl World {
         // so the forward shader's post-spike write + the encoder's pre-spike
         // write are both visible to the trace step that follows.
         let tick_u32 = self.clock.tick as u32;
-        gpu.stdp_encode_pre.dispatch(&gpu.cells, n, tick_u32);
-        gpu.profiler.mark("stdp_encode_pre");
-        gpu.izhikevich.dispatch(
-            &gpu.cells,
-            n,
-            tick_u32,
-            LATERAL_INHIBITION_ALPHA,
-            &gpu.scratch.hidden_ns,
-        );
-        gpu.profiler.mark("izhikevich");
-        // Trace decay+accumulate based on both pre and post spike-times.
-        gpu.stdp_step
-            .dispatch(&gpu.cells, n, tick_u32, crate::DEFAULT_STDP_TAU_TICKS);
-        gpu.profiler.mark("stdp_step");
+        // All three kernels are per-lane no-ops for perceptron cells; with no
+        // Izhikevich cell alive the dispatches are skipped outright.
+        if izhikevich_count > 0 {
+            gpu.stdp_encode_pre.dispatch(&gpu.cells, n, tick_u32);
+            gpu.profiler.mark("stdp_encode_pre");
+            gpu.izhikevich.dispatch(
+                &gpu.cells,
+                n,
+                tick_u32,
+                LATERAL_INHIBITION_ALPHA,
+                &gpu.scratch.hidden_ns,
+            );
+            gpu.profiler.mark("izhikevich");
+            // Trace decay+accumulate based on both pre and post spike-times.
+            gpu.stdp_step
+                .dispatch(&gpu.cells, n, tick_u32, crate::DEFAULT_STDP_TAU_TICKS);
+            gpu.profiler.mark("stdp_step");
+        }
 
         // Phase 7: GPU motor.dispatch_with_cells. Čte last_outputs + heading/
         // pitch/turn_rate/eff_radius/max_speed, mutuje velocity/angular_vel/
@@ -2126,6 +2131,8 @@ impl World {
             &mut gpu.scratch.dl_velocities,
             &mut gpu.scratch.dl_angular,
             &mut gpu.scratch.dl_pitch,
+            &mut gpu.scratch.dl_headings,
+            &mut gpu.scratch.dl_pitches,
             &mut gpu.scratch.dl_positions,
             &mut gpu.scratch.dl_ages,
             &mut gpu.scratch.dl_cooldowns,
@@ -2142,6 +2149,8 @@ impl World {
         let new_vels = &dl.dl_velocities;
         let new_ang = &dl.dl_angular;
         let new_pitch = &dl.dl_pitch;
+        let new_headings = &dl.dl_headings;
+        let new_pitches = &dl.dl_pitches;
         let new_pos = &dl.dl_positions;
         let new_ages = &dl.dl_ages;
         let new_cooldowns = &dl.dl_cooldowns;
@@ -2155,6 +2164,8 @@ impl World {
             cell.velocity = new_vels[i];
             cell.angular_velocity = new_ang[i];
             cell.pitch_velocity = new_pitch[i];
+            cell.heading = new_headings[i];
+            cell.pitch = new_pitches[i];
             cell.position = new_pos[i];
             cell.age = new_ages[i] as u64;
             cell.reproduce_cooldown_ticks = new_cooldowns[i];
@@ -3394,12 +3405,7 @@ impl World {
         rewards.resize(n, 0.0);
         acc.flush_to(&mut rewards, FlushMode::SumAndClamp);
         let k = gpu.hebbian.dispatch_apply_reward_persistent(&gpu.cells, &rewards);
-        // The GPU `neuron_models` slot of a survivor moved by a death swap can
-        // disagree with the CPU genome until `swap_to` moves every per-slot
-        // field, so the STDP dispatch cannot be gated on `izhikevich_count`
-        // yet; the shader itself skips non-Izhikevich lanes.
-        let _ = izhikevich_count;
-        if k > 0 {
+        if k > 0 && izhikevich_count > 0 {
             gpu.stdp_apply.dispatch(
                 &gpu.cells,
                 n,
@@ -4550,7 +4556,13 @@ impl World {
                     i += 1;
                 }
             }
-            gpu.cells.swap_slots_batch(&self.swap_pairs_scratch);
+            gpu.cells.swap_slots_batch(
+                &self.swap_pairs_scratch,
+                &[(
+                    gpu.excitability.activity_buffer(),
+                    (BRAIN_HIDDEN * std::mem::size_of::<f32>()) as u64,
+                )],
+            );
             let deaths = (before - self.cells.len()) as u64;
             if deaths > 0 {
                 gpu.profiler.count("deaths", deaths as usize);

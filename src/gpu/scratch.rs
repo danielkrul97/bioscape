@@ -44,6 +44,8 @@ pub struct GpuFullScratch {
     pub dl_velocities: Vec<[f32; 3]>,
     pub dl_angular: Vec<f32>,
     pub dl_pitch: Vec<f32>,
+    pub dl_headings: Vec<f32>,
+    pub dl_pitches: Vec<f32>,
     pub dl_positions: Vec<[f32; 3]>,
     pub dl_ages: Vec<u32>,
     pub dl_cooldowns: Vec<u32>,
