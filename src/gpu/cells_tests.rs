@@ -283,8 +283,8 @@ fn cells_gpu_download_full_batch_into_zero_clears_all_scratches() {
     let mut outputs_out = vec![[0.0_f32; BRAIN_OUTPUTS]; 4];
     let mut velocities_out = vec![[0.0_f32; 3]; 4];
     let mut angular_out = vec![1.0; 4];
-    let mut pitch_out = vec![1.0;
-    let mut headings_out = vec![1.0;
+    let mut pitch_out = vec![1.0; 4];
+    let mut headings_out = vec![1.0; 4];
     let mut pitches_out = vec![1.0; 4];
     let mut positions_out = vec![[0.0_f32; 3]; 4];
     let mut ages_out = vec![1u32; 4];

@@ -3,7 +3,6 @@ use super::config::{
     CAMERA_SCALE_INITIAL,
 };
 use super::resources::WorldExtent;
-use super::world_map::food_target;
 use super::world_map::{food_multiplier, hazard_drain};
 use super::*;
 use bioscape::{
@@ -134,68 +133,6 @@ fn hazard_drain_is_monotonic_in_noise() {
         assert!(v >= prev);
         prev = v;
     }
-}
-
-#[test]
-fn food_target_scales_with_factor() {
-    let extent = WorldExtent {
-        half_x: 100.0,
-        half_y: 100.0,
-        half_z: 50.0,
-    };
-    let n0 = food_target(&extent, 0.0);
-    let n1 = food_target(&extent, 1.0);
-    let n2 = food_target(&extent, 2.0);
-    assert_eq!(n0, 0);
-    assert!(n2 >= n1 * 2 - 1 && n2 <= n1 * 2 + 1);
-}
-
-#[test]
-fn food_target_clamps_negative_factor_to_zero() {
-    let extent = WorldExtent {
-        half_x: 100.0,
-        half_y: 100.0,
-        half_z: 50.0,
-    };
-    assert_eq!(food_target(&extent, -1.0), 0);
-    assert_eq!(food_target(&extent, -100.0), 0);
-}
-
-#[test]
-fn food_target_z_factor_clamps_at_one() {
-    let small_z = WorldExtent {
-        half_x: 100.0,
-        half_y: 100.0,
-        half_z: 0.5,
-    };
-    let larger_z = WorldExtent {
-        half_x: 100.0,
-        half_y: 100.0,
-        half_z: 2.0,
-    };
-    assert_eq!(food_target(&small_z, 1.0), food_target(&larger_z, 1.0));
-}
-
-#[test]
-fn food_target_scales_with_area() {
-    let small = WorldExtent {
-        half_x: 100.0,
-        half_y: 100.0,
-        half_z: 50.0,
-    };
-    let big = WorldExtent {
-        half_x: 200.0,
-        half_y: 200.0,
-        half_z: 50.0,
-    };
-    let n_small = food_target(&small, 1.0);
-    let n_big = food_target(&big, 1.0);
-    let diff = (n_big as i64 - (n_small as i64) * 4).abs();
-    assert!(
-        diff <= 5,
-        "n_big={n_big} ≠ 4×n_small={} (±5 tolerance kvůli `as usize` truncation)",
-        n_small * 4
-    );
 }
 
 #[test]
@@ -339,6 +276,7 @@ fn tick_start_records_instant_and_tick_end_increments_counter() {
 
     let mut app = App::new();
     app.init_resource::<TickCounter>();
+    app.init_resource::<Time<Fixed>>();
     app.add_systems(Startup, (tick_start, tick_end).chain());
     app.update();
 
@@ -346,6 +284,34 @@ fn tick_start_records_instant_and_tick_end_increments_counter() {
     assert_eq!(counter.ticks_this_frame, 1);
     assert!(counter.tick_start.is_none());
     assert!(counter.sim_ms_this_frame >= 0.0);
+}
+
+fn overstep_after_tick_end(sim_ms_before: f64) -> Duration {
+    use bevy::app::App;
+    use bevy::prelude::*;
+
+    let mut app = App::new();
+    app.insert_resource(TickCounter {
+        sim_ms_this_frame: sim_ms_before,
+        ..Default::default()
+    });
+    let mut fixed = Time::<Fixed>::default();
+    fixed.accumulate_overstep(Duration::from_millis(100));
+    app.insert_resource(fixed);
+    app.add_systems(Startup, tick_end);
+    app.update();
+    app.world().resource::<Time<Fixed>>().overstep()
+}
+
+#[test]
+fn tick_end_discards_overstep_once_frame_budget_is_spent() {
+    use super::config::SIM_BUDGET_MS_PER_FRAME;
+    assert_eq!(overstep_after_tick_end(SIM_BUDGET_MS_PER_FRAME), Duration::ZERO);
+}
+
+#[test]
+fn tick_end_keeps_overstep_within_frame_budget() {
+    assert_eq!(overstep_after_tick_end(0.0), Duration::from_millis(100));
 }
 
 #[test]
