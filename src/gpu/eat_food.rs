@@ -75,6 +75,8 @@ pub struct EatFoodGpu {
     body_dims_m: RowMirror,
     carnivore_m: RowMirror,
     max_axes_m: RowMirror,
+    /// Cell count of the dispatch submitted by `encode` and not yet read.
+    pending_cells: Option<usize>,
     bg: BindGroupCache,
 }
 
@@ -210,6 +212,7 @@ impl EatFoodGpu {
             body_dims_m: RowMirror::new(),
             carnivore_m: RowMirror::new(),
             max_axes_m: RowMirror::new(),
+            pending_cells: None,
             bg: BindGroupCache::new(),
         })
     }
@@ -244,6 +247,40 @@ impl EatFoodGpu {
         food_hash: &SpatialHashGpu,
         params: EatFoodParamsGpu,
     ) -> EatFoodResult {
+        self.encode(
+            cell_positions,
+            cell_headings,
+            cell_pitches,
+            cell_body_dims,
+            cell_carnivore,
+            cell_max_axes,
+            food_positions,
+            food_kinds,
+            food_age_ticks,
+            food_hash,
+            params,
+        );
+        self.await_result()
+    }
+
+    /// Upload, dispatch and queue the readback copy without waiting, so the
+    /// caller can submit independent work (predation) and drain both with a
+    /// single poll. Pair with `await_result`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode(
+        &mut self,
+        cell_positions: &[[f32; 3]],
+        cell_headings: &[f32],
+        cell_pitches: &[f32],
+        cell_body_dims: &[[f32; 3]],
+        cell_carnivore: &[f32],
+        cell_max_axes: &[f32],
+        food_positions: &[[f32; 3]],
+        food_kinds: &[u32],
+        food_age_ticks: &[u32],
+        food_hash: &SpatialHashGpu,
+        params: EatFoodParamsGpu,
+    ) {
         let n_cells = cell_positions.len();
         let n_foods = food_positions.len();
         assert_eq!(cell_headings.len(), n_cells);
@@ -255,8 +292,9 @@ impl EatFoodGpu {
         assert_eq!(food_age_ticks.len(), n_foods);
         assert!(n_cells <= self.cell_capacity, "eat_food cell overflow");
         assert!(n_foods <= self.food_capacity, "eat_food food overflow");
+        self.pending_cells = None;
         if n_cells == 0 {
-            return EatFoodResult::default();
+            return;
         }
 
         // Sentinel "no match" output for every cell when there are no foods.
@@ -355,6 +393,17 @@ impl EatFoodGpu {
         );
         encoder.copy_buffer_to_buffer(&self.out_value_buf, 0, &self.out_value_rb, 0, val_bytes);
         self.queue.submit(Some(encoder.finish()));
+        self.pending_cells = Some(n_cells);
+    }
+
+    /// Map and read the candidates of the last `encode` (blocks until the GPU
+    /// finished it). Empty when nothing was encoded.
+    pub fn await_result(&mut self) -> EatFoodResult {
+        let Some(n_cells) = self.pending_cells.take() else {
+            return EatFoodResult::default();
+        };
+        let idx_bytes = (n_cells as u64) * 4;
+        let val_bytes = (n_cells as u64) * 4;
 
         let idx_slice = self.out_food_idx_rb.slice(0..idx_bytes);
         let val_slice = self.out_value_rb.slice(0..val_bytes);

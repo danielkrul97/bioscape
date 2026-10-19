@@ -1352,8 +1352,13 @@ impl World {
         timed!(apply_food_gravity, self.apply_food_gravity(dt));
         timed!(apply_hazards, self.apply_hazards(dt));
         timed!(resolve_collisions, self.resolve_collisions());
+        // eat_food's GPU candidate pass reads only positions / pose / body /
+        // foods, none of which predation changes, so it is submitted first
+        // and predate's readback poll drains both.
+        let eat_dispatched: bool;
+        timed!(eat_food, eat_dispatched = self.eat_food_dispatch());
         timed!(predate, self.predate());
-        timed!(eat_food, self.eat_food());
+        timed!(eat_food, self.eat_food(eat_dispatched));
         timed!(spawn_food, self.spawn_food(rng));
         self.spawn_coop_food(rng);
         self.update_coop_food();
@@ -3709,40 +3714,16 @@ impl World {
         }
     }
 
-    fn eat_food(&mut self) {
-        // Sprint 43: food_grid lookup místo full sweep.
-        // Sprint 57: 3-pass paralelizace. Pass 1 paralelně vybere candidate
-        // food per cell (read-only test), Pass 2 sekvenčně resolvne race
-        // (first-cell-wins per food + Hebbian na CPU), Pass 3 swap_remove.
-        // GPU Hebbian zůstává na konci jako pre-Sprint-57.
-        //
-        // Wave N+: Pass 1 moved to GPU (`EatFoodGpu`). The CPU
-        // `SpatialGrid::for_each_in_radius` was the single largest hot
-        // spot (~27 % of CPU per `perf report`). The new path uploads
-        // food positions/kinds/ages + cell pose snapshots and reads back
-        // per-cell `(food_idx, value)` candidates. CPU still does Pass 2
-        // (race resolution) and Pass 3 (swap_remove) sequentially.
-        self.eaten_scratch.clear();
-        self.eaten_scratch.resize(self.foods.len(), false);
-
-        // Sprint 78: cell_id → idx map pro food share lookup. Reuse persistent
-        // scratch (built v `tick` start, cells layout v eat_food beze změny).
-        let id_to_idx = &self.id_to_idx_scratch;
-
-        // GPU Hebbian is the only path post wave N. Sprint 133 routes eat
-        // events through `RewardAccumulator`; the rewards vec is materialised
-        // just before dispatch.
-        let mut acc = RewardAccumulator::with_capacity(self.cells.len() / 8);
-        let use_gpu_hebbian = true;
-
-        // Pass 1 (GPU): per-cell candidate selection. Sentinel `num_foods`
-        // is "no match this tick". Empty population → no dispatch, empty
-        // candidates.
+    /// Eat-food Pass 1 on the GPU: per-cell candidate food selection,
+    /// submitted without waiting (see `tick`). Returns whether a dispatch was
+    /// encoded (no cells or no foods → nothing to select).
+    fn eat_food_dispatch(&mut self) -> bool {
         let n = self.cells.len();
         let n_foods = self.foods.len();
-        let candidates: Vec<Option<(usize, f32)>> = if n == 0 || n_foods == 0 {
-            vec![None; n]
-        } else {
+        if n == 0 || n_foods == 0 {
+            return false;
+        }
+        {
             let params = EatFoodParamsGpu {
                 num_cells: 0,
                 num_foods: 0,
@@ -3797,7 +3778,7 @@ impl World {
             // cells, not foods).
             gpu.profiler.resume();
             gpu.food_hash.dispatch(&s.lt_food_positions);
-            let result = gpu.eat_food.compute(
+            gpu.eat_food.encode(
                 &s.lt_positions,
                 &s.lt_headings,
                 &s.lt_pitches,
@@ -3811,6 +3792,46 @@ impl World {
                 params,
             );
             gpu.profiler.mark("eat_food");
+        }
+        true
+    }
+
+    fn eat_food(&mut self, dispatched: bool) {
+        // Sprint 43: food_grid lookup místo full sweep.
+        // Sprint 57: 3-pass paralelizace. Pass 1 paralelně vybere candidate
+        // food per cell (read-only test), Pass 2 sekvenčně resolvne race
+        // (first-cell-wins per food + Hebbian na CPU), Pass 3 swap_remove.
+        // GPU Hebbian zůstává na konci jako pre-Sprint-57.
+        //
+        // Wave N+: Pass 1 moved to GPU (`EatFoodGpu`). The CPU
+        // `SpatialGrid::for_each_in_radius` was the single largest hot
+        // spot (~27 % of CPU per `perf report`). The new path uploads
+        // food positions/kinds/ages + cell pose snapshots and reads back
+        // per-cell `(food_idx, value)` candidates. CPU still does Pass 2
+        // (race resolution) and Pass 3 (swap_remove) sequentially.
+        self.eaten_scratch.clear();
+        self.eaten_scratch.resize(self.foods.len(), false);
+
+        // Sprint 78: cell_id → idx map pro food share lookup. Reuse persistent
+        // scratch (built v `tick` start, cells layout v eat_food beze změny).
+        let id_to_idx = &self.id_to_idx_scratch;
+
+        // GPU Hebbian is the only path post wave N. Sprint 133 routes eat
+        // events through `RewardAccumulator`; the rewards vec is materialised
+        // just before dispatch.
+        let mut acc = RewardAccumulator::with_capacity(self.cells.len() / 8);
+        let use_gpu_hebbian = true;
+
+        // Pass 1 (GPU): per-cell candidate selection. Sentinel `num_foods`
+        // is "no match this tick". Empty population → no dispatch, empty
+        // candidates.
+        let n = self.cells.len();
+        let n_foods = self.foods.len();
+        let candidates: Vec<Option<(usize, f32)>> = if !dispatched {
+            vec![None; n]
+        } else {
+            let gpu = self.gpu_full.as_mut().expect("gpu_full Some");
+            let result = gpu.eat_food.await_result();
             let sentinel = n_foods as u32;
             (0..n)
                 .map(|i| {
