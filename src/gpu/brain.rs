@@ -421,8 +421,8 @@ impl BrainGpu {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);
-            let workgroups = (n as u32 + 63) / 64;
-            pass.dispatch_workgroups(workgroups, 1, 1);
+            // 1 workgroup = 1 cell.
+            pass.dispatch_workgroups(n as u32, 1, 1);
         }
         let hidden_bytes = (n * BRAIN_HIDDEN * std::mem::size_of::<f32>()) as u64;
         let outputs_bytes = (n * BRAIN_OUTPUTS * std::mem::size_of::<f32>()) as u64;
@@ -551,8 +551,8 @@ impl BrainGpu {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, bind_group, &[]);
-        let workgroups = (n as u32 + 63) / 64;
-        pass.dispatch_workgroups(workgroups, 1, 1);
+        // 1 workgroup = 1 cell.
+        pass.dispatch_workgroups(n as u32, 1, 1);
     }
 
     /// Per-cell `hidden_n` buffer (binding 5 of the forward pass), kept

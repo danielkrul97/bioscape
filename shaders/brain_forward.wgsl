@@ -1,4 +1,12 @@
-// Per-cell brain forward pass. Weights layout must match the Rust packing
+// Per-cell brain forward pass: one workgroup of 64 threads per cell. Thread
+// `tid` owns hidden neuron `tid` (L1 dot product) and output `tid` (L2 dot
+// product); lane 0 runs the sequential lateral-inhibition / LayerNorm
+// reductions in the same order as the former single-thread kernel. 1500
+// workgroups keep the GPU busy where 24 workgroups of one-cell-per-thread
+// left ~90% of it idle; the shared-memory operands change FMA contraction,
+// so results are not bit-identical to the single-thread version.
+//
+// Weights layout must match the Rust packing
 // in `lib::gpu` — keep BRAIN_WEIGHTS_PER_CELL in sync.
 //
 // Bindings:
@@ -38,12 +46,13 @@
 
 const BRAIN_INPUTS: u32 = 85u;
 const BRAIN_HIDDEN: u32 = 45u;
-const BRAIN_OUTPUTS: u32 = 15u;      // 12 motor/morph + 2 bond message + 1 vibration emit
+const BRAIN_OUTPUTS: u32 = 15u;
 const W1_OFFSET: u32 = 0u;
-const B1_OFFSET: u32 = 3825u;        // BRAIN_HIDDEN * BRAIN_INPUTS
-const W2_OFFSET: u32 = 3870u;        // B1_OFFSET + BRAIN_HIDDEN
-const B2_OFFSET: u32 = 4545u;        // W2_OFFSET + BRAIN_OUTPUTS * BRAIN_HIDDEN
-const WEIGHTS_PER_CELL: u32 = 4560u; // B2_OFFSET + BRAIN_OUTPUTS
+const B1_OFFSET: u32 = 3825u;
+const W2_OFFSET: u32 = 3870u;
+const B2_OFFSET: u32 = 4545u;
+const WEIGHTS_PER_CELL: u32 = 4560u;
+const WG_SIZE: u32 = 64u;
 
 struct Params {
     num_cells: u32,
@@ -52,9 +61,6 @@ struct Params {
     pad2: u32,
 }
 
-// Numerically stable softplus. For x > 20 the exp() saturates; cap to
-// `x` directly so we never overflow. Below that, `log(1 + exp(x))` is
-// the canonical form — log1p is not in WGSL.
 fn softplus(x: f32) -> f32 {
     let capped = min(x, 20.0);
     return log(1.0 + exp(capped));
@@ -67,137 +73,142 @@ fn softplus(x: f32) -> f32 {
 @group(0) @binding(4) var<storage, read_write> outputs: array<f32>;
 @group(0) @binding(5) var<storage, read> hidden_n: array<u32>;
 
-// Padé(3,2) tanh — mirrors CPU `tanh_fast_scalar` / `tanh_fast_simd`.
-// Both CPU SIMD chunks and scalar tail use the same approximation, so
-// the GPU path can apply it uniformly without busting the 1e-4 parity bound.
 fn tanh_fast(x: f32) -> f32 {
     let cx = clamp(x, -3.0, 3.0);
     let x2 = cx * cx;
     return cx * (27.0 + x2) / (27.0 + 9.0 * x2);
 }
 
+var<workgroup> in_shared: array<f32, BRAIN_INPUTS>;
+var<workgroup> pre_hid_shared: array<f32, BRAIN_HIDDEN>;
+var<workgroup> hidden_shared: array<f32, BRAIN_HIDDEN>;
+var<workgroup> pre_out_shared: array<f32, BRAIN_OUTPUTS>;
+var<workgroup> sp_cache: array<f32, BRAIN_HIDDEN>;
+var<workgroup> softplus_sum: f32;
+var<workgroup> l1_mean: f32;
+var<workgroup> l1_inv_std: f32;
+var<workgroup> l2_mean: f32;
+var<workgroup> l2_inv_std: f32;
+
 @compute @workgroup_size(64)
-fn forward(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let cell = gid.x;
+fn forward(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let cell = wg.x;
     if (cell >= params.num_cells) {
         return;
     }
+    let tid = lid.x;
+    let h_n = hidden_n[cell];
 
     let w_off = cell * WEIGHTS_PER_CELL;
     let i_off = cell * BRAIN_INPUTS;
     let h_off = cell * BRAIN_HIDDEN;
     let o_off = cell * BRAIN_OUTPUTS;
-
-    let h_n = hidden_n[cell];
-
-    // Without this cache, every BRAIN_HIDDEN outer iteration re-reads the
-    // same 77 storage slots — 50× redundant load instructions per cell.
-    var in_local: array<f32, BRAIN_INPUTS>;
-    for (var i: u32 = 0u; i < BRAIN_INPUTS; i = i + 1u) {
-        in_local[i] = inputs[i_off + i];
-    }
-
-    // Plain dot-product sum. Pre-S190 used Kahan compensated summation
-    // (4 FLOPs/iter vs 1) to keep the parity test's 1e-4 tolerance — but
-    // CPU `Brain::forward_with_state` uses plain summation too, so the only
-    // CPU↔GPU drift left to chase was tanh-implementation noise. Plain sum
-    // here stays within parity bounds in practice and saves ~3× FLOPs on the
-    // hottest kernel.
-    //
-    // Two-pass per layer: (1) compute pre-activations; (2) layer-norm over
-    // the active range, then tanh. Inactive (`h ≥ h_n`) slots stay at zero
-    // and are excluded from mean / variance to avoid biasing the norm.
     let w1_base = w_off + W1_OFFSET;
     let b1_base = w_off + B1_OFFSET;
-
-    // Pass 1: L1 pre-activations.
-    var pre_hid: array<f32, BRAIN_HIDDEN>;
-    for (var h: u32 = 0u; h < BRAIN_HIDDEN; h = h + 1u) {
-        let row_base = w1_base + h * BRAIN_INPUTS;
-        var sum: f32 = weights[b1_base + h];
-        for (var i: u32 = 0u; i < BRAIN_INPUTS; i = i + 1u) {
-            sum = sum + weights[row_base + i] * in_local[i];
-        }
-        pre_hid[h] = sum;
-    }
-
-    // Sprint 192: lateral inhibition. Compute `softplus(pre)` per active
-    // neuron, sum, then subtract `α × (sum − self_softplus) / (n − 1)`
-    // from each preact. `n_safe` avoids divide-by-zero on degenerate
-    // `h_n ≤ 1`; with `h_n = 1` there are no neighbours to inhibit, so
-    // the term is 0 and the path collapses to pre-S192 behaviour.
-    let alpha = params.lateral_inhibition_alpha;
-    if (alpha > 0.0 && h_n > 1u) {
-        // Cache softplus per neuron so the second pass doesn't recompute
-        // (45 × log+exp saved per cell per tick).
-        var sp_cache: array<f32, BRAIN_HIDDEN>;
-        var sp_sum: f32 = 0.0;
-        for (var h: u32 = 0u; h < h_n; h = h + 1u) {
-            let sp = softplus(pre_hid[h]);
-            sp_cache[h] = sp;
-            sp_sum = sp_sum + sp;
-        }
-        let inv_others = 1.0 / f32(h_n - 1u);
-        for (var h: u32 = 0u; h < h_n; h = h + 1u) {
-            let others = sp_sum - sp_cache[h];
-            pre_hid[h] = pre_hid[h] - alpha * others * inv_others;
-        }
-    }
-
-    // LayerNorm stats over the active range [0, h_n).
-    var sum_h: f32 = 0.0;
-    for (var h: u32 = 0u; h < h_n; h = h + 1u) {
-        sum_h = sum_h + pre_hid[h];
-    }
-    let inv_hn = 1.0 / max(f32(h_n), 1.0);
-    let mean_h = sum_h * inv_hn;
-    var var_h_sum: f32 = 0.0;
-    for (var h: u32 = 0u; h < h_n; h = h + 1u) {
-        let d = pre_hid[h] - mean_h;
-        var_h_sum = var_h_sum + d * d;
-    }
-    let inv_std_h = inverseSqrt(var_h_sum * inv_hn + 1e-6);
-
-    // Pass 2: apply normalization + tanh. Dead-zone stays at zero.
-    var hid: array<f32, BRAIN_HIDDEN>;
-    for (var h: u32 = 0u; h < BRAIN_HIDDEN; h = h + 1u) {
-        var act: f32;
-        if (h < h_n) {
-            let normed = (pre_hid[h] - mean_h) * inv_std_h;
-            act = tanh_fast(normed);
-        } else {
-            act = 0.0;
-        }
-        hid[h] = act;
-        hidden[h_off + h] = act;
-    }
-
-    // L2: same two-pass treatment over the fixed BRAIN_OUTPUTS range.
     let w2_base = w_off + W2_OFFSET;
     let b2_base = w_off + B2_OFFSET;
-    var pre_out: array<f32, BRAIN_OUTPUTS>;
-    for (var o: u32 = 0u; o < BRAIN_OUTPUTS; o = o + 1u) {
-        let row_base = w2_base + o * BRAIN_HIDDEN;
-        var sum: f32 = weights[b2_base + o];
-        for (var h: u32 = 0u; h < BRAIN_HIDDEN; h = h + 1u) {
-            sum = sum + weights[row_base + h] * hid[h];
+
+    if (tid < BRAIN_INPUTS) {
+        in_shared[tid] = inputs[i_off + tid];
+    }
+    let tid2 = tid + WG_SIZE;
+    if (tid2 < BRAIN_INPUTS) {
+        in_shared[tid2] = inputs[i_off + tid2];
+    }
+    workgroupBarrier();
+
+    if (tid < h_n) {
+        let row_base = w1_base + tid * BRAIN_INPUTS;
+        var sum: f32 = weights[b1_base + tid];
+        for (var i: u32 = 0u; i < BRAIN_INPUTS; i = i + 1u) {
+            sum = sum + weights[row_base + i] * in_shared[i];
         }
-        pre_out[o] = sum;
+        pre_hid_shared[tid] = sum;
     }
-    var sum_o: f32 = 0.0;
-    for (var o: u32 = 0u; o < BRAIN_OUTPUTS; o = o + 1u) {
-        sum_o = sum_o + pre_out[o];
+    workgroupBarrier();
+
+    let alpha = params.lateral_inhibition_alpha;
+    if (alpha > 0.0 && h_n > 1u) {
+        if (tid < h_n) {
+            sp_cache[tid] = softplus(pre_hid_shared[tid]);
+        }
+        workgroupBarrier();
+        if (tid == 0u) {
+            var sp: f32 = 0.0;
+            for (var h: u32 = 0u; h < h_n; h = h + 1u) {
+                sp = sp + sp_cache[h];
+            }
+            softplus_sum = sp;
+        }
+        workgroupBarrier();
+        if (tid < h_n) {
+            let others = softplus_sum - sp_cache[tid];
+            let inv_others = 1.0 / f32(h_n - 1u);
+            pre_hid_shared[tid] = pre_hid_shared[tid] - alpha * others * inv_others;
+        }
+        workgroupBarrier();
     }
-    let inv_on = 1.0 / f32(BRAIN_OUTPUTS);
-    let mean_o = sum_o * inv_on;
-    var var_o_sum: f32 = 0.0;
-    for (var o: u32 = 0u; o < BRAIN_OUTPUTS; o = o + 1u) {
-        let d = pre_out[o] - mean_o;
-        var_o_sum = var_o_sum + d * d;
+
+    if (tid == 0u) {
+        var sum_h: f32 = 0.0;
+        for (var h: u32 = 0u; h < h_n; h = h + 1u) {
+            sum_h = sum_h + pre_hid_shared[h];
+        }
+        let inv_hn = 1.0 / max(f32(h_n), 1.0);
+        let mean = sum_h * inv_hn;
+        var var_sum: f32 = 0.0;
+        for (var h: u32 = 0u; h < h_n; h = h + 1u) {
+            let d = pre_hid_shared[h] - mean;
+            var_sum = var_sum + d * d;
+        }
+        l1_mean = mean;
+        l1_inv_std = inverseSqrt(var_sum * inv_hn + 1e-6);
     }
-    let inv_std_o = inverseSqrt(var_o_sum * inv_on + 1e-6);
-    for (var o: u32 = 0u; o < BRAIN_OUTPUTS; o = o + 1u) {
-        let normed = (pre_out[o] - mean_o) * inv_std_o;
-        outputs[o_off + o] = tanh_fast(normed);
+    workgroupBarrier();
+
+    if (tid < h_n) {
+        let normed = (pre_hid_shared[tid] - l1_mean) * l1_inv_std;
+        let act = tanh_fast(normed);
+        hidden_shared[tid] = act;
+        hidden[h_off + tid] = act;
+    } else if (tid < BRAIN_HIDDEN) {
+        hidden_shared[tid] = 0.0;
+        hidden[h_off + tid] = 0.0;
+    }
+    workgroupBarrier();
+
+    if (tid < BRAIN_OUTPUTS) {
+        let row_base = w2_base + tid * BRAIN_HIDDEN;
+        var sum: f32 = weights[b2_base + tid];
+        for (var h: u32 = 0u; h < BRAIN_HIDDEN; h = h + 1u) {
+            sum = sum + weights[row_base + h] * hidden_shared[h];
+        }
+        pre_out_shared[tid] = sum;
+    }
+    workgroupBarrier();
+
+    if (tid == 0u) {
+        var sum_o: f32 = 0.0;
+        for (var o: u32 = 0u; o < BRAIN_OUTPUTS; o = o + 1u) {
+            sum_o = sum_o + pre_out_shared[o];
+        }
+        let inv_on = 1.0 / f32(BRAIN_OUTPUTS);
+        let mean = sum_o * inv_on;
+        var var_sum: f32 = 0.0;
+        for (var o: u32 = 0u; o < BRAIN_OUTPUTS; o = o + 1u) {
+            let d = pre_out_shared[o] - mean;
+            var_sum = var_sum + d * d;
+        }
+        l2_mean = mean;
+        l2_inv_std = inverseSqrt(var_sum * inv_on + 1e-6);
+    }
+    workgroupBarrier();
+
+    if (tid < BRAIN_OUTPUTS) {
+        let normed = (pre_out_shared[tid] - l2_mean) * l2_inv_std;
+        outputs[o_off + tid] = tanh_fast(normed);
     }
 }
