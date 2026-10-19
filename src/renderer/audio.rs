@@ -1,6 +1,6 @@
 //! Vibration sonification — the camera is treated as a virtual mechanoreceptor.
 //!
-//! Every Bevy `Update` we sample the `VibrationResource` field at the camera
+//! Every Bevy `Update` we sample the shared `World::vibration` field at the
 //! position (amp + gradient), smooth the signals, and write them into fundsp
 //! `Shared` atomics that drive a pink-noise → SVF lowpass → stereo-pan graph
 //! running on a dedicated cpal output thread.
@@ -187,8 +187,8 @@ fn sample_vibration_at_camera(
     let Ok(cam_xf) = camera.single() else {
         return;
     };
-    // Read the live `World.vibration` field (the renderer-side
-    // `VibrationResource` mirror is unscheduled since S178 and stays at zero).
+    // Read the CPU shadow of the GPU vibration field (refreshed at ~10 Hz by
+    // `gizmos::sync_vibration_shadow`).
     // Sample at the orbit focus, not the camera eye — the camera sits ~3000
     // units above the scene, far outside the vibration grid's thin z-slab
     // (|z| ≤ 100), so `sample` at the eye would always return 0.0.

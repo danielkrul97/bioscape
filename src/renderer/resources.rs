@@ -1,9 +1,5 @@
-use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
-use bioscape::{
-    EventCalendar, ObstacleField, SimClock, SmellField, WorldMap, INITIAL_CELLS,
-    N_PHEROMONE_CHANNELS,
-};
+use bioscape::{EventCalendar, SimClock, INITIAL_CELLS};
 use rustc_hash::FxHashMap;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -184,12 +180,6 @@ impl CellSlotMap {
 pub(super) struct CellMesh(pub(super) Handle<Mesh>);
 
 #[derive(Resource)]
-pub(super) struct FoodMesh(pub(super) Handle<Mesh>);
-
-#[derive(Resource)]
-pub(super) struct FoodMaterial(pub(super) Handle<StandardMaterial>);
-
-#[derive(Resource)]
 pub(super) struct SpikeMesh(pub(super) Handle<Mesh>);
 
 #[derive(Resource)]
@@ -246,66 +236,11 @@ impl OrbitCamera {
     }
 }
 
-#[derive(Resource)]
-#[allow(dead_code)]
-pub(super) struct SmellResource(pub(super) SmellField);
-
-/// Sprint 126: multi-channel pheromone fields. Pole `[SmellField; N_PHEROMONE_CHANNELS]`
-/// — každý kanál má vlastní decay/diffusion (viz `PHEROMONE_DECAY_PER_CH` / `_DIFFUSION_PER_CH`).
-/// ch0 = slow (mating-friendly, backward-compat), ch1 medium, ch2 fast (bursty).
-#[derive(Resource)]
-pub(super) struct PheromoneResource {
-    pub(super) fields: [SmellField; bioscape::N_PHEROMONE_CHANNELS],
-}
-
-/// Motion-driven mechanosensory field. Reuses `SmellField` (3D scalar with
-/// diffusion + decay); deposit per cell happens in `update_vibration_field`.
-/// CPU-only — no GPU shader counterpart.
-#[derive(Resource)]
-pub(super) struct VibrationResource(pub(super) SmellField);
-
 /// Sprint 128: cooperative food packets. Vec uloženo přímo v Resource (žádná
 /// per-node Entity — coop food má jen pozici a stav, žádné rendering aspekty
 /// v této verzi).
 #[derive(Resource, Default)]
 pub(super) struct CoopFoodResource(pub(super) Vec<bioscape::CoopFood>);
-
-#[derive(Resource)]
-pub(super) struct WorldMapResource(pub(super) WorldMap);
-
-/// Maze world toggle. When `field` is `Some`, the renderer routes wall
-/// collision (`step_cells`), masked diffusion (smell/pheromone/vibration
-/// fields) and vision LOS (`cells_brain_act`) through the maze-aware code
-/// paths, and a set of `MazeWallEntity` boxes is rendered for the occupied
-/// voxels. Pressing `KeyL` flips this — toggling fully allocates or
-/// deallocates the obstacle field + per-grid masks. Diffusion masks are
-/// precomputed once at allocation; the mask resolutions match
-/// `SmellField` / pheromone / vibration grid sizes so per-tick lookup is a
-/// flat indexing op.
-#[derive(Resource, Default)]
-pub(super) struct MazeWorld {
-    pub(super) field: Option<ObstacleField>,
-    pub(super) smell_mask: Option<Vec<bool>>,
-    pub(super) pheromone_masks: [Option<Vec<bool>>; N_PHEROMONE_CHANNELS],
-    pub(super) vibration_mask: Option<Vec<bool>>,
-}
-
-impl MazeWorld {
-    pub(super) fn is_active(&self) -> bool {
-        self.field.is_some()
-    }
-}
-
-/// Wave 3: bundle `MazeWorld` + `CoopFoodResource` into one `SystemParam`
-/// so `cells_brain_act` can carry both without crossing Bevy's 16-param
-/// system cap. The two fields together replace the previous `coop_foods`
-/// param; net result is 15 params with maze access in scope.
-#[derive(SystemParam)]
-#[allow(dead_code)]
-pub(super) struct MazeAndCoop<'w> {
-    pub(super) maze: Res<'w, MazeWorld>,
-    pub(super) coop_foods: Res<'w, CoopFoodResource>,
-}
 
 #[derive(Resource, Clone)]
 pub(super) struct ScreencastConfig {

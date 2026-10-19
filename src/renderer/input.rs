@@ -1,30 +1,24 @@
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bioscape::{
-    reject_food_for_richness, EventCalendar, Food, MazeDifficulty, ObstacleField,
-    ShockScheduleConfig, SimClock, SmellField, GENERATIONS_PER_EPOCH, MAX_SPAWN_ATTEMPTS,
-    N_PHEROMONE_CHANNELS, PHEROMONE_GRID_RES, PHEROMONE_GRID_RES_Z, SMELL_GRID_RES,
-    SMELL_GRID_RES_Z, SPIKE_SLOTS, TICKS_PER_GENERATION, VIBRATION_GRID_RES, VIBRATION_GRID_RES_Z,
-    WORLD_HALF, WORLD_MAP_SEED,
+    EventCalendar, MazeDifficulty, ShockScheduleConfig, SimClock, GENERATIONS_PER_EPOCH,
+    SPIKE_SLOTS, TICKS_PER_GENERATION, WORLD_HALF, WORLD_MAP_SEED,
 };
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 
 use super::components::{
-    CellEntity, FoodEntity, MazeWallEntity, SpikeEntity, StatsRoot, WorldMapOverlay,
+    CellEntity, CellView, MazeWallEntity, SpikeEntity, StatsRoot, WorldMapOverlay,
 };
 use super::gizmos::ShowVibration;
 use super::godmode::{GodMenuRoot, GodMode, GodModeState};
 use super::material::{adhesion_material, cell_rotation, cell_scale, BioMaterial};
 use super::resources::{
     AdhesionMaterials, CellEntityLookups, CellEntityPool, CellMesh, CellSlotMap, Clock,
-    ContactProgress, CoopFoodResource, EventCalendarResource, FoodDensityFactor, FoodMaterial,
-    FoodMesh, MazeWorld, NextCellId, PheromoneResource, SimRng, SimWorld, SmellResource,
-    SpikeMaterial, SpikeMesh, TickCounter, VibrationResource, WorldExtent, WorldMapResource,
+    ContactProgress, CoopFoodResource, EventCalendarResource, FoodDensityFactor, NextCellId,
+    SimRng, SimWorld, SpikeMaterial, SpikeMesh, TickCounter,
 };
-use super::resources_gpu::GpuFullPipeline;
 use super::sim_config::SimConfig;
-use super::world_map::food_target;
 
 pub(super) fn speed_input(keys: Res<ButtonInput<KeyCode>>, mut time: ResMut<Time<Virtual>>) {
     if keys.just_pressed(KeyCode::Space) {
@@ -132,62 +126,41 @@ pub(super) fn toggle_world_map_overlay(
     }
 }
 
-/// `KeyL` toggle for the maze world. Off → On allocates an `ObstacleField`
-/// (medium difficulty by default), precomputes the per-grid Neumann masks,
-/// and spawns one wall-voxel mesh per occupied voxel. On → Off deallocates
-/// everything and despawns every `MazeWallEntity`. The seed mirrors the
-/// renderer's `WORLD_MAP_SEED` so each session generates the same maze
-/// across toggles within that session. Note: when the GPU full pipeline is
-/// active (default), wall collision / LOS / mask diffusion are CPU-only
-/// code paths that the GPU systems bypass — the visual walls render but
-/// cells will pass through them. Restart with `BIOSCAPE_GPU_FULL=0` to use
-/// maze physics. Wave 2 brings GPU shader parity.
+/// `KeyL` toggles the maze on the shared `World` (its `obstacles` are the
+/// source of truth): on → `rebuild_maze`
+/// (medium difficulty; the seed walks so each toggle gets a fresh layout) and
+/// one wall-voxel mesh per occupied voxel; off → `clear_maze` and despawn the
+/// walls. The GPU step / sensor / field shaders pick the change up from the
+/// world's own uploads.
 pub(super) fn toggle_maze_world(
     keys: Res<ButtonInput<KeyCode>>,
-    mut maze: ResMut<MazeWorld>,
+    mut sim_world: ResMut<SimWorld>,
     walls: Query<Entity, With<MazeWallEntity>>,
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    gpu_full: Option<ResMut<super::resources_gpu::GpuFullPipeline>>,
 ) {
     if !keys.just_pressed(KeyCode::KeyL) {
         return;
     }
-    if maze.is_active() {
+    if sim_world.0.obstacles.is_some() {
         info!("maze: off");
-        maze.field = None;
-        maze.smell_mask = None;
-        maze.pheromone_masks = std::array::from_fn(|_| None);
-        maze.vibration_mask = None;
+        sim_world.0.clear_maze();
         for entity in &walls {
             commands.entity(entity).despawn();
         }
-        // Wave 4: clear GPU masks so the diffusion path falls back to
-        // homogeneous behavior. Step shader leaves the mask buffer alone
-        // (maze_active flag flips off via params next dispatch).
-        if let Some(mut gpu) = gpu_full {
-            gpu.smell.clear_obstacle_mask();
-            gpu.pheromone.clear_obstacle_mask();
-            gpu.vibration.clear_obstacle_mask();
-            // FoodSpawn obstacle mask is read only when `obstacle_active`
-            // param is set; the next spawn_food dispatch will pass 0 and
-            // skip the mask binding regardless of buffer content.
-            let _ = &gpu.food_spawn;
-        }
         return;
     }
-    let field = ObstacleField::new_maze(WORLD_HALF, WORLD_MAP_SEED, MazeDifficulty::Medium);
+    sim_world
+        .0
+        .rebuild_maze(MazeDifficulty::Medium, WORLD_MAP_SEED);
+    let Some(field) = sim_world.0.obstacles.as_ref() else {
+        return;
+    };
     info!(
         "maze: on (medium, {}×{} voxels, goal at [{:.0}, {:.0}])",
         field.resolution[0], field.resolution[1], field.goal_position[0], field.goal_position[1]
     );
-    let smell_mask = Some(field.mask_for_grid([SMELL_GRID_RES, SMELL_GRID_RES, SMELL_GRID_RES_Z]));
-    let pheromone_masks: [Option<Vec<bool>>; N_PHEROMONE_CHANNELS] = std::array::from_fn(|_| {
-        Some(field.mask_for_grid([PHEROMONE_GRID_RES, PHEROMONE_GRID_RES, PHEROMONE_GRID_RES_Z]))
-    });
-    let vibration_mask =
-        Some(field.mask_for_grid([VIBRATION_GRID_RES, VIBRATION_GRID_RES, VIBRATION_GRID_RES_Z]));
     let cs = field.voxel_size();
     let half_z = WORLD_HALF[2];
     let wall_mesh = meshes.add(Cuboid::new(cs[0], cs[1], 2.0 * half_z).mesh());
@@ -214,29 +187,6 @@ pub(super) fn toggle_maze_world(
             ));
         }
     }
-    // Wave 4: upload mask to GPU step shader + per-grid masks to FieldGpu
-    // so in-shader collision and masked diffusion both see walls.
-    if let Some(mut gpu) = gpu_full {
-        let packed = field.packed_for_gpu();
-        let smell_mask_for_gpu =
-            field.mask_for_grid([SMELL_GRID_RES, SMELL_GRID_RES, SMELL_GRID_RES_Z]);
-        let phero_mask_for_gpu =
-            field.mask_for_grid([PHEROMONE_GRID_RES, PHEROMONE_GRID_RES, PHEROMONE_GRID_RES_Z]);
-        let vib_mask_for_gpu =
-            field.mask_for_grid([VIBRATION_GRID_RES, VIBRATION_GRID_RES, VIBRATION_GRID_RES_Z]);
-        gpu.step.upload_maze(&packed);
-        gpu.sensor.upload_maze(&packed);
-        gpu.smell.upload_obstacle_mask(&smell_mask_for_gpu);
-        gpu.pheromone.upload_obstacle_mask(&phero_mask_for_gpu);
-        gpu.vibration.upload_obstacle_mask(&vib_mask_for_gpu);
-        // Wave J port: food spawn shader rejects candidates inside walls
-        // using the same packed mask as the step / sensor shaders.
-        gpu.food_spawn.upload_obstacle(&packed);
-    }
-    maze.field = Some(field);
-    maze.smell_mask = smell_mask;
-    maze.pheromone_masks = pheromone_masks;
-    maze.vibration_mask = vibration_mask;
 }
 
 #[derive(SystemParam)]
@@ -244,8 +194,6 @@ pub(super) struct RestartAssets<'w> {
     pub(super) cell_mesh: Res<'w, CellMesh>,
     pub(super) spike_mesh: Res<'w, SpikeMesh>,
     pub(super) spike_material: Res<'w, SpikeMaterial>,
-    pub(super) food_mesh: Res<'w, FoodMesh>,
-    pub(super) food_material: Res<'w, FoodMaterial>,
 }
 
 #[derive(SystemParam)]
@@ -275,33 +223,22 @@ pub(super) struct RestartSimResources<'w> {
 #[derive(SystemParam)]
 pub(super) struct RestartEntities<'w, 's> {
     pub(super) cells: Query<'w, 's, Entity, With<CellEntity>>,
-    pub(super) foods: Query<'w, 's, Entity, With<FoodEntity>>,
     pub(super) spikes: Query<'w, 's, Entity, With<SpikeEntity>>,
     pub(super) menus: Query<'w, 's, Entity, With<GodMenuRoot>>,
+    pub(super) walls: Query<'w, 's, Entity, With<MazeWallEntity>>,
 }
 
 /// `KeyR` restarts the simulation in place: despawn all entities, rebuild
 /// the shared `SimWorld` from `SimConfig` (matching the original startup),
 /// and respawn visual entities sized to the freshly-initialised world.
-/// Camera, maze toggle and time speed are preserved.
-///
-/// Sprint 184: pre-S184 restart only reset the renderer-side scaffolding
-/// and spawned fresh `CellEntity` items from a thread-local `rand::rng()`;
-/// `SimWorld` was left untouched, so the next `sync_simworld_to_cellentity`
-/// immediately overwrote the new entities with the old, in-flight sim
-/// state. The fix rebuilds the shared world (the only canonical sim
-/// state) and lets the legacy GPU pipeline tag along on the upload it
-/// still mirrors.
+/// Camera and time speed are preserved; the maze follows the config.
 pub(super) fn restart_simulation(
     keys: Res<ButtonInput<KeyCode>>,
     mut commands: Commands,
     entities: RestartEntities,
-    extent: Res<WorldExtent>,
-    world_map_res: Res<WorldMapResource>,
     assets: RestartAssets,
     mut registries: RestartRegistries,
     mut sim_res: RestartSimResources,
-    gpu_full: ResMut<GpuFullPipeline>,
 ) {
     if !keys.just_pressed(KeyCode::KeyR) {
         return;
@@ -310,13 +247,13 @@ pub(super) fn restart_simulation(
     for entity in &entities.cells {
         commands.entity(entity).despawn();
     }
-    for entity in &entities.foods {
-        commands.entity(entity).despawn();
-    }
     for entity in &entities.spikes {
         commands.entity(entity).despawn();
     }
     for entity in &entities.menus {
+        commands.entity(entity).despawn();
+    }
+    for entity in &entities.walls {
         commands.entity(entity).despawn();
     }
 
@@ -338,24 +275,6 @@ pub(super) fn restart_simulation(
     // ref and panic on `insert<CellEntity>`. Clear the pool alongside the
     // slot_map so the post-restart world starts with a fresh entity pool.
     registries.pool.free_cells.clear();
-
-    let half = extent.as_array();
-    commands.insert_resource(SmellResource(SmellField::new(
-        [SMELL_GRID_RES, SMELL_GRID_RES, SMELL_GRID_RES_Z],
-        half,
-    )));
-    commands.insert_resource(PheromoneResource {
-        fields: std::array::from_fn(|_| {
-            SmellField::new(
-                [PHEROMONE_GRID_RES, PHEROMONE_GRID_RES, PHEROMONE_GRID_RES_Z],
-                half,
-            )
-        }),
-    });
-    commands.insert_resource(VibrationResource(SmellField::new(
-        [VIBRATION_GRID_RES, VIBRATION_GRID_RES, VIBRATION_GRID_RES_Z],
-        half,
-    )));
 
     let config: &SimConfig = &sim_res.sim_config;
     let mut new_sim_rng = StdRng::seed_from_u64(config.seed);
@@ -402,7 +321,7 @@ pub(super) fn restart_simulation(
         );
         let entity = commands
             .spawn((
-                CellEntity(*cell),
+                CellEntity(CellView::from(cell)),
                 Mesh3d(assets.cell_mesh.0.clone()),
                 MeshMaterial3d(mat),
                 Transform::from_xyz(cell.position[0], cell.position[1], cell.position[2])
@@ -425,46 +344,14 @@ pub(super) fn restart_simulation(
         registries.slot_map.allocate(entity);
     }
 
-    gpu_full
-        .cells
-        .upload_brains(new_world.cells.iter().map(|c| &c.genome.brain));
-    gpu_full
-        .cells
-        .upload_xoshiro_seeds(new_world.cells.iter().map(|c| c.cell_id));
-    let turn_rates: Vec<f32> = new_world.cells.iter().map(|c| c.genome.turn_rate).collect();
-    gpu_full.cells.upload_turn_rates(&turn_rates);
-    gpu_full.cells.zero_persistent_state();
-
     let new_cell_count = new_world.cells.len();
     let new_food_count = new_world.foods.len();
     sim_res.sim_world.0 = new_world;
     sim_res.sim_rng.0 = new_sim_rng;
     sim_res.event_calendar.0 = new_calendar;
 
-    let mut food_rng = rand::rng();
-    let initial_food = food_target(&extent, 1.0);
-    for _ in 0..initial_food {
-        let mut food = Food::random(&mut food_rng, half);
-        for _ in 0..MAX_SPAWN_ATTEMPTS {
-            let richness = world_map_res
-                .0
-                .sample([food.position[0], food.position[1], 0.0]);
-            if !reject_food_for_richness(&mut food_rng, richness) {
-                break;
-            }
-            food = Food::random(&mut food_rng, half);
-        }
-        commands.spawn((
-            FoodEntity(food),
-            Mesh3d(assets.food_mesh.0.clone()),
-            MeshMaterial3d(assets.food_material.0.clone()),
-            Transform::from_xyz(food.position[0], food.position[1], food.position[2]),
-            Visibility::Hidden,
-        ));
-    }
-
     info!(
-        "sim: restarted (seed={}, sim cells={}, sim food={}, visual food={})",
-        config.seed, new_cell_count, new_food_count, initial_food
+        "sim: restarted (seed={}, sim cells={}, sim food={})",
+        config.seed, new_cell_count, new_food_count
     );
 }

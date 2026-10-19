@@ -1,17 +1,8 @@
-use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
-use bioscape::{
-    Cell, CoopFood, Food, FoodKind, ShockEvent, ShockKind, SmellField, SPIKE_SLOTS, WORLD_HALF,
-};
+use bioscape::{Cell, CoopFood, Food, FoodKind, ShockEvent, ShockKind, WORLD_HALF};
 use rand::Rng;
 
-use super::components::{CellEntity, FoodEntity, SpikeEntity};
-use super::material::{adhesion_material, cell_rotation, cell_scale, BioMaterial};
-use super::resources::{
-    AdhesionMaterials, CellMesh, CellSlotMap, Clock, CoopFoodResource, EventCalendarResource,
-    FoodMaterial, FoodMesh, NextCellId, PheromoneResource, SpikeMaterial, SpikeMesh, WorldExtent,
-};
-use super::resources_gpu::GpuFullPipeline;
+use super::resources::{SimWorld, WorldExtent};
 
 /// Click-vs-drag threshold in pixels. Below this, RMB release opens the menu;
 /// above it, the user is dragging the camera.
@@ -106,35 +97,6 @@ pub(super) struct GodMenuRoot;
 #[derive(Component)]
 pub(super) struct GodMenuButton(pub(super) GodAction);
 
-/// Bundle of mesh/material handles consumed by the action handler. Bundling
-/// keeps the `god_mode_handle_action` parameter count under Bevy's tuple cap.
-#[derive(SystemParam)]
-pub(super) struct SpawnAssets<'w> {
-    pub(super) cell_mesh: Res<'w, CellMesh>,
-    pub(super) food_mesh: Res<'w, FoodMesh>,
-    pub(super) food_material: Res<'w, FoodMaterial>,
-    pub(super) spike_mesh: Res<'w, SpikeMesh>,
-    pub(super) spike_material: Res<'w, SpikeMaterial>,
-}
-
-/// Mutable resource bundle for the action handler. Same reasoning as
-/// `SpawnAssets`.
-#[derive(SystemParam)]
-pub(super) struct SpawnRegistries<'w> {
-    pub(super) adhesion_materials: ResMut<'w, AdhesionMaterials>,
-    pub(super) bio_materials: ResMut<'w, Assets<BioMaterial>>,
-    pub(super) slot_map: ResMut<'w, CellSlotMap>,
-    pub(super) next_cell_id: ResMut<'w, NextCellId>,
-}
-
-/// World-state resource bundle written to by various god-mode actions.
-#[derive(SystemParam)]
-pub(super) struct WorldState<'w> {
-    pub(super) events: ResMut<'w, EventCalendarResource>,
-    pub(super) coop: ResMut<'w, CoopFoodResource>,
-    pub(super) pheromone: ResMut<'w, PheromoneResource>,
-}
-
 /// Cast cursor screen position onto the z=0 world plane.
 fn cursor_to_world(
     window: &Window,
@@ -216,16 +178,14 @@ pub(super) fn god_mode_input(
 /// Interaction::Pressed is consumed first; when the menu is open and the user
 /// clicks outside (no Pressed interaction), the next-tick `god_mode_input`
 /// sees the LMB-just-pressed and closes via `close_menu_on_outside_click`.
+/// Every action writes straight into the shared `World`, which is the only
+/// state the simulation reads.
 pub(super) fn god_mode_handle_action(
     interactions: Query<(&Interaction, &GodMenuButton), Changed<Interaction>>,
     menu_roots: Query<Entity, With<GodMenuRoot>>,
     extent: Res<WorldExtent>,
-    clock: Res<Clock>,
-    assets: SpawnAssets,
     mut god: ResMut<GodMode>,
-    mut registries: SpawnRegistries,
-    mut world_state: WorldState,
-    gpu_full: Option<ResMut<GpuFullPipeline>>,
+    mut sim_world: ResMut<SimWorld>,
     mut commands: Commands,
 ) {
     let GodModeState::MenuOpen { world_pos } = god.state else {
@@ -244,127 +204,68 @@ pub(super) fn god_mode_handle_action(
 
     let half = extent.as_array();
     let mut rng = rand::rng();
+    let world = &mut sim_world.0;
+    info!(
+        "god-mode: {:?} at [{:.0}, {:.0}, {:.0}]",
+        action, world_pos.x, world_pos.y, world_pos.z
+    );
     match action {
         GodAction::BigFood => {
-            spawn_food_cluster(
-                &mut commands,
-                &assets.food_mesh,
-                &assets.food_material,
-                world_pos,
-                50,
-                30.0,
-                FoodKind::Plant,
-                half,
-                &mut rng,
-            );
+            spawn_food_cluster(&mut world.foods, world_pos, 50, 30.0, FoodKind::Plant, half, &mut rng);
         }
         GodAction::FoodCluster => {
-            spawn_food_cluster(
-                &mut commands,
-                &assets.food_mesh,
-                &assets.food_material,
-                world_pos,
-                8,
-                12.0,
-                FoodKind::Plant,
-                half,
-                &mut rng,
-            );
+            spawn_food_cluster(&mut world.foods, world_pos, 8, 12.0, FoodKind::Plant, half, &mut rng);
         }
         GodAction::Carrion => {
-            spawn_food_cluster(
-                &mut commands,
-                &assets.food_mesh,
-                &assets.food_material,
-                world_pos,
-                12,
-                15.0,
-                FoodKind::Carrion,
-                half,
-                &mut rng,
-            );
+            spawn_food_cluster(&mut world.foods, world_pos, 12, 15.0, FoodKind::Carrion, half, &mut rng);
         }
         GodAction::SpawnCell => {
-            let cell_id = registries.next_cell_id.0;
-            registries.next_cell_id.0 += 1;
+            let cell_id = world.next_cell_id;
+            world.next_cell_id += 1;
             // Brand new lineage — distinct from any existing one.
             let lineage_id = cell_id;
-            let mut cell = Cell::random(&mut rng, half, lineage_id, clock.0.generation, cell_id);
+            let mut cell = Cell::random(&mut rng, half, lineage_id, world.clock.generation, cell_id);
             cell.position = [world_pos.x, world_pos.y, world_pos.z];
-            let mat = adhesion_material(
-                &mut registries.adhesion_materials,
-                &mut registries.bio_materials,
-                cell.genome.adhesion_type,
-            );
-            let cell_id_for_seed = cell.cell_id;
-            let turn_rate = cell.genome.turn_rate;
-            let cppn_copy = cell.genome.cppn;
-            let entity = commands
-                .spawn((
-                    CellEntity(cell),
-                    Mesh3d(assets.cell_mesh.0.clone()),
-                    MeshMaterial3d(mat),
-                    Transform::from_xyz(cell.position[0], cell.position[1], cell.position[2])
-                        .with_rotation(cell_rotation(cell.heading, cell.pitch))
-                        .with_scale(cell_scale(&cell.phenotype)),
-                ))
-                .id();
-            for slot in 0..SPIKE_SLOTS as u8 {
-                commands.spawn((
-                    SpikeEntity {
-                        owner: entity,
-                        slot,
-                    },
-                    Mesh3d(assets.spike_mesh.0.clone()),
-                    MeshMaterial3d(assets.spike_material.0.clone()),
-                    Transform::default(),
-                    Visibility::Hidden,
-                ));
+            if world.spawn_cell(cell) {
+                info!("god-mode: population now {}", world.cells.len());
+            } else {
+                warn!("god-mode: cell capacity reached, spawn ignored");
             }
-            let slot = registries.slot_map.allocate(entity);
-            if let Some(mut gpu) = gpu_full {
-                gpu.cells.upload_xoshiro_seed_at(slot, cell_id_for_seed);
-                gpu.cells.upload_turn_rate_at(slot, turn_rate);
-                // Re-used slot may carry Hebbian traces / recurrent state
-                // from a previous occupant; reset before CPPN dispatch.
-                gpu.cells.reset_persistent_brain_state_at(slot);
-                let pipeline = &mut *gpu;
-                pipeline
-                    .cppn
-                    .dispatch(&[(slot, &cppn_copy)], &pipeline.cells);
-            }
-            let _ = slot;
         }
         GodAction::CoopFood => {
             let pos = [world_pos.x, world_pos.y, world_pos.z];
-            world_state.coop.0.push(CoopFood::new(pos, clock.0.tick));
+            let tick = world.clock.tick;
+            world.coop_foods.push(CoopFood::new(pos, tick));
         }
         GodAction::PheromoneBurst => {
             // Channel 0 = mating-friendly slow channel. Strong injection so it
-            // shows up in the field even after one decay tick.
-            let pos = [world_pos.x, world_pos.y, world_pos.z];
-            // Splash a 3×3×1 stencil for visibility; SmellField smooths it
-            // out via diffusion next tick.
-            for dx in -1..=1 {
-                for dy in -1..=1 {
-                    let p = [pos[0] + dx as f32 * 6.0, pos[1] + dy as f32 * 6.0, pos[2]];
-                    SmellField::add_source(&mut world_state.pheromone.fields[0], p, 8.0);
+            // shows up in the field even after one decay tick; a 3×3 stencil
+            // for visibility, diffusion smooths it out next tick.
+            if let Some(gpu) = world.gpu_full.as_mut() {
+                let pos = [world_pos.x, world_pos.y, world_pos.z];
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        let p = [pos[0] + dx as f32 * 6.0, pos[1] + dy as f32 * 6.0, pos[2]];
+                        gpu.pheromone.add_source(p, 8.0);
+                    }
                 }
             }
         }
         GodAction::HazardPulse => {
             let radius = 80.0_f32.min(WORLD_HALF[0] * 0.5);
-            world_state.events.0.events.push(ShockEvent {
+            world.events.events.push(ShockEvent {
                 kind: ShockKind::HazardPulse,
-                start_gen: clock.0.generation,
+                start_gen: world.clock.generation,
                 duration_gen: 10,
                 ramp_gens: 2,
                 intensity: 1.0,
                 center_xy: Some([world_pos.x, world_pos.y]),
                 radius: Some(radius),
             });
-            // Re-sort so `active()` order stays stable.
-            world_state.events.0.events.sort_by_key(|e| e.start_gen);
+            // Re-sort so `active()` order stays stable and the per-tick event
+            // cursor (`refresh_active_events`) sees a monotone calendar.
+            world.events.events.sort_by_key(|e| e.start_gen);
+            world.first_live_event_idx = 0;
         }
     }
 
@@ -484,9 +385,7 @@ pub(super) fn god_mode_button_hover(
 }
 
 fn spawn_food_cluster(
-    commands: &mut Commands,
-    food_mesh: &FoodMesh,
-    food_material: &FoodMaterial,
+    foods: &mut Vec<Food>,
     center: Vec3,
     count: usize,
     radius: f32,
@@ -503,17 +402,10 @@ fn spawn_food_cluster(
             (center.y + dy).clamp(-half[1], half[1]),
             (center.z + dz).clamp(-half[2], half[2]),
         ];
-        let food = Food {
+        foods.push(Food {
             position: pos,
             age_ticks: 0,
             kind,
-        };
-        commands.spawn((
-            FoodEntity(food),
-            Mesh3d(food_mesh.0.clone()),
-            MeshMaterial3d(food_material.0.clone()),
-            Transform::from_xyz(pos[0], pos[1], pos[2]),
-            Visibility::Hidden,
-        ));
+        });
     }
 }

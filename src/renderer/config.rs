@@ -26,10 +26,13 @@ pub(super) const DIAG_RENDER_OVERHEAD: DiagnosticPath =
     DiagnosticPath::const_new("sim/render_overhead_ms");
 
 // Renderer-only knobs. Sim parameters live in `bioscape` (lib.rs).
-// Sprint 53: zmenšeno z 2.5 (Sprint 53 volumetric expansion 10× food count
-// dělalo 2.5 mesh visuálně dominantní).
-pub(super) const FOOD_RADIUS: f32 = 1.0;
 pub(super) const DEATH_FADE_TICKS: u32 = 30;
+/// Wall-clock budget for sim ticks within one frame. Once spent, the rest of
+/// the fixed-timestep overstep is discarded, so a slow tick never stacks
+/// several catch-up ticks (3 at 1× speed, thousands at the 1000× preset)
+/// into one frame. The sim then runs below real time but the window keeps
+/// redrawing at ≥ ~20 FPS.
+pub(super) const SIM_BUDGET_MS_PER_FRAME: f64 = 40.0;
 // Used by the (removed) CPU CellGrid/FoodGrid resources. Both grids moved to
 // GPU spatial hashes; the constant stays for any external tool that still
 // expects it but is otherwise dead.

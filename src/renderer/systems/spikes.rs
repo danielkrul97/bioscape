@@ -22,25 +22,25 @@ pub(crate) fn sync_spikes(
 ) {
     for (spike, mut transform, mut vis) in &mut spikes {
         let Ok((cell, owner_vis)) = cells.get(spike.owner) else {
-            *vis = Visibility::Hidden;
+            vis.set_if_neq(Visibility::Hidden);
             continue;
         };
         // S195 pooling: if the owner cell is pooled (hidden), the spike
         // tags along — without this the spike would render at the last
         // tenant's pose, which floats around the scene at the old position.
         if matches!(owner_vis, Visibility::Hidden) {
-            *vis = Visibility::Hidden;
+            vis.set_if_neq(Visibility::Hidden);
             continue;
         }
         let cell = &cell.0;
         let slot_idx = spike.slot as usize;
         if slot_idx >= cell.phenotype.spike_count as usize {
-            *vis = Visibility::Hidden;
+            vis.set_if_neq(Visibility::Hidden);
             continue;
         }
         let s = cell.phenotype.spikes[slot_idx];
         if s.length < SPIKE_VISIBLE_MIN {
-            *vis = Visibility::Hidden;
+            vis.set_if_neq(Visibility::Hidden);
             continue;
         }
         let dir = spike_direction(cell.heading, cell.pitch, &s);
@@ -57,6 +57,6 @@ pub(crate) fn sync_spikes(
         transform.translation = center;
         transform.rotation = Quat::from_rotation_arc(Vec3::Y, dir);
         transform.scale = Vec3::new(thickness, length, thickness);
-        *vis = Visibility::Visible;
+        vis.set_if_neq(Visibility::Visible);
     }
 }

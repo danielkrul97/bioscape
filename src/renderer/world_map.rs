@@ -4,11 +4,11 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bioscape::{
     WorldMap, CYCLE_AMPLITUDE, CYCLE_GEN_PERIOD, HAZARD_AMP, HAZARD_DRAIN_PER_SEC, HAZARD_FLOOR,
-    WORLD_MAP_FOOD_AMP, WORLD_MAP_FOOD_FLOOR, WORLD_UNITS_PER_FOOD,
+    WORLD_MAP_FOOD_AMP, WORLD_MAP_FOOD_FLOOR,
 };
 
 use super::components::GenerationEnded;
-use super::resources::{Clock, EventCalendarResource, FoodDensityFactor, WorldExtent};
+use super::resources::{Clock, EventCalendarResource, FoodDensityFactor};
 
 pub(super) fn world_map_image(map: &WorldMap) -> Image {
     // Sprint 53: WorldMap je 3D. Ground plane overlay vykreslí xy-slice na
@@ -61,14 +61,6 @@ pub(super) fn food_multiplier(noise: f32) -> f32 {
 #[allow(dead_code)]
 pub(super) fn hazard_drain(noise: f32) -> f32 {
     HAZARD_DRAIN_PER_SEC * (HAZARD_FLOOR + HAZARD_AMP * noise)
-}
-
-pub(super) fn food_target(extent: &WorldExtent, factor: f32) -> usize {
-    // Sprint 53: scale s 3D objemem (mirror headless logiky).
-    let area = (2.0 * extent.half_x) * (2.0 * extent.half_y);
-    let z_extent = 2.0 * extent.half_z;
-    let z_factor = (z_extent / 4.0).max(1.0);
-    ((area / WORLD_UNITS_PER_FOOD) * factor.max(0.0) * z_factor) as usize
 }
 
 #[allow(dead_code)]

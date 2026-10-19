@@ -5,7 +5,7 @@ use rustc_hash::FxHashMap;
 
 use super::components::{BondSnapshot, CellEntity, Dying, Pooled};
 use super::material::adhesion_hue;
-use super::resources::{Clock, EventCalendarResource, VibrationResource};
+use super::resources::{Clock, SimWorld};
 
 /// Renderer-side toggle for the vibration overlay. Default **on** — vibration
 /// is a primary feature of the simulation, so the overlay greets the user
@@ -37,22 +37,18 @@ pub(super) fn draw_bond_gizmos(
     for cell in &cells {
         let start = Vec3::new(cell.0.position[0], cell.0.position[1], cell.0.position[2]);
         id_to_pos.insert(cell.0.cell_id, start);
-        let hue = adhesion_hue(cell.0.genome.adhesion_type);
+        let hue = adhesion_hue(cell.0.adhesion_type);
         // Sprint 85: saturation 0.85 → 1.0, match s body color v adhesion_material.
         // Sprint 88: linear color × 3.0 multiplier — Bevy gizmos render do HDR
         // backbufferu, super-bright hodnoty Bloom catches → bondy svítí jako
         // skutečné spring laser-lines.
         let base = Color::hsl(hue, 1.0, 0.6).to_linear();
         let color = Color::linear_rgba(base.red * 3.0, base.green * 3.0, base.blue * 3.0, 1.0);
-        let mut partners = [None; bioscape::MAX_BONDS_PER_CELL];
-        for (i, slot) in cell.0.bonds.iter().enumerate() {
-            partners[i] = slot.as_ref().map(|b| b.other_cell_id);
-        }
         snapshot.push(BondSnapshot {
             cell_id: cell.0.cell_id,
             start,
             color,
-            partners,
+            partners: cell.0.bond_partners,
         });
     }
     let half_x = WORLD_HALF[0];
@@ -87,7 +83,7 @@ pub(super) fn draw_bond_gizmos(
 /// scale gain makes the signal visible without saturating.
 pub(super) fn draw_vibration_gizmos(
     show: Res<ShowVibration>,
-    vibration: Res<VibrationResource>,
+    sim_world: Res<SimWorld>,
     cells: Query<&CellEntity, (Without<Dying>, Without<Pooled>)>,
     mut gizmos: Gizmos,
 ) {
@@ -97,9 +93,14 @@ pub(super) fn draw_vibration_gizmos(
     const VIZ_AMP_SCALE: f32 = 80.0;
     const RING_MIN_R: f32 = 1.0;
     const RING_MAX_R: f32 = 25.0;
+    // The CPU shadow of the GPU field, refreshed by `sync_vibration_shadow`.
+    let vibration = &sim_world.0.vibration;
     for cell in &cells {
         let pos = Vec3::new(cell.0.position[0], cell.0.position[1], cell.0.position[2]);
-        let amp = vibration.0.sample([pos.x, pos.y, pos.z]).max(0.0).min(1.0);
+        let amp = vibration.sample([pos.x, pos.y, pos.z]).max(0.0).min(1.0);
+        if amp <= 0.0 {
+            continue;
+        }
         let r = (amp * VIZ_AMP_SCALE).clamp(RING_MIN_R, RING_MAX_R);
         // Teal — distinct from bond hue (variable) and cell_state line
         // (blue↔red). Brightness scales with amplitude so faint background
@@ -118,7 +119,7 @@ pub(super) fn draw_vibration_gizmos(
 /// `Time<Virtual>`, takže animace mrzne při pauze a škáluje se speed
 /// multiplierem — konzistentní s pohybem cells.
 pub(super) fn draw_hazard_pulse_gizmos(
-    calendar: Res<EventCalendarResource>,
+    sim_world: Res<SimWorld>,
     clock: Res<Clock>,
     time: Res<Time<Virtual>>,
     mut gizmos: Gizmos,
@@ -128,7 +129,7 @@ pub(super) fn draw_hazard_pulse_gizmos(
     let gen = clock.0.generation;
     let t = time.elapsed_secs();
 
-    for event in calendar.0.active(gen, 0) {
+    for event in sim_world.0.events.active(gen, 0) {
         if event.kind != bioscape::ShockKind::HazardPulse {
             continue;
         }
@@ -184,4 +185,23 @@ pub(super) fn draw_cell_state_gizmos(
         let color = Color::srgb(s, 0.05, 1.0 - s);
         gizmos.line(pos, top, color);
     }
+}
+
+/// Wall-clock cadence for refreshing the CPU vibration shadow from the GPU.
+const VIBRATION_SHADOW_REFRESH_INTERVAL: f32 = 0.1;
+
+/// Keep `World::vibration` (the CPU shadow the overlay ring and the audio
+/// sonification sample) roughly current without a blocking readback: kick
+/// the async copy and take the previous one at ~10 Hz.
+pub(super) fn sync_vibration_shadow(
+    mut sim_world: ResMut<SimWorld>,
+    real_time: Res<Time<Real>>,
+    mut accum: Local<f32>,
+) {
+    *accum += real_time.delta_secs();
+    if *accum < VIBRATION_SHADOW_REFRESH_INTERVAL {
+        return;
+    }
+    *accum = 0.0;
+    sim_world.0.sync_vibration_from_gpu();
 }

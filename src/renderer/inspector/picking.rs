@@ -18,6 +18,9 @@ use super::{HoverCell, SelectedCell};
 /// large neighbours steal nearby clicks (closest-along-ray wins anyway).
 const PICK_SLACK: f32 = 1.15;
 
+/// Wall-clock interval between GPU weight readbacks for the selected cell.
+const BRAIN_REFRESH_INTERVAL: f32 = 0.1;
+
 pub(super) fn pick_cell(
     buttons: Res<ButtonInput<MouseButton>>,
     windows: Query<&Window>,
@@ -73,6 +76,8 @@ pub(super) fn clear_on_escape(keys: Res<ButtonInput<KeyCode>>, mut selected: Res
 pub(super) fn sync_selection_snapshot(
     mut sim_world: ResMut<SimWorld>,
     mut selected: ResMut<SelectedCell>,
+    real_time: Res<Time<Real>>,
+    mut brain_refresh_accum: Local<f32>,
 ) {
     let Some(id) = selected.cell_id else {
         return;
@@ -80,7 +85,14 @@ pub(super) fn sync_selection_snapshot(
     let idx = sim_world.0.find_cell_idx_by_id(id);
     match idx {
         Some(i) => {
-            sim_world.0.sync_cell_brain_from_gpu(i);
+            // The weight readback is a blocking GPU round-trip; the heatmap
+            // is read by a human, so ~10 Hz is plenty. Activations (CPU
+            // mirror) refresh every frame.
+            *brain_refresh_accum += real_time.delta_secs();
+            if *brain_refresh_accum >= BRAIN_REFRESH_INTERVAL {
+                *brain_refresh_accum = 0.0;
+                sim_world.0.sync_cell_brain_from_gpu(i);
+            }
             selected.snapshot = Some(sim_world.0.cells[i]);
             selected.deceased = false;
         }

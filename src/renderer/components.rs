@@ -1,11 +1,40 @@
 use bevy::prelude::*;
-use bioscape::{Cell, Food};
+use bioscape::{Cell, Phenotype, MAX_BONDS_PER_CELL, WHISKER_COUNT};
+
+/// The handful of `Cell` fields the renderer draws (~320 B). Mirroring the
+/// whole 46 KB `Cell` (two brain matrices + their traces + the CPPN) into
+/// every entity copied ~69 MB per sync at the population cap.
+#[derive(Clone, Copy)]
+pub(super) struct CellView {
+    pub(super) position: [f32; 3],
+    pub(super) heading: f32,
+    pub(super) pitch: f32,
+    pub(super) cell_id: u64,
+    pub(super) adhesion_type: u8,
+    pub(super) cell_state: f32,
+    pub(super) phenotype: Phenotype,
+    pub(super) bond_partners: [Option<u64>; MAX_BONDS_PER_CELL],
+    pub(super) last_whisker_distances: [f32; WHISKER_COUNT],
+}
+
+impl From<&Cell> for CellView {
+    fn from(c: &Cell) -> Self {
+        Self {
+            position: c.position,
+            heading: c.heading,
+            pitch: c.pitch,
+            cell_id: c.cell_id,
+            adhesion_type: c.genome.adhesion_type,
+            cell_state: c.cell_state,
+            phenotype: c.phenotype,
+            bond_partners: c.bonds.map(|b| b.map(|b| b.other_cell_id)),
+            last_whisker_distances: c.last_whisker_distances,
+        }
+    }
+}
 
 #[derive(Component)]
-pub(super) struct CellEntity(pub(super) Cell);
-
-#[derive(Component)]
-pub(super) struct FoodEntity(#[allow(dead_code)] pub(super) Food);
+pub(super) struct CellEntity(pub(super) CellView);
 
 #[derive(Component)]
 pub(super) struct Dying {

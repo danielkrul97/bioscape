@@ -4,34 +4,24 @@ use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use bevy::render::view::Hdr;
-use bioscape::gpu::{
-    BrainGpu, BrownianGpu, CellsGpu, FieldGpu, GpuContext, HebbianGpu, MotorGpu, PopulateInputsGpu,
-    SensorGatherGpu, SpatialHashGpu, StepGpu,
-};
 use bioscape::{
-    reject_food_for_richness, Cell, EventCalendar, Food, ShockScheduleConfig, SmellField, WorldMap,
-    CELL_RADIUS, CYCLE_AMPLITUDE, INITIAL_CELLS, MAX_POPULATION, MAX_SPAWN_ATTEMPTS,
-    PHEROMONE_GRID_RES, PHEROMONE_GRID_RES_Z, SMELL_GRID_RES, SMELL_GRID_RES_Z, SPIKE_SLOTS,
-    VIBRATION_GRID_RES, VIBRATION_GRID_RES_Z, WORLD_HALF, WORLD_MAP_BASE_RES, WORLD_MAP_BASE_RES_Z,
-    WORLD_MAP_RES, WORLD_MAP_RES_Z, WORLD_MAP_SEED,
+    Cell, EventCalendar, ShockScheduleConfig, WorldMap, CELL_RADIUS, INITIAL_CELLS, SPIKE_SLOTS,
+    WORLD_HALF, WORLD_MAP_BASE_RES, WORLD_MAP_BASE_RES_Z, WORLD_MAP_RES, WORLD_MAP_RES_Z,
+    WORLD_MAP_SEED,
 };
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 use std::time::Duration;
 
-use super::components::{
-    CellEntity, FoodEntity, SpikeEntity, StatsRoot, StatsText, WorldMapOverlay,
-};
-use super::config::{CAMERA_OFFSET_DISTANCE, FOOD_RADIUS};
+use super::components::{CellEntity, CellView, SpikeEntity, StatsRoot, StatsText, WorldMapOverlay};
+use super::config::CAMERA_OFFSET_DISTANCE;
 use super::material::{adhesion_material, cell_rotation, cell_scale, BioMaterial};
 use super::resources::{
-    AdhesionMaterials, CellMesh, CellSlotMap, EventCalendarResource, FoodMaterial, FoodMesh,
-    OrbitCamera, PheromoneResource, SimRng, SimWorld, SmellResource, SpikeMaterial, SpikeMesh,
-    VibrationResource, WorldExtent, WorldMapResource,
+    AdhesionMaterials, CellMesh, CellSlotMap, EventCalendarResource, OrbitCamera, SimRng,
+    SimWorld, SpikeMaterial, SpikeMesh, WorldExtent,
 };
-use super::resources_gpu::GpuFullPipeline;
 use super::sim_config::{SimConfig, CONFIG_FILENAME};
-use super::world_map::{food_target, world_map_image};
+use super::world_map::world_map_image;
 
 pub(super) fn setup(
     mut commands: Commands,
@@ -240,15 +230,6 @@ pub(super) fn setup(
         metallic: 0.6,
         ..default()
     });
-    // Sprint 53: jídlo decentnější — menší radius (10× větší food count po
-    // 3D volume scaling jinak vytváří plný display) + ground-matching tint
-    // (low-saturation green) místo skoro-černé proti bílému ClearColoru.
-    let food_mesh_handle = meshes.add(Sphere::new(FOOD_RADIUS).mesh().ico(1).unwrap());
-    let food_material = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.20, 0.30, 0.18),
-        ..default()
-    });
-
     let mut rng = rand::rng();
     let mut initial_cells: Vec<Cell> = Vec::with_capacity(INITIAL_CELLS);
     let mut slot_map = CellSlotMap::default();
@@ -263,7 +244,7 @@ pub(super) fn setup(
         );
         let entity = commands
             .spawn((
-                CellEntity(cell),
+                CellEntity(CellView::from(&cell)),
                 Mesh3d(cell_mesh_handle.clone()),
                 MeshMaterial3d(mat),
                 Transform::from_xyz(cell.position[0], cell.position[1], cell.position[2])
@@ -287,217 +268,20 @@ pub(super) fn setup(
         initial_cells.push(cell);
     }
 
-    // Wave N: GPU full pipeline is mandatory. Legacy `BIOSCAPE_GPU_BRAIN=1`
-    // brain-only path is gone (it never matched gpu-full feature parity).
-    // `BIOSCAPE_GPU_FULL=0` opt-out is also gone — init failure now panics
-    // because there is no CPU compute fallback to fall through to.
-    {
-        // Full GPU pipeline (mirror headless --gpu-full): single-Wait
-        // readback, sensor + populate + brain + motor + step + brownian
-        // + collision + predate + food_spawn on GPU.
-        let cap = MAX_POPULATION + 64;
-        let initial_food_target = food_target(&extent, 1.0 + CYCLE_AMPLITUDE);
-        let field_sources_cap = (initial_food_target + cap) * 2;
-        let world_half = extent.as_array();
-        let init_full = || -> Result<GpuFullPipeline, String> {
-            let ctx = GpuContext::new()?;
-            let cells = CellsGpu::with_context(&ctx, cap);
-            cells.upload_brains(initial_cells.iter().map(|c| &c.genome.brain));
-            // V7-unification: seed from `cell_id` (stable, unique per cell)
-            // so CPU `Cell.xoshiro_state` and GPU per-slot state expand from
-            // the same input and produce identical brownian streams.
-            cells.upload_xoshiro_seeds(initial_cells.iter().map(|c| c.cell_id));
-            let turn_rates: Vec<f32> = initial_cells.iter().map(|c| c.genome.turn_rate).collect();
-            cells.upload_turn_rates(&turn_rates);
-            let brain = BrainGpu::with_context(&ctx, cap)?;
-            let hebbian = HebbianGpu::with_context(&ctx, cap)?;
-            let brownian = BrownianGpu::with_context(&ctx, cap)?;
-            let smell = FieldGpu::with_context(
-                &ctx,
-                [SMELL_GRID_RES, SMELL_GRID_RES, SMELL_GRID_RES_Z],
-                world_half,
-                field_sources_cap,
-            )?;
-            let pheromone = FieldGpu::with_context(
-                &ctx,
-                [PHEROMONE_GRID_RES, PHEROMONE_GRID_RES, PHEROMONE_GRID_RES_Z],
-                world_half,
-                field_sources_cap,
-            )?;
-            let pheromone_ch1 = FieldGpu::with_context(
-                &ctx,
-                [PHEROMONE_GRID_RES, PHEROMONE_GRID_RES, PHEROMONE_GRID_RES_Z],
-                world_half,
-                field_sources_cap,
-            )?;
-            let pheromone_ch2 = FieldGpu::with_context(
-                &ctx,
-                [PHEROMONE_GRID_RES, PHEROMONE_GRID_RES, PHEROMONE_GRID_RES_Z],
-                world_half,
-                field_sources_cap,
-            )?;
-            let vibration = FieldGpu::with_context(
-                &ctx,
-                [
-                    bioscape::VIBRATION_GRID_RES,
-                    bioscape::VIBRATION_GRID_RES,
-                    bioscape::VIBRATION_GRID_RES_Z,
-                ],
-                world_half,
-                cap,
-            )?;
-            let cell_hash = SpatialHashGpu::with_context(
-                &ctx,
-                cap,
-                bioscape::GRID_CELL_SIZE,
-                [world_half[0], world_half[1]],
-            )?;
-            let food_hash = SpatialHashGpu::with_context(
-                &ctx,
-                field_sources_cap,
-                bioscape::GRID_CELL_SIZE,
-                [world_half[0], world_half[1]],
-            )?;
-            let sensor = SensorGatherGpu::with_context(&ctx, cap, field_sources_cap)?;
-            let populate = PopulateInputsGpu::with_context(&ctx)?;
-            let motor = MotorGpu::with_context(&ctx, cap)?;
-            let step = StepGpu::with_context(&ctx, cap)?;
-            let predate = bioscape::gpu::PredateGpu::with_context(&ctx, cap)?;
-            // Wave J port: GPU food rejection sampling. K-attempts buffer sized
-            // for the worst-case dispatch (FOOD_SPAWN_RATE × MAX_SPAWN_ATTEMPTS).
-            // World map uploaded once at init; obstacle mask gets refreshed on
-            // each maze toggle in `input::toggle_maze_world`.
-            let food_spawn_cap = bioscape::FOOD_SPAWN_RATE * bioscape::MAX_SPAWN_ATTEMPTS;
-            let world_map_size = (bioscape::WORLD_MAP_RES
-                * bioscape::WORLD_MAP_RES
-                * bioscape::WORLD_MAP_RES_Z) as u64;
-            let obstacle_mask_cap: u64 = 256 * 256 * 4;
-            let food_spawn = bioscape::gpu::FoodSpawnGpu::with_context(
-                &ctx,
-                food_spawn_cap,
-                cap,
-                world_map_size,
-                obstacle_mask_cap,
-            )?;
-            food_spawn.upload_world_map(world_map.field());
-            // GPU eat_food candidate selection. Capacity mirrors food_hash
-            // (field_sources_cap) so the on-device per-tick food array
-            // upload always fits.
-            let eat_food = bioscape::gpu::EatFoodGpu::with_context(
-                &ctx,
-                cap,
-                field_sources_cap,
-                world_map_size,
-            )?;
-            eat_food.upload_world_map(world_map.field());
-            let collision = bioscape::gpu::CollisionGpu::with_context(
-                &ctx,
-                cap,
-                bioscape::GRID_CELL_SIZE,
-                bioscape::CELL_RADIUS,
-                bioscape::COLLISION_RESTITUTION,
-                bioscape::gpu::AdhesionParams {
-                    strength: bioscape::ADHESION_STRENGTH,
-                    cross_type: bioscape::ADHESION_CROSS_TYPE,
-                    range_factor: bioscape::ADHESION_RANGE_FACTOR,
-                },
-                bioscape::gpu::BondParams {
-                    bonds_per_cell: bioscape::MAX_BONDS_PER_CELL as u32,
-                    break_factor: bioscape::BOND_BREAK_FACTOR,
-                },
-                bioscape::MAX_COLLISION_CONTACTS_PER_CELL,
-                [world_half[0], world_half[1]],
-            )?;
-            let cppn = bioscape::gpu::CppnGpu::with_context(&ctx, cap);
-            Ok(GpuFullPipeline {
-                cells,
-                brain,
-                hebbian,
-                brownian,
-                smell,
-                pheromone,
-                pheromone_ch1,
-                pheromone_ch2,
-                vibration,
-                cell_hash,
-                food_hash,
-                sensor,
-                populate,
-                motor,
-                step,
-                collision,
-                predate,
-                food_spawn,
-                eat_food,
-                cppn,
-                scratch: bioscape::gpu::GpuFullScratch::default(),
-            })
-        };
-        match init_full() {
-            Ok(pipeline) => {
-                info!(
-                    "renderer-gpu-full: brain + Hebbian + Brownian + Field + SensorGather + PopulateInputs + Motor + Step + Collision + Predate + FoodSpawn (cap {} cells, {} field sources)",
-                    cap, field_sources_cap
-                );
-                commands.insert_resource(pipeline);
-            }
-            Err(e) => {
-                panic!("renderer-gpu-full: init failed ({e}); GPU is mandatory");
-            }
-        }
-    }
     commands.insert_resource(slot_map);
     let _ = initial_cells;
-    let initial_food = food_target(&extent, 1.0);
-    for _ in 0..initial_food {
-        let mut food = Food::random(&mut rng, half);
-        for _ in 0..MAX_SPAWN_ATTEMPTS {
-            let richness = world_map.sample([food.position[0], food.position[1], 0.0]);
-            if !reject_food_for_richness(&mut rng, richness) {
-                break;
-            }
-            food = Food::random(&mut rng, half);
-        }
-        commands.spawn((
-            FoodEntity(food),
-            Mesh3d(food_mesh_handle.clone()),
-            MeshMaterial3d(food_material.clone()),
-            Transform::from_xyz(food.position[0], food.position[1], food.position[2]),
-            Visibility::Hidden,
-        ));
-    }
-
     commands.insert_resource(CellMesh(cell_mesh_handle));
-    commands.insert_resource(FoodMesh(food_mesh_handle));
-    commands.insert_resource(FoodMaterial(food_material));
     commands.insert_resource(SpikeMesh(spike_mesh_handle));
     commands.insert_resource(SpikeMaterial(spike_material));
 
-    commands.insert_resource(SmellResource(SmellField::new(
-        [SMELL_GRID_RES, SMELL_GRID_RES, SMELL_GRID_RES_Z],
-        half,
-    )));
-    commands.insert_resource(PheromoneResource {
-        fields: std::array::from_fn(|_| {
-            SmellField::new(
-                [PHEROMONE_GRID_RES, PHEROMONE_GRID_RES, PHEROMONE_GRID_RES_Z],
-                half,
-            )
-        }),
-    });
-    commands.insert_resource(VibrationResource(SmellField::new(
-        [VIBRATION_GRID_RES, VIBRATION_GRID_RES, VIBRATION_GRID_RES_Z],
-        half,
-    )));
-    commands.insert_resource(WorldMapResource(world_map));
     commands.insert_resource(EventCalendarResource(event_calendar));
     commands.insert_resource(config);
 }
 
-/// Cap virtual-time delta na 50 ms — limit catch-up FixedUpdate ticků (~4 při
-/// 60 Hz) po lag spike. Default 250 ms (Bevy's `DEFAULT_MAX_DELTA`) by povolil
-/// 15+ ticků a exponenciálně by dohánělo zpoždění (death spiral). Sim po lagu
-/// poběží pomaleji než real time, ale zotaví se.
+/// Cap virtual-time delta na 50 ms — bounds how much sim time can accumulate
+/// per frame (3 ticks at 60 Hz). The per-frame wall budget in `tick_end`
+/// (`SIM_BUDGET_MS_PER_FRAME`) is the primary guard; this keeps the overstep
+/// itself small so a resumed window doesn't fast-forward.
 ///
 /// Musí běžet jako Startup systém přes ResMut, ne přes `insert_resource` v
 /// `App` builderu — `DefaultPlugins.build()` přepíše Time<Virtual> až po

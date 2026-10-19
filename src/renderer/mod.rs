@@ -15,7 +15,6 @@ mod input;
 mod inspector;
 mod material;
 mod resources;
-mod resources_gpu;
 mod screencast;
 mod setup;
 mod sim_config;
@@ -35,7 +34,7 @@ use setup::*;
 use stats::*;
 use systems::*;
 
-use diagnostics::{advance_clock, report_frame_diagnostics, tick_end, tick_start};
+use diagnostics::{advance_clock, report_frame_diagnostics, sim_view_stale, tick_end, tick_start};
 
 pub fn run() {
     // Sprint 87: bevy_diagnostic plugins jen na CLI flag `--diag`. Default
@@ -134,7 +133,6 @@ pub fn run() {
         .init_resource::<ContactProgress>()
         .init_resource::<CoopFoodResource>()
         .init_resource::<GodMode>()
-        .init_resource::<MazeWorld>()
         .add_message::<GenerationEnded>()
         .add_message::<EpochEnded>()
         .add_systems(
@@ -153,20 +151,20 @@ pub fn run() {
         //   tick_start  → frame-timing diagnostic open
         //   advance_clock  → renderer's SimClock resource (used by some UI)
         //   sim_tick  → world.tick(&mut rng), all S133-S172 plasticity
-        //   sync_simworld_to_cellentity  → world.cells → CellEntity copy
         //   tick_death_fade  → visual fade-out animation pro Dying entities
         //   tick_end  → frame-timing diagnostic close
         .add_systems(
             FixedUpdate,
-            (
-                tick_start,
-                advance_clock,
-                sim_tick,
-                sync_simworld_to_cellentity,
-                tick_death_fade,
-                tick_end,
-            )
-                .chain(),
+            (tick_start, advance_clock, sim_tick, tick_death_fade, tick_end).chain(),
+        )
+        // The visual mirror of `world.cells` runs once per frame (not once
+        // per tick: with 2-3 catch-up ticks per frame only the last copy was
+        // ever drawn) and only when the sim state it mirrors changed.
+        .add_systems(
+            Update,
+            (sync_simworld_to_cellentity, sync_transforms, sync_spikes)
+                .chain()
+                .run_if(sim_view_stale),
         )
         .add_systems(
             Update,
@@ -177,14 +175,13 @@ pub fn run() {
                 camera_zoom_input,
                 camera_pan_input,
                 update_orbit_camera_transform,
-                sync_transforms,
-                sync_spikes,
                 toggle_vibration_overlay,
                 toggle_maze_world,
                 log_clock_events,
                 toggle_stats_overlay,
                 toggle_world_map_overlay,
                 update_stats_overlay,
+                gizmos::sync_vibration_shadow,
                 report_frame_diagnostics,
                 screencast_capture,
             ),
@@ -215,7 +212,8 @@ pub fn run() {
                 draw_vibration_gizmos,
                 draw_hazard_pulse_gizmos,
                 draw_whiskers,
-            ),
+            )
+                .after(sync_simworld_to_cellentity),
         );
     }
     if let Some(cfg) = screencast_cfg {

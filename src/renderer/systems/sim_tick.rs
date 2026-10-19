@@ -8,7 +8,7 @@
 use bevy::prelude::*;
 use bioscape::{N_PHEROMONE_CHANNELS, SPIKE_SLOTS};
 
-use super::super::components::{CellEntity, Pooled, SpikeEntity};
+use super::super::components::{CellEntity, CellView, Pooled, SpikeEntity};
 use super::super::material::{adhesion_material, cell_rotation, cell_scale, BioMaterial};
 use super::super::resources::{
     AdhesionMaterials, CellEntityPool, CellMesh, CellSlotMap, SimRng, SimWorld, SpikeMaterial,
@@ -73,8 +73,9 @@ pub(crate) fn sim_tick(mut sim_world: ResMut<SimWorld>, mut sim_rng: ResMut<SimR
 ///   the pool is empty (typically just at startup) do we `spawn` a fresh
 ///   `CellEntity` + `SPIKE_SLOTS` spike children.
 ///
-/// After lifecycle adjustments, `world.cells[slot]` is copied into every
-/// owned `CellEntity`. Brand-new entities don't appear in the `cells` query
+/// After lifecycle adjustments, a `CellView` projection of `world.cells[slot]`
+/// is written into every owned `CellEntity`. Runs once per frame, only when
+/// the sim advanced or the population changed (`sim_view_stale`). Brand-new entities don't appear in the `cells` query
 /// during this same system run — they're seeded with the correct cell data
 /// at spawn time (and overwritten normally next tick).
 pub(crate) fn sync_simworld_to_cellentity(
@@ -128,7 +129,7 @@ pub(crate) fn sync_simworld_to_cellentity(
                 // their `owner` id is stable, only `CellEntity` changed.
                 commands
                     .entity(recycled)
-                    .insert(CellEntity(*cell))
+                    .insert(CellEntity(CellView::from(cell)))
                     .insert(MeshMaterial3d(material))
                     .insert(transform)
                     .insert(Visibility::Visible)
@@ -139,7 +140,7 @@ pub(crate) fn sync_simworld_to_cellentity(
                 // its spike children.
                 let entity = commands
                     .spawn((
-                        CellEntity(*cell),
+                        CellEntity(CellView::from(cell)),
                         Mesh3d(cell_mesh.0.clone()),
                         MeshMaterial3d(material),
                         transform,
@@ -167,7 +168,7 @@ pub(crate) fn sync_simworld_to_cellentity(
     for slot in 0..synced {
         let entity = slot_map.slot_to_entity[slot];
         if let Ok(mut cell_entity) = cells.get_mut(entity) {
-            cell_entity.0 = world_cells[slot];
+            cell_entity.0 = CellView::from(&world_cells[slot]);
         }
     }
 }

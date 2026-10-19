@@ -6,17 +6,38 @@ use std::time::Instant;
 
 use super::components::{EpochEnded, GenerationEnded};
 use super::config::*;
-use super::resources::{Clock, TickCounter};
+use super::resources::{Clock, SimWorld, TickCounter};
 
 pub(super) fn tick_start(mut counter: ResMut<TickCounter>) {
     counter.tick_start = Some(Instant::now());
 }
 
-pub(super) fn tick_end(mut counter: ResMut<TickCounter>) {
+pub(super) fn tick_end(mut counter: ResMut<TickCounter>, mut fixed: ResMut<Time<Fixed>>) {
     if let Some(t0) = counter.tick_start.take() {
         counter.sim_ms_this_frame += t0.elapsed().as_secs_f64() * 1000.0;
     }
     counter.ticks_this_frame += 1;
+    // Bevy's fixed loop keeps running while overstep ≥ period; a tick slower
+    // than the period would otherwise stack up to max_delta / period ticks
+    // per frame (and `relative_speed` multiplies that). Spend at most the
+    // frame budget, then drop the remaining overstep.
+    if counter.sim_ms_this_frame >= SIM_BUDGET_MS_PER_FRAME {
+        let overstep = fixed.overstep();
+        fixed.discard_overstep(overstep);
+    }
+}
+
+/// Run condition for the per-frame visual mirror of `world.cells`: true when
+/// the sim advanced or its population changed (god-mode spawn, restart) since
+/// the last frame it fired, so paused frames skip the copy and the
+/// transform / visibility writes that would dirty every entity.
+pub(super) fn sim_view_stale(sim_world: Res<SimWorld>, mut last: Local<Option<(u64, usize)>>) -> bool {
+    let now = (sim_world.0.clock.tick, sim_world.0.cells.len());
+    if *last == Some(now) {
+        return false;
+    }
+    *last = Some(now);
+    true
 }
 
 pub(super) fn advance_clock(
