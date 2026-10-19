@@ -24,11 +24,6 @@ pub struct IzhikevichGpu {
     pipeline: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     params_buf: wgpu::Buffer,
-    /// Per-cell active hidden count. Uploaded each dispatch so the shader
-    /// can gate L1/lateral-inhibition/integration to `0..h_n` and leave
-    /// dead-zone slots at zero (matches the Perceptron path).
-    hidden_n_buf: wgpu::Buffer,
-    hidden_n_capacity: usize,
     bg: BindGroupCache,
 }
 
@@ -97,52 +92,30 @@ impl IzhikevichGpu {
             contents: bytemuck::bytes_of(&IzhikevichParams::default()),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let hidden_n_capacity: usize = 1;
-        let hidden_n_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("izhikevich-hidden-n"),
-            size: (hidden_n_capacity * std::mem::size_of::<u32>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         Ok(Self {
             device,
             queue,
             pipeline,
             bind_group_layout,
             params_buf,
-            hidden_n_buf,
-            hidden_n_capacity,
             bg: BindGroupCache::new(),
         })
     }
 
-    fn ensure_hidden_n_capacity(&mut self, n: usize) {
-        if n <= self.hidden_n_capacity {
-            return;
-        }
-        let new_cap = (self.hidden_n_capacity * 2).max(n);
-        self.hidden_n_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("izhikevich-hidden-n"),
-            size: (new_cap * std::mem::size_of::<u32>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.hidden_n_capacity = new_cap;
-    }
-
+    /// `hidden_n` is the per-cell active hidden count (the brain pass's
+    /// buffer, already current this tick); it gates L1 / lateral inhibition
+    /// / integration to `0..h_n` like the Perceptron path.
     pub fn dispatch(
         &mut self,
         cells_gpu: &CellsGpu,
         n: usize,
         tick: u32,
         lateral_alpha: f32,
-        hidden_n: &[u32],
+        hidden_n: &wgpu::Buffer,
     ) {
         if n == 0 {
             return;
         }
-        assert_eq!(hidden_n.len(), n, "hidden_n length must match cell count");
-        self.ensure_hidden_n_capacity(n);
         let params = IzhikevichParams {
             num_cells: n as u32,
             tick,
@@ -151,8 +124,6 @@ impl IzhikevichGpu {
         };
         self.queue
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
-        self.queue
-            .write_buffer(&self.hidden_n_buf, 0, bytemuck::cast_slice(hidden_n));
         let bind_group = self.bg.get(
             &self.device,
             &self.bind_group_layout,
@@ -167,7 +138,7 @@ impl IzhikevichGpu {
                 cells_gpu.recovery_buffer(),
                 cells_gpu.neuron_models_buffer(),
                 cells_gpu.post_spike_times_buffer(),
-                &self.hidden_n_buf,
+                hidden_n,
             ],
         );
         let mut encoder = self

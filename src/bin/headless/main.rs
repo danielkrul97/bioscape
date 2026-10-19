@@ -374,6 +374,9 @@ fn main() {
         let field_sources_cap = (food_target(1.0 + CYCLE_AMPLITUDE) + max_population) * 2;
         match world.init_gpu_full_profiled(cli.gpu_profile) {
             Ok(()) => {
+                // Only the per-generation CSV / dump / checkpoint passes read
+                // `last_inputs`; pull it then instead of 510 KB every tick.
+                world.download_inputs_each_tick = false;
                 eprintln!(
                     "gpu-full: brain + Hebbian + Brownian + Field + SensorGather + PopulateInputs + Motor + Step (cap {} cells, {} field sources)",
                     cap, field_sources_cap

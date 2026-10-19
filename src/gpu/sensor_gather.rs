@@ -82,6 +82,7 @@ pub struct SensorGatherGpu {
     pos_packed: Vec<f32>,
     food_packed: Vec<f32>,
     epoch: u64,
+    vision_radii_m: RowMirror,
     bg: BindGroupCache,
 }
 
@@ -221,6 +222,7 @@ impl SensorGatherGpu {
             pos_packed: Vec::new(),
             food_packed: Vec::new(),
             epoch: 0,
+            vision_radii_m: RowMirror::new(),
             bg: BindGroupCache::new(),
         })
     }
@@ -361,11 +363,8 @@ impl SensorGatherGpu {
         );
         self.queue
             .write_buffer(&self.eff_radii_buf, 0, bytemuck::cast_slice(eff_radii));
-        self.queue.write_buffer(
-            &self.vision_radii_buf,
-            0,
-            bytemuck::cast_slice(vision_radii),
-        );
+        self.vision_radii_m
+            .upload(&self.queue, &self.vision_radii_buf, vision_radii, 1);
         self.queue.write_buffer(
             &self.food_positions_buf,
             0,
@@ -410,6 +409,97 @@ impl SensorGatherGpu {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, bind_group, &[]);
         pass.dispatch_workgroups(((n as u32) + 63) / 64, 1, 1);
+    }
+
+    /// Persistent-state dispatch: positions, effective radii, headings,
+    /// pitches and whisker state are read straight from `cells` (uploaded or
+    /// integrated earlier in the tick), so only the vision radii, food
+    /// positions and params are written here. Output stays in `output_buf`
+    /// for `PopulateInputsGpu`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_with_cells(
+        &mut self,
+        cells: &CellsGpu,
+        n: usize,
+        vision_radii: &[f32],
+        food_positions: &[[f32; 3]],
+        cell_hash: &SpatialHashGpu,
+        food_hash: &SpatialHashGpu,
+        smell: &FieldGpu,
+        pheromone: &FieldGpu,
+        pheromone_ch1: &FieldGpu,
+        pheromone_ch2: &FieldGpu,
+        vibration: &FieldGpu,
+        params: SensorParamsGpu,
+    ) {
+        let nf = food_positions.len();
+        assert!(n <= self.capacity_cells, "sensor cell capacity overflow");
+        assert!(nf <= self.capacity_foods, "sensor food capacity overflow");
+        assert_eq!(vision_radii.len(), n);
+        if n == 0 {
+            return;
+        }
+        let mut params = params;
+        params.num_cells = n as u32;
+        params.num_foods = nf as u32;
+        self.food_packed.clear();
+        self.food_packed.reserve((nf.max(1)) * 3);
+        for p in food_positions {
+            self.food_packed.extend_from_slice(p);
+        }
+        if self.food_packed.is_empty() {
+            self.food_packed.extend_from_slice(&[0.0, 0.0, 0.0]);
+        }
+        self.queue
+            .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
+        self.vision_radii_m
+            .upload(&self.queue, &self.vision_radii_buf, vision_radii, 1);
+        self.queue.write_buffer(
+            &self.food_positions_buf,
+            0,
+            bytemuck::cast_slice(&self.food_packed),
+        );
+        let bind_group = self.bg.get(
+            &self.device,
+            &self.bind_group_layout,
+            "sensor-bg-cells",
+            &[
+                &self.params_buf,
+                cells.position_buffer(),
+                cells.eff_radius_buffer(),
+                &self.vision_radii_buf,
+                &self.food_positions_buf,
+                cell_hash.offsets_buffer(),
+                cell_hash.sorted_buffer(),
+                food_hash.offsets_buffer(),
+                food_hash.sorted_buffer(),
+                smell.current_grid_buffer(),
+                pheromone.current_grid_buffer(),
+                &self.output_buf,
+                vibration.current_grid_buffer(),
+                &self.maze_mask_buf,
+                cells.heading_buffer(),
+                cells.pitch_buffer(),
+                pheromone_ch1.current_grid_buffer(),
+                pheromone_ch2.current_grid_buffer(),
+                cells.whisker_state_buffer(),
+            ],
+        );
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sensor-dispatch-cells-encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("sensor-pass-cells"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, bind_group, &[]);
+            pass.dispatch_workgroups(((n as u32) + 63) / 64, 1, 1);
+        }
+        self.queue.submit(Some(encoder.finish()));
     }
 
     /// Spustí celý sensor gather pipeline. `cell_hash` musí být rebuildnut z
@@ -469,11 +559,8 @@ impl SensorGatherGpu {
         );
         self.queue
             .write_buffer(&self.eff_radii_buf, 0, bytemuck::cast_slice(eff_radii));
-        self.queue.write_buffer(
-            &self.vision_radii_buf,
-            0,
-            bytemuck::cast_slice(vision_radii),
-        );
+        self.vision_radii_m
+            .upload(&self.queue, &self.vision_radii_buf, vision_radii, 1);
         self.queue.write_buffer(
             &self.food_positions_buf,
             0,

@@ -1254,10 +1254,7 @@ impl World {
                         );
                     }
                     None => {
-                        self.obstacles = None;
-                        self.smell_mask = None;
-                        self.pheromone_masks = std::array::from_fn(|_| None);
-                        self.vibration_mask = None;
+                        self.clear_maze();
                         eprintln!("curriculum: gen {} → maze off", self.clock.generation);
                     }
                 }
@@ -1847,8 +1844,6 @@ impl World {
             s.masses.push(cell.phenotype.mass());
             s.vision_radii.push(cell.genome.vision_radius);
             s.energies.push(cell.energy);
-            s.headings.push(cell.heading);
-            s.pitches.push(cell.pitch);
             s.damage_accums.push(cell.damage_accum);
             s.max_speeds.push(cell.genome.max_speed);
             s.velocities.push(cell.velocity);
@@ -1889,8 +1884,6 @@ impl World {
         let vision_radii = s.vision_radii.as_slice();
         let food_positions = s.food_positions.as_slice();
         let energies = s.energies.as_slice();
-        let headings = s.headings.as_slice();
-        let pitches = s.pitches.as_slice();
         let damage_accums = s.damage_accums.as_slice();
         let max_speeds = s.max_speeds.as_slice();
         let velocities = s.velocities.as_slice();
@@ -1961,13 +1954,13 @@ impl World {
             _pad1: 0,
             _pad2: 0,
         };
-        gpu.sensor.dispatch_no_readback(
-            &positions,
-            &eff_radii,
+        // Positions / eff radii were uploaded to `cells` above; heading /
+        // pitch live on the GPU (integrated by step, read back for the CPU).
+        gpu.sensor.dispatch_with_cells(
+            &gpu.cells,
+            n,
             &vision_radii,
             &food_positions,
-            &headings,
-            &pitches,
             &gpu.cell_hash,
             &gpu.food_hash,
             &gpu.smell,
@@ -1975,7 +1968,6 @@ impl World {
             &gpu.pheromone_ch1,
             &gpu.pheromone_ch2,
             &gpu.vibration,
-            gpu.cells.whisker_state_buffer(),
             sensor_params,
         );
         gpu.profiler.mark("sensor_gather");
@@ -2028,7 +2020,7 @@ impl World {
                 n,
                 tick_u32,
                 LATERAL_INHIBITION_ALPHA,
-                &gpu.scratch.hidden_ns,
+                gpu.brain.hidden_n_buffer(),
             );
             gpu.profiler.mark("izhikevich");
             // Trace decay+accumulate based on both pre and post spike-times.
@@ -2715,6 +2707,42 @@ impl World {
             gpu.vibration.upload_obstacle_mask(&vib_mask);
         }
         self.obstacles = Some(field);
+    }
+
+    /// Drop the maze: CPU obstacle field + masks and the GPU field masks, so
+    /// diffusion returns to the homogeneous path (the shaders' own
+    /// `maze_active` params flip off on the next dispatch).
+    pub fn clear_maze(&mut self) {
+        self.obstacles = None;
+        self.smell_mask = None;
+        self.pheromone_masks = std::array::from_fn(|_| None);
+        self.vibration_mask = None;
+        if let Some(gpu) = self.gpu_full.as_mut() {
+            gpu.smell.clear_obstacle_mask();
+            gpu.pheromone.clear_obstacle_mask();
+            gpu.pheromone_ch1.clear_obstacle_mask();
+            gpu.pheromone_ch2.clear_obstacle_mask();
+            gpu.vibration.clear_obstacle_mask();
+        }
+    }
+
+    /// Append a fully formed cell (god-mode / tooling) and mirror its
+    /// GPU-resident slot state. Returns `false` and spawns nothing when the
+    /// GPU slot capacity is exhausted.
+    pub fn spawn_cell(&mut self, cell: Cell) -> bool {
+        let slot = self.cells.len();
+        if let Some(gpu) = self.gpu_full.as_ref() {
+            if slot >= gpu.cells.capacity() {
+                return false;
+            }
+            gpu.cells.upload_brain_at(slot, &cell.genome.brain);
+        }
+        self.cells.push(cell);
+        if let Some(gpu) = self.gpu_full.as_ref() {
+            gpu.cells
+                .upload_child_slots(slot, &self.cells[slot..slot + 1]);
+        }
+        true
     }
 
     /// Wave 2 episodic novelty pass. For each cell, bin its current position

@@ -283,19 +283,24 @@ fn cells_gpu_download_full_batch_into_zero_clears_all_scratches() {
     let mut outputs_out = vec![[0.0_f32; BRAIN_OUTPUTS]; 4];
     let mut velocities_out = vec![[0.0_f32; 3]; 4];
     let mut angular_out = vec![1.0; 4];
-    let mut pitch_out = vec![1.0; 4];
+    let mut pitch_out = vec![1.0;
+    let mut headings_out = vec![1.0;
+    let mut pitches_out = vec![1.0; 4];
     let mut positions_out = vec![[0.0_f32; 3]; 4];
     let mut ages_out = vec![1u32; 4];
     let mut cooldowns_out = vec![1u32; 4];
     let mut energies_out = vec![1.0; 4];
     cells.download_full_batch_into(
         0,
+        true,
         &mut inputs_out,
         &mut hidden_out,
         &mut outputs_out,
         &mut velocities_out,
         &mut angular_out,
         &mut pitch_out,
+        &mut headings_out,
+        &mut pitches_out,
         &mut positions_out,
         &mut ages_out,
         &mut cooldowns_out,
@@ -339,10 +344,11 @@ fn cells_gpu_upload_positions_roundtrip_via_full_batch() {
     cells.upload_positions(&positions);
     cells.upload_velocities(&velocities);
     cells.upload_age_cooldown(&ages, &cooldowns);
+    cells.upload_heading_pitch(&headings, &pitches);
+
     cells.upload_metadata(
+
         &energies,
-        &headings,
-        &pitches,
         &damages,
         &max_speeds,
         &eff_radii,
@@ -356,18 +362,23 @@ fn cells_gpu_upload_positions_roundtrip_via_full_batch() {
     let mut velocities_out = Vec::new();
     let mut angular_out = Vec::new();
     let mut pitch_out = Vec::new();
+    let mut headings_out = Vec::new();
+    let mut pitches_out = Vec::new();
     let mut positions_out = Vec::new();
     let mut ages_out = Vec::new();
     let mut cooldowns_out = Vec::new();
     let mut energies_out = Vec::new();
     cells.download_full_batch_into(
         n,
+        true,
         &mut inputs_out,
         &mut hidden_out,
         &mut outputs_out,
         &mut velocities_out,
         &mut angular_out,
         &mut pitch_out,
+        &mut headings_out,
+        &mut pitches_out,
         &mut positions_out,
         &mut ages_out,
         &mut cooldowns_out,
@@ -531,10 +542,11 @@ fn cells_gpu_upload_metadata_roundtrip_via_full_batch() {
     let damages: Vec<f32> = (0..n).map(|i| i as f32 * 0.01).collect();
     let max_speeds = vec![60.0; n];
     let eff_radii = vec![5.0; n];
+    cells.upload_heading_pitch(&headings, &pitches);
+
     cells.upload_metadata(
+
         &energies,
-        &headings,
-        &pitches,
         &damages,
         &max_speeds,
         &eff_radii,
@@ -556,18 +568,23 @@ fn cells_gpu_upload_metadata_roundtrip_via_full_batch() {
     let mut velocities_out = Vec::new();
     let mut angular_out = Vec::new();
     let mut pitch_out = Vec::new();
+    let mut headings_out = Vec::new();
+    let mut pitches_out = Vec::new();
     let mut positions_out = Vec::new();
     let mut ages_out = Vec::new();
     let mut cooldowns_out = Vec::new();
     let mut energies_out = Vec::new();
     cells.download_full_batch_into(
         n,
+        true,
         &mut inputs_out,
         &mut hidden_out,
         &mut outputs_out,
         &mut velocities_out,
         &mut angular_out,
         &mut pitch_out,
+        &mut headings_out,
+        &mut pitches_out,
         &mut positions_out,
         &mut ages_out,
         &mut cooldowns_out,
@@ -669,10 +686,11 @@ fn cells_gpu_age_cooldown_roundtrip_via_full_batch() {
     cells.upload_age_cooldown(&ages, &cooldowns);
     cells.upload_positions(&vec![[0.0_f32; 3]; n]);
     cells.upload_velocities(&vec![[0.0_f32; 3]; n]);
+    cells.upload_heading_pitch(&vec![0.0_f32; n], &vec![0.0_f32; n]);
+
     cells.upload_metadata(
+
         &vec![100.0_f32; n],
-        &vec![0.0_f32; n],
-        &vec![0.0_f32; n],
         &vec![0.0_f32; n],
         &vec![60.0_f32; n],
         &vec![5.0_f32; n],
@@ -686,18 +704,23 @@ fn cells_gpu_age_cooldown_roundtrip_via_full_batch() {
     let mut velocities_out = Vec::new();
     let mut angular_out = Vec::new();
     let mut pitch_out = Vec::new();
+    let mut headings_out = Vec::new();
+    let mut pitches_out = Vec::new();
     let mut positions_out = Vec::new();
     let mut ages_out = Vec::new();
     let mut cooldowns_out = Vec::new();
     let mut energies_out = Vec::new();
     cells.download_full_batch_into(
         n,
+        true,
         &mut inputs_out,
         &mut hidden_out,
         &mut outputs_out,
         &mut velocities_out,
         &mut angular_out,
         &mut pitch_out,
+        &mut headings_out,
+        &mut pitches_out,
         &mut positions_out,
         &mut ages_out,
         &mut cooldowns_out,
@@ -790,7 +813,7 @@ fn cells_gpu_reset_persistent_brain_state_at_zeros_only_target_slot() {
 }
 
 #[test]
-fn cells_gpu_swap_to_resets_destination_persistent_state() {
+fn cells_gpu_swap_to_moves_persistent_state_with_the_cell() {
     let ctx = match try_ctx() {
         Some(c) => c,
         None => return,
@@ -806,9 +829,11 @@ fn cells_gpu_swap_to_resets_destination_persistent_state() {
         0,
         bytemuck::cast_slice(&hidden_pattern),
     );
-    // Simulate the die-and-swap pattern: cell at slot 1 dies, slot 3 moves
-    // into its place. dst=1 must end up holding slot-3's brain weights but
-    // zeroed Hebbian-state (no leftover from the dead cell at slot 1).
+    let models: Vec<u32> = vec![0, 0, 0, 1];
+    cells.upload_neuron_models(&models);
+    // Die-and-swap pattern: cell at slot 1 dies, slot 3 moves into its place.
+    // dst=1 must hold slot-3's brain weights AND slot-3's recurrent state and
+    // neuron model — the survivor keeps exactly what it had.
     cells.swap_to(1, 3);
     let new_at_1 = cells.download_brain_at(1);
     assert!(
@@ -816,13 +841,21 @@ fn cells_gpu_swap_to_resets_destination_persistent_state() {
         "brain at slot 1 should be slot 3's"
     );
     let (hidden_after, _outputs_after) = cells.download_hidden_outputs(n);
-    assert!(
-        hidden_after[1].iter().all(|&v| v == 0.0),
-        "last_hidden[1] should be zeroed after swap_to (was: {:?})",
-        &hidden_after[1][..4]
-    );
-    // Slot 3 (now unused but its buffer state stays for next allocate) is
-    // not zeroed by swap_to; allocate-side reset handles that path.
-    let slot3_hidden_sum: f32 = hidden_after[3].iter().sum();
-    assert!(slot3_hidden_sum > 0.0, "swap_to should not zero src slot");
+    for (k, &v) in hidden_after[1].iter().enumerate() {
+        assert_eq!(v, hidden_pattern[3 * BRAIN_HIDDEN + k], "last_hidden[1][{}] should be slot 3's", k);
+    }
+    let models_rb = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test-models-rb"),
+        size: (n * 4) as u64,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut enc = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    enc.copy_buffer_to_buffer(cells.neuron_models_buffer(), 0, &models_rb, 0, (n * 4) as u64);
+    ctx.queue.submit(Some(enc.finish()));
+    models_rb.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    ctx.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let moved_models: Vec<u32> = bytemuck::cast_slice::<u8, u32>(&models_rb.slice(..).get_mapped_range()).to_vec();
+    assert_eq!(moved_models[1], 1, "neuron model must move with the cell");
+    assert_eq!(moved_models[0], 0);
 }

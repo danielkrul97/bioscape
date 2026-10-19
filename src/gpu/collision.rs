@@ -108,15 +108,18 @@ pub struct CollisionGpu {
     contact_partners_rb: wgpu::Buffer,
     pos_packed: Vec<f32>,
     vel_packed: Vec<f32>,
-    /// Content cache for stable uploads. Caller passes new slices every tick;
-    /// when bytes match the last upload, skip the `queue.write_buffer` —
-    /// `eff_radii` / `max_axes` change only on `apply_morph` and population
-    /// edits, so most ticks are cache hits. ~30 µs/tick saved per skipped
-    /// upload, with the comparison itself well under 1 µs at 1.5k cells.
-    cached_eff_radii: Vec<f32>,
-    cached_max_axes: Vec<f32>,
-    cached_body_dims: Vec<f32>,
-    cached_adhesion_types: Vec<u32>,
+    /// Callers rebuild these per-cell arrays every tick, but only a few rows
+    /// change (morph, bond formation/break, slot swaps); the mirrors upload
+    /// just those rows. The bond rest-cos matrix alone was 600 KB per tick.
+    eff_radii_m: RowMirror,
+    max_axes_m: RowMirror,
+    body_dims_m: RowMirror,
+    adhesion_types_m: RowMirror,
+    bond_partner_idx_m: RowMirror,
+    bond_rest_m: RowMirror,
+    bond_stiffness_m: RowMirror,
+    bond_damping_m: RowMirror,
+    bond_rest_cos_m: RowMirror,
     cells_bg: BindGroupCache,
 }
 
@@ -328,10 +331,15 @@ impl CollisionGpu {
             contact_partners_rb,
             pos_packed: Vec::new(),
             vel_packed: Vec::new(),
-            cached_eff_radii: Vec::new(),
-            cached_max_axes: Vec::new(),
-            cached_body_dims: Vec::new(),
-            cached_adhesion_types: Vec::new(),
+            eff_radii_m: RowMirror::new(),
+            max_axes_m: RowMirror::new(),
+            body_dims_m: RowMirror::new(),
+            adhesion_types_m: RowMirror::new(),
+            bond_partner_idx_m: RowMirror::new(),
+            bond_rest_m: RowMirror::new(),
+            bond_stiffness_m: RowMirror::new(),
+            bond_damping_m: RowMirror::new(),
+            bond_rest_cos_m: RowMirror::new(),
             cells_bg: BindGroupCache::new(),
         })
     }
@@ -497,58 +505,25 @@ impl CollisionGpu {
         // only on morph (content-cached like eff_radii / max_axes).
         self.queue
             .write_buffer(&self.headings_buf, 0, bytemuck::cast_slice(headings));
-        if self.cached_body_dims != body_dims {
-            self.queue
-                .write_buffer(&self.body_dims_buf, 0, bytemuck::cast_slice(body_dims));
-            self.cached_body_dims.clear();
-            self.cached_body_dims.extend_from_slice(body_dims);
-        }
-        self.queue.write_buffer(
-            &self.bond_rest_cos_buf,
-            0,
-            bytemuck::cast_slice(bond_rest_cos),
-        );
+        self.body_dims_m.upload(&self.queue, &self.body_dims_buf, body_dims, 3);
+        let bpc2 = self.bonds.bonds_per_cell as usize * self.bonds.bonds_per_cell as usize;
+        self.bond_rest_cos_m
+            .upload(&self.queue, &self.bond_rest_cos_buf, bond_rest_cos, bpc2);
         // Content-cached stable uploads — `eff_radii` / `max_axes` change on
         // `apply_morph` (rare), `adhesion_types` only on mutation. Comparing
         // the slice is ~1 µs at 1.5k cells, vs ~30 µs for `queue.write_buffer`.
-        if self.cached_eff_radii != eff_radii {
-            self.queue
-                .write_buffer(&self.eff_radii_buf, 0, bytemuck::cast_slice(eff_radii));
-            self.cached_eff_radii.clear();
-            self.cached_eff_radii.extend_from_slice(eff_radii);
-        }
-        if self.cached_max_axes != max_axes {
-            self.queue
-                .write_buffer(&self.max_axes_buf, 0, bytemuck::cast_slice(max_axes));
-            self.cached_max_axes.clear();
-            self.cached_max_axes.extend_from_slice(max_axes);
-        }
-        if self.cached_adhesion_types != adhesion_types {
-            self.queue.write_buffer(
-                &self.adhesion_types_buf,
-                0,
-                bytemuck::cast_slice(adhesion_types),
-            );
-            self.cached_adhesion_types.clear();
-            self.cached_adhesion_types.extend_from_slice(adhesion_types);
-        }
-        self.queue.write_buffer(
-            &self.bond_partner_idx_buf,
-            0,
-            bytemuck::cast_slice(bond_partner_idx),
-        );
-        self.queue
-            .write_buffer(&self.bond_rest_buf, 0, bytemuck::cast_slice(bond_rest));
-        self.queue.write_buffer(
-            &self.bond_stiffness_buf,
-            0,
-            bytemuck::cast_slice(bond_stiffness),
-        );
-        self.queue.write_buffer(
-            &self.bond_damping_buf,
-            0,
-            bytemuck::cast_slice(bond_damping),
-        );
+        self.eff_radii_m.upload(&self.queue, &self.eff_radii_buf, eff_radii, 1);
+        self.max_axes_m.upload(&self.queue, &self.max_axes_buf, max_axes, 1);
+        self.adhesion_types_m.upload(&self.queue, &self.adhesion_types_buf, adhesion_types, 1);
+        let bpc = self.bonds.bonds_per_cell as usize;
+        self.bond_partner_idx_m
+            .upload(&self.queue, &self.bond_partner_idx_buf, bond_partner_idx, bpc);
+        self.bond_rest_m
+            .upload(&self.queue, &self.bond_rest_buf, bond_rest, bpc);
+        self.bond_stiffness_m
+            .upload(&self.queue, &self.bond_stiffness_buf, bond_stiffness, bpc);
+        self.bond_damping_m
+            .upload(&self.queue, &self.bond_damping_buf, bond_damping, bpc);
         // Atomic counters and the partners array start clean each dispatch.
         let contacts_total = n * self.max_contacts_per_cell as usize;
         encoder.clear_buffer(&self.contact_count_buf, 0, Some((n * 4) as u64));
@@ -757,50 +732,22 @@ impl CollisionGpu {
         };
         self.queue
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
-        self.queue.write_buffer(
-            &self.bond_rest_cos_buf,
-            0,
-            bytemuck::cast_slice(bond_rest_cos),
-        );
+        let bpc2 = self.bonds.bonds_per_cell as usize * self.bonds.bonds_per_cell as usize;
+        self.bond_rest_cos_m
+            .upload(&self.queue, &self.bond_rest_cos_buf, bond_rest_cos, bpc2);
         // Content-cached stable uploads — same logic as `dispatch_into`.
-        if self.cached_eff_radii != eff_radii {
-            self.queue
-                .write_buffer(&self.eff_radii_buf, 0, bytemuck::cast_slice(eff_radii));
-            self.cached_eff_radii.clear();
-            self.cached_eff_radii.extend_from_slice(eff_radii);
-        }
-        if self.cached_max_axes != max_axes {
-            self.queue
-                .write_buffer(&self.max_axes_buf, 0, bytemuck::cast_slice(max_axes));
-            self.cached_max_axes.clear();
-            self.cached_max_axes.extend_from_slice(max_axes);
-        }
-        if self.cached_adhesion_types != adhesion_types {
-            self.queue.write_buffer(
-                &self.adhesion_types_buf,
-                0,
-                bytemuck::cast_slice(adhesion_types),
-            );
-            self.cached_adhesion_types.clear();
-            self.cached_adhesion_types.extend_from_slice(adhesion_types);
-        }
-        self.queue.write_buffer(
-            &self.bond_partner_idx_buf,
-            0,
-            bytemuck::cast_slice(bond_partner_idx),
-        );
-        self.queue
-            .write_buffer(&self.bond_rest_buf, 0, bytemuck::cast_slice(bond_rest));
-        self.queue.write_buffer(
-            &self.bond_stiffness_buf,
-            0,
-            bytemuck::cast_slice(bond_stiffness),
-        );
-        self.queue.write_buffer(
-            &self.bond_damping_buf,
-            0,
-            bytemuck::cast_slice(bond_damping),
-        );
+        self.eff_radii_m.upload(&self.queue, &self.eff_radii_buf, eff_radii, 1);
+        self.max_axes_m.upload(&self.queue, &self.max_axes_buf, max_axes, 1);
+        self.adhesion_types_m.upload(&self.queue, &self.adhesion_types_buf, adhesion_types, 1);
+        let bpc = self.bonds.bonds_per_cell as usize;
+        self.bond_partner_idx_m
+            .upload(&self.queue, &self.bond_partner_idx_buf, bond_partner_idx, bpc);
+        self.bond_rest_m
+            .upload(&self.queue, &self.bond_rest_buf, bond_rest, bpc);
+        self.bond_stiffness_m
+            .upload(&self.queue, &self.bond_stiffness_buf, bond_stiffness, bpc);
+        self.bond_damping_m
+            .upload(&self.queue, &self.bond_damping_buf, bond_damping, bpc);
         let contacts_total = n * self.max_contacts_per_cell as usize;
         encoder.clear_buffer(&self.contact_count_buf, 0, Some((n * 4) as u64));
         encoder.clear_buffer(
@@ -810,12 +757,7 @@ impl CollisionGpu {
         );
         // Sprint 203: body_dims content-cached (changes on morph only). Heading
         // is bound from the persistent cells buffer (holds the post-step value).
-        if self.cached_body_dims != body_dims {
-            self.queue
-                .write_buffer(&self.body_dims_buf, 0, bytemuck::cast_slice(body_dims));
-            self.cached_body_dims.clear();
-            self.cached_body_dims.extend_from_slice(body_dims);
-        }
+        self.body_dims_m.upload(&self.queue, &self.body_dims_buf, body_dims, 3);
 
         // Positions / velocities / mass / heading come from the persistent
         // `CellsGpu` buffers (uploaded in brain_act); eff_radii stays on the

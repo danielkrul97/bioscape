@@ -18,8 +18,6 @@ pub struct GpuFullScratch {
     pub vision_radii: Vec<f32>,
     pub food_positions: Vec<[f32; 3]>,
     pub energies: Vec<f32>,
-    pub headings: Vec<f32>,
-    pub pitches: Vec<f32>,
     pub damage_accums: Vec<f32>,
     pub max_speeds: Vec<f32>,
     pub velocities: Vec<[f32; 3]>,
@@ -109,8 +107,6 @@ impl GpuFullScratch {
         cr!(self.vision_radii, n);
         cr!(self.food_positions, food_n);
         cr!(self.energies, n);
-        cr!(self.headings, n);
-        cr!(self.pitches, n);
         cr!(self.damage_accums, n);
         cr!(self.max_speeds, n);
         cr!(self.velocities, n);
@@ -139,10 +135,6 @@ impl GpuFullScratch {
         self.vision_radii.resize(n, 0.0);
         self.energies.clear();
         self.energies.resize(n, 0.0);
-        self.headings.clear();
-        self.headings.resize(n, 0.0);
-        self.pitches.clear();
-        self.pitches.resize(n, 0.0);
         self.damage_accums.clear();
         self.damage_accums.resize(n, 0.0);
         self.max_speeds.clear();

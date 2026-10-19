@@ -122,6 +122,14 @@ pub struct PredateGpu {
     victim_attacker_count_rb: wgpu::Buffer,
     victim_attackers_rb: wgpu::Buffer,
     pos_packed: Vec<f32>,
+    /// Genome / phenotype arrays rebuilt every tick but mostly unchanged;
+    /// only changed rows are uploaded.
+    eff_radii_m: RowMirror,
+    spikes_packed_m: RowMirror,
+    spike_counts_m: RowMirror,
+    attack_gates_m: RowMirror,
+    predation_size_ratios_m: RowMirror,
+    lineage_ids_m: RowMirror,
     bg: BindGroupCache,
 }
 
@@ -304,6 +312,12 @@ impl PredateGpu {
             victim_attacker_count_rb,
             victim_attackers_rb,
             pos_packed: Vec::new(),
+            eff_radii_m: RowMirror::new(),
+            spikes_packed_m: RowMirror::new(),
+            spike_counts_m: RowMirror::new(),
+            attack_gates_m: RowMirror::new(),
+            predation_size_ratios_m: RowMirror::new(),
+            lineage_ids_m: RowMirror::new(),
             bg: BindGroupCache::new(),
         })
     }
@@ -368,41 +382,33 @@ impl PredateGpu {
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
         self.queue
             .write_buffer(&self.pos_buf, 0, bytemuck::cast_slice(&self.pos_packed));
-        self.queue
-            .write_buffer(&self.eff_radii_buf, 0, bytemuck::cast_slice(eff_radii));
+        self.eff_radii_m
+            .upload(&self.queue, &self.eff_radii_buf, eff_radii, 1);
         self.queue
             .write_buffer(&self.headings_buf, 0, bytemuck::cast_slice(headings));
-        self.queue.write_buffer(
-            &self.spikes_packed_buf,
-            0,
-            bytemuck::cast_slice(spikes_packed),
-        );
+        self.spikes_packed_m
+            .upload(&self.queue, &self.spikes_packed_buf, spikes_packed, SPIKE_SLOTS);
         self.queue
             .write_buffer(&self.attack_buf, 0, bytemuck::cast_slice(attack_signals));
-        self.queue.write_buffer(
-            &self.spike_counts_buf,
-            0,
-            bytemuck::cast_slice(spike_counts),
-        );
+        self.spike_counts_m
+            .upload(&self.queue, &self.spike_counts_buf, spike_counts, 1);
         self.queue
             .write_buffer(&self.pitches_buf, 0, bytemuck::cast_slice(pitches));
-        self.queue.write_buffer(
-            &self.attack_gates_buf,
-            0,
-            bytemuck::cast_slice(attack_gates),
-        );
-        self.queue.write_buffer(
+        self.attack_gates_m
+            .upload(&self.queue, &self.attack_gates_buf, attack_gates, 1);
+        self.predation_size_ratios_m.upload(
+            &self.queue,
             &self.predation_size_ratios_buf,
-            0,
-            bytemuck::cast_slice(predation_size_ratios),
+            predation_size_ratios,
+            1,
         );
         self.queue.write_buffer(
             &self.defense_pool_buf,
             0,
             bytemuck::cast_slice(defense_pool),
         );
-        self.queue
-            .write_buffer(&self.lineage_ids_buf, 0, bytemuck::cast_slice(lineage_ids));
+        self.lineage_ids_m
+            .upload(&self.queue, &self.lineage_ids_buf, lineage_ids, 1);
 
         let bind_group = self.bg.get(
             &self.device,

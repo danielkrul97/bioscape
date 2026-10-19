@@ -3,7 +3,7 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
-use super::{BindGroupCache, GpuContext, SpatialHashGpu};
+use super::{BindGroupCache, GpuContext, RowMirror, SpatialHashGpu};
 
 // GPU eat_food candidate selection. Mirror of headless `eat_food` Pass 1:
 // per cell, walk `food_hash` buckets within `EAT_RADIUS × max_axis` and
@@ -71,6 +71,10 @@ pub struct EatFoodGpu {
     out_value_buf: wgpu::Buffer,
     out_food_idx_rb: wgpu::Buffer,
     out_value_rb: wgpu::Buffer,
+    /// Phenotype / genome arrays that change only on morph and births.
+    body_dims_m: RowMirror,
+    carnivore_m: RowMirror,
+    max_axes_m: RowMirror,
     bg: BindGroupCache,
 }
 
@@ -203,6 +207,9 @@ impl EatFoodGpu {
             out_value_buf,
             out_food_idx_rb,
             out_value_rb,
+            body_dims_m: RowMirror::new(),
+            carnivore_m: RowMirror::new(),
+            max_axes_m: RowMirror::new(),
             bg: BindGroupCache::new(),
         })
     }
@@ -278,21 +285,12 @@ impl EatFoodGpu {
             0,
             bytemuck::cast_slice(cell_pitches),
         );
-        self.queue.write_buffer(
-            &self.cell_body_dims_buf,
-            0,
-            bytemuck::cast_slice(cell_body_dims),
-        );
-        self.queue.write_buffer(
-            &self.cell_carnivore_buf,
-            0,
-            bytemuck::cast_slice(cell_carnivore),
-        );
-        self.queue.write_buffer(
-            &self.cell_max_axes_buf,
-            0,
-            bytemuck::cast_slice(cell_max_axes),
-        );
+        self.body_dims_m
+            .upload(&self.queue, &self.cell_body_dims_buf, cell_body_dims, 1);
+        self.carnivore_m
+            .upload(&self.queue, &self.cell_carnivore_buf, cell_carnivore, 1);
+        self.max_axes_m
+            .upload(&self.queue, &self.cell_max_axes_buf, cell_max_axes, 1);
         if n_foods > 0 {
             self.queue.write_buffer(
                 &self.food_positions_buf,
