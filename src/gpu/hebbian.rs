@@ -11,7 +11,9 @@ use crate::*;
 struct HebbianParams {
     num_cells: u32,
     learning_rate: f32,
-    _pad0: u32,
+    /// Number of entries in the compact rewarded-cell index list consumed by
+    /// `hebbian_apply_reward.wgsl` (one workgroup per entry).
+    num_rewarded: u32,
     _pad1: u32,
 }
 
@@ -53,6 +55,11 @@ pub struct HebbianGpu {
     weights_buf: wgpu::Buffer,
     weights_rb: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    /// Compact `u32` indices of the cells rewarded this dispatch.
+    rewarded_idx_buf: wgpu::Buffer,
+    rewarded_scratch: Vec<u32>,
+    step_bg: BindGroupCache,
+    apply_bg: BindGroupCache,
 }
 
 impl HebbianGpu {
@@ -169,11 +176,9 @@ impl HebbianGpu {
             cache: None,
         });
 
-        // Wave 7 / Sprint 137 apply pipeline: 7 bindings (params, hidden,
-        // outputs, rewards, weights rw, traces ro, learning_rates ro).
-        // Pre-S137 was 6 bindings — learning_rates added so each cell scales
-        // its Hebbian update with its genome rate.
-        let apply_entries: Vec<wgpu::BindGroupLayoutEntry> = (0..7)
+        // Apply pipeline: 8 bindings (params, hidden, outputs, rewards,
+        // weights rw, traces ro, learning_rates ro, rewarded_idx ro).
+        let apply_entries: Vec<wgpu::BindGroupLayoutEntry> = (0..8)
             .map(|i| {
                 let ty = if i == 0 {
                     wgpu::BufferBindingType::Uniform
@@ -252,6 +257,7 @@ impl HebbianGpu {
             n * (BRAIN_WEIGHTS_PER_CELL as u64) * f,
             read,
         );
+        let rewarded_idx_buf = mk("hebbian-rewarded-idx", n * 4, stor_dst);
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("hebbian-bg"),
             layout: &bind_group_layout,
@@ -301,6 +307,10 @@ impl HebbianGpu {
             weights_buf,
             weights_rb,
             bind_group,
+            rewarded_idx_buf,
+            rewarded_scratch: Vec::new(),
+            step_bg: BindGroupCache::new(),
+            apply_bg: BindGroupCache::new(),
         })
     }
 
@@ -309,7 +319,7 @@ impl HebbianGpu {
     /// `decay_per_sec` matches CPU `HEBBIAN_TRACE_DECAY_PER_SEC`. Skips
     /// the dispatch entirely when `n == 0`.
     pub fn dispatch_step_persistent(
-        &self,
+        &mut self,
         cells_gpu: &CellsGpu,
         n: usize,
         dt: f32,
@@ -327,36 +337,19 @@ impl HebbianGpu {
         };
         self.queue
             .write_buffer(&self.step_params_buf, 0, bytemuck::bytes_of(&params));
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("hebbian-step-bg-persistent"),
-            layout: &self.bind_group_layout_step,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.step_params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: cells_gpu.last_inputs_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: cells_gpu.last_hidden_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: cells_gpu.last_outputs_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: cells_gpu.brain_traces_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: cells_gpu.trace_decays_buffer().as_entire_binding(),
-                },
+        let bind_group = self.step_bg.get(
+            &self.device,
+            &self.bind_group_layout_step,
+            "hebbian-step-bg-persistent",
+            &[
+                &self.step_params_buf,
+                cells_gpu.last_inputs_buffer(),
+                cells_gpu.last_hidden_buffer(),
+                cells_gpu.last_outputs_buffer(),
+                cells_gpu.brain_traces_buffer(),
+                cells_gpu.trace_decays_buffer(),
             ],
-        });
+        );
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -368,70 +361,57 @@ impl HebbianGpu {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline_step);
-            pass.set_bind_group(0, &bind_group, &[]);
-            // Post-S189: 1 workgroup = 1 cell so threads can cooperatively
-            // cache `last_inputs` / `last_hidden` in workgroup-shared memory.
+            pass.set_bind_group(0, bind_group, &[]);
+            // 1 workgroup = 1 cell; the 64 threads sweep each trace row.
             pass.dispatch_workgroups(n as u32, 1, 1);
         }
         self.queue.submit(Some(encoder.finish()));
     }
 
-    /// Wave 7: per-event trace-based reward apply. Reads
-    /// `cells.last_hidden/last_outputs/rewards/brain_traces`, mutates
-    /// `cells.brain_weights`. Run after `upload_rewards()` populates the
-    /// rewards buffer for the cells whose events fired this tick.
-    pub fn dispatch_apply_reward_persistent(
-        &self,
-        cells_gpu: &CellsGpu,
-        n: usize,
-        _learning_rate_unused: f32,
-    ) {
-        if n == 0 {
-            return;
+    /// Trace-based reward apply for the cells whose `rewards[i] != 0`.
+    /// Uploads `rewards` to `cells.rewards_buf` (also read by the STDP apply)
+    /// and a compact index list, then launches one workgroup per rewarded
+    /// cell. Returns the number of rewarded cells; nothing is uploaded or
+    /// dispatched when it is zero (the shader would be a no-op anyway).
+    pub fn dispatch_apply_reward_persistent(&mut self, cells_gpu: &CellsGpu, rewards: &[f32]) -> usize {
+        let n = rewards.len();
+        assert!(n <= self.capacity, "hebbian apply capacity overflow");
+        self.rewarded_scratch.clear();
+        self.rewarded_scratch
+            .extend(rewards.iter().enumerate().filter(|(_, r)| **r != 0.0).map(|(i, _)| i as u32));
+        let k = self.rewarded_scratch.len();
+        if k == 0 {
+            return 0;
         }
-        // Sprint 137: `learning_rate` arg kept for call-site compat but
-        // ignored — the shader reads per-cell rate from `learning_rates_buf`.
+        cells_gpu.upload_rewards(rewards);
+        self.queue.write_buffer(
+            &self.rewarded_idx_buf,
+            0,
+            bytemuck::cast_slice(&self.rewarded_scratch),
+        );
         let params = HebbianParams {
             num_cells: n as u32,
             learning_rate: 0.0,
+            num_rewarded: k as u32,
             ..HebbianParams::default()
         };
         self.queue
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("hebbian-apply-bg-persistent"),
-            layout: &self.bind_group_layout_apply,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: cells_gpu.last_hidden_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: cells_gpu.last_outputs_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: cells_gpu.rewards_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: cells_gpu.brain_weights_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: cells_gpu.brain_traces_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: cells_gpu.learning_rates_buffer().as_entire_binding(),
-                },
+        let bind_group = self.apply_bg.get(
+            &self.device,
+            &self.bind_group_layout_apply,
+            "hebbian-apply-bg-persistent",
+            &[
+                &self.params_buf,
+                cells_gpu.last_hidden_buffer(),
+                cells_gpu.last_outputs_buffer(),
+                cells_gpu.rewards_buffer(),
+                cells_gpu.brain_weights_buffer(),
+                cells_gpu.brain_traces_buffer(),
+                cells_gpu.learning_rates_buffer(),
+                &self.rewarded_idx_buf,
             ],
-        });
+        );
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -443,10 +423,11 @@ impl HebbianGpu {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline_apply);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(((n as u32) + 63) / 64, 1, 1);
+            pass.set_bind_group(0, bind_group, &[]);
+            pass.dispatch_workgroups(k as u32, 1, 1);
         }
         self.queue.submit(Some(encoder.finish()));
+        k
     }
 
     pub fn compute<'a, I>(

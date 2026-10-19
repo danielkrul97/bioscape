@@ -10,6 +10,7 @@
 //! device across ticks; the legacy upload/readback path (`forward_batch`,
 //! etc.) is kept for tests and partial-GPU configurations.
 
+mod bind_cache;
 mod brain;
 mod brownian;
 mod cells;
@@ -37,6 +38,7 @@ mod synaptic_scale;
 #[cfg(test)]
 mod tests;
 
+pub use bind_cache::*;
 pub use brain::*;
 pub use brownian::*;
 pub use cells::*;

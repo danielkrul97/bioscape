@@ -37,8 +37,8 @@ const WEIGHTS_PER_CELL: u32 = 4560u;
 
 struct ApplyParams {
     num_cells: u32,
-    _pad0: u32,
-    _pad1: u32,
+    _pad_lr: u32,
+    num_rewarded: u32,
     _pad2: u32,
 }
 
@@ -49,10 +49,26 @@ struct ApplyParams {
 @group(0) @binding(4) var<storage, read_write> brain_weights: array<f32>;
 @group(0) @binding(5) var<storage, read> brain_traces: array<f32>;
 @group(0) @binding(6) var<storage, read> learning_rates: array<f32>;
+// Compact list of the cells with a non-zero reward this dispatch; the host
+// launches exactly `num_rewarded` workgroups so no lane is spent on idle cells.
+@group(0) @binding(7) var<storage, read> rewarded_idx: array<u32>;
 
+const WG_SIZE: u32 = 64u;
+
+// One workgroup per rewarded cell; the 64 threads sweep each weight row over
+// its contiguous elements so loads/stores coalesce. A single thread per cell
+// walking 4 560 weights serially made every reward dispatch cost ~0.5 ms even
+// for a handful of rewarded cells. Per-element arithmetic is unchanged.
 @compute @workgroup_size(64)
-fn hebbian_apply_reward(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+fn hebbian_apply_reward(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let k = wg.x;
+    if (k >= params.num_rewarded) {
+        return;
+    }
+    let i = rewarded_idx[k];
     if (i >= params.num_cells) {
         return;
     }
@@ -60,17 +76,15 @@ fn hebbian_apply_reward(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (reward == 0.0) {
         return;
     }
+    let tid = lid.x;
+    let tid2 = tid + WG_SIZE;
     let lr = learning_rates[i] * reward;
     let w_off = i * WEIGHTS_PER_CELL;
     let t_off = i * WEIGHTS_PER_CELL;
     let hid_off = i * BRAIN_HIDDEN;
     let out_off = i * BRAIN_OUTPUTS;
 
-    // L1 weights + biases. Bias term uses last_hidden directly (no trace).
-    // Sprint 190: Oja correction `−lr · reward · hidden[h]² · w` folded
-    // into the same loop — single read of `brain_weights[w_idx]` covers
-    // both the accumulator and the regulariser, so this is one extra
-    // multiply-add per weight (free on GPU).
+    // L1 weights: Oja-regularised trace update, row by row.
     let w1_base = w_off + W1_OFFSET;
     let b1_base = w_off + B1_OFFSET;
     let t1_base = t_off + W1_OFFSET;
@@ -79,16 +93,26 @@ fn hebbian_apply_reward(@builtin(global_invocation_id) gid: vec3<u32>) {
         let trow_base = t1_base + h * BRAIN_INPUTS;
         let post = last_hidden[hid_off + h];
         let oja_coef = post * post;
-        for (var in_i: u32 = 0u; in_i < BRAIN_INPUTS; in_i = in_i + 1u) {
-            let w_idx = row_base + in_i;
+        if (tid < BRAIN_INPUTS) {
+            let w_idx = row_base + tid;
             let w_old = brain_weights[w_idx];
             brain_weights[w_idx] =
-                w_old + lr * (brain_traces[trow_base + in_i] - oja_coef * w_old);
+                w_old + lr * (brain_traces[trow_base + tid] - oja_coef * w_old);
         }
-        brain_weights[b1_base + h] = brain_weights[b1_base + h] + lr * post;
+        if (tid2 < BRAIN_INPUTS) {
+            let w_idx = row_base + tid2;
+            let w_old = brain_weights[w_idx];
+            brain_weights[w_idx] =
+                w_old + lr * (brain_traces[trow_base + tid2] - oja_coef * w_old);
+        }
+    }
+    // L1 biases ride on the activation directly (no trace, no Oja term).
+    if (tid < BRAIN_HIDDEN) {
+        let post = last_hidden[hid_off + tid];
+        brain_weights[b1_base + tid] = brain_weights[b1_base + tid] + lr * post;
     }
 
-    // L2 weights + biases. Same Oja correction shape.
+    // L2 weights + biases, same shape.
     let w2_base = w_off + W2_OFFSET;
     let b2_base = w_off + B2_OFFSET;
     let t2_base = t_off + W2_OFFSET;
@@ -97,12 +121,15 @@ fn hebbian_apply_reward(@builtin(global_invocation_id) gid: vec3<u32>) {
         let trow_base = t2_base + o * BRAIN_HIDDEN;
         let post = last_outputs[out_off + o];
         let oja_coef = post * post;
-        for (var h: u32 = 0u; h < BRAIN_HIDDEN; h = h + 1u) {
-            let w_idx = row_base + h;
+        if (tid < BRAIN_HIDDEN) {
+            let w_idx = row_base + tid;
             let w_old = brain_weights[w_idx];
             brain_weights[w_idx] =
-                w_old + lr * (brain_traces[trow_base + h] - oja_coef * w_old);
+                w_old + lr * (brain_traces[trow_base + tid] - oja_coef * w_old);
         }
-        brain_weights[b2_base + o] = brain_weights[b2_base + o] + lr * post;
+    }
+    if (tid < BRAIN_OUTPUTS) {
+        let post = last_outputs[out_off + tid];
+        brain_weights[b2_base + tid] = brain_weights[b2_base + tid] + lr * post;
     }
 }
