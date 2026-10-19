@@ -351,15 +351,36 @@ policy a cena ticku ano.
 |---|---|---|
 | Heading/pitch zmražené (sekce 1) | opraveno, mění trajektorie | `97c1b12` |
 | `swap_to` přesouvá jen část slotu | opraveno (celý slot vč. Izhikevich, STDP, excitability) | `97c1b12` |
-| H1 hebbian_step / apply_reward / synaptic_scale | opraveno, md5-identické | `afc0d15`, `2ebc4ec`, `e3baca1` |
-| H2 slepý profiler | opraveno | `918c939` |
+| H1 hebbian_step / apply_reward / synaptic_scale | opraveno, md5-identické; GS jako samostatný thread-per-cell průchod | `afc0d15`, `2ebc4ec`, `e3baca1`, `626f4f7` |
+| H2 slepý profiler | opraveno; GS a ne-GS ticky v oddělených bucketech | `918c939`, `626f4f7` |
 | H3 hazard reward | výkon opraven (kompaktní dispatch); sémantika (`HazardAvoided` nikdy) čeká na rozhodnutí | `2ebc4ec` |
-| H4 renderer tick policy + 46 KB kopie | opraveno (budget 40 ms/snímek, `CellView`) | `b98bdee` |
-| H5 fixní režie | bind-group cache, fúze polí, clear_buffer, batch swapů; sloučení pollů predate+eat_food neuděláno | `bbd481b`, `074a739` |
+| H4 renderer tick policy + 46 KB kopie | opraveno (budget 40 ms/snímek, `CellView`), testy budgetu | `b98bdee`, `22c3f70` |
+| H5 fixní režie | bind-group cache, fúze polí, clear_buffer, batch swapů, jeden poll pro predate + eat_food | `bbd481b`, `074a739`, `563e542` |
 | M1 redundantní uploady | opraveno (`RowMirror`, sensor nad `CellsGpu`, last_inputs per gen) | `3a025fd`, `bbd481b` |
 | M2–M5, M7 | opraveno (M7 není bit-identické) | `bbd481b`, `074a739`, `99c4972` |
 | M6 renderer | opraveno; god-mode/maze nyní působí na sdílený `World` | `b98bdee` |
-| M8 release profil | thin LTO, md5-identické, stejný CPU čas/tick | `4298f2d` |
-| M9 per-gen CPU | `sync_brains` + elite archive opraveny; `classify_species` na main jen ~2 ms (málo druhů) | `cd4797d` |
+| M8 release profil | thin LTO, md5-identické, stejný CPU čas/tick; inkrementální headless 48 s → 19 s | `4298f2d` |
+| M9 per-gen CPU | `sync_brains` + elite archive opraveny; `classify_species` na main jen ~2 ms (5–15 druhů) | `cd4797d` |
 
-**Otevřené:** `sync_brains_from_gpu` na hranici generace čeká ~55 ms na GPU práci zařazenou na konci ticku (kopie 27 MB sama ~7 ms) — příčina nedohledána. `cargo test` po změnách API zatím nespuštěn. Čistá měření (bez souběžné GPU zátěže) zbývají; všechna md5 ověření bit-identických kroků platí.
+**Ověření.** Každý bit-identický krok porovnán md5 CSV (bez sloupce `ticks_per_sec`) proti referenci
+z předchozího stavu (seed 1 growth 6 gen + seed 2 cap 3 gen). `cargo test`: lib 464, renderer 28,
+headless 128 testů, vše zelené. Renderer: smoke test na soukromém Xvfb displeji (1000× rychlost,
+maze on/off, restart, pauza, všech 7 god-mode akcí) bez paniky.
+
+**Výsledek** (seed 2, init 1400 = u capu, 3 gen; měřeno průběžně při volné GPU):
+
+| Stav | ticky/s |
+|---|---|
+| `main` @ 2c51b73 | 43–44 |
+| + hebbian_step | 64 |
+| + kompaktní reward apply | 74–80 |
+| finální (`590bec2`) | 92 |
+
+Za souběžné GPU zátěže (hra + desktop) vyšel finální build rychlejší v každé střídané dvojici:
+u capu 27–46 vs 23–27 t/s, při 20 buňkách 87–91 vs 66 t/s. Absolutní čísla pod zátěží nejsou
+reprezentativní.
+
+**Otevřené.** Sémantika hazard rewardu (H3) je výzkumné rozhodnutí. Pheromone kanály ch1/ch2
+nejsou při maze maskované (`rebuild_maze`, `init_gpu_full`) — difundují skrz zdi; mimo scope
+perf práce. 55 ms čekání na hranici generace byl GS tick (tick 600 je vždy GS tick); po
+`626f4f7` je GS tick ~2,5× kratší.
