@@ -118,12 +118,12 @@ opt-level = 1
 [profile.dev.package."*"]
 opt-level = 3
 
-# Sprint 57: aggressive release tuning. LTO + single codegen unit eats 2-3× more
-# build time but inlines across crate boundaries (Bevy, wgpu, rayon) and lets
-# LLVM see the whole program for vectorization.
+# The sim is GPU-bound (tick rate identical between debug and release), so the
+# release profile favours build time: thin LTO + 16 codegen units build ~2×
+# faster than fat LTO / 1 unit at the same tick rate (measured 2026-10).
 [profile.release]
-lto = "fat"
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
 opt-level = 3
 
 # Profile pro `cargo flamegraph` / perf — `thin` LTO + 16 codegen units zkrátí
