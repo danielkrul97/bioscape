@@ -58,7 +58,10 @@ fn grid_val(idx: u32) -> f32 {
     return bitcast<f32>(grid_in[idx]) + f32(deposit_accum[idx]) * DEPOSIT_FIXED_INV;
 }
 
-@compute @workgroup_size(4, 4, 4)
+// Workgroup = one 64-voxel run along x, so a warp's loads of `grid_in` /
+// `deposit_accum` are contiguous (the old 4×4×4 block touched 8 row fragments
+// per warp load). Per-voxel arithmetic is unchanged.
+@compute @workgroup_size(64, 1, 1)
 fn diffuse(@builtin(global_invocation_id) gid: vec3<u32>) {
     let nx = params.res_x;
     let ny = params.res_y;

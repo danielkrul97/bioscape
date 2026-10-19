@@ -1335,62 +1335,13 @@ impl CellsGpu {
     /// window.
     pub fn reset_persistent_brain_state_at(&self, slot: usize) {
         assert!(slot < self.capacity);
-        let f = std::mem::size_of::<f32>();
-        let u32sz = std::mem::size_of::<u32>();
-        let traces_bytes = BRAIN_WEIGHTS_PER_CELL * f;
-        let inputs_bytes = BRAIN_INPUTS * f;
-        let hidden_bytes = BRAIN_HIDDEN * f;
-        let outputs_bytes = BRAIN_OUTPUTS * f;
-        let pre_u32_bytes = BRAIN_INPUTS * u32sz;
-        let post_u32_bytes = BRAIN_HIDDEN * u32sz;
-        let zeros = vec![0u8; traces_bytes];
-        self.queue
-            .write_buffer(&self.brain_traces_buf, (slot * traces_bytes) as u64, &zeros);
-        self.queue.write_buffer(
-            &self.last_inputs_buf,
-            (slot * inputs_bytes) as u64,
-            &zeros[..inputs_bytes],
-        );
-        self.queue.write_buffer(
-            &self.last_hidden_buf,
-            (slot * hidden_bytes) as u64,
-            &zeros[..hidden_bytes],
-        );
-        self.queue.write_buffer(
-            &self.last_outputs_buf,
-            (slot * outputs_bytes) as u64,
-            &zeros[..outputs_bytes],
-        );
-        // Sprint 163: clear STDP state so a recycled slot doesn't inherit
-        // the previous cell's spike timings / traces.
-        self.queue.write_buffer(
-            &self.pre_spike_times_buf,
-            (slot * pre_u32_bytes) as u64,
-            &zeros[..pre_u32_bytes],
-        );
-        self.queue.write_buffer(
-            &self.post_spike_times_buf,
-            (slot * post_u32_bytes) as u64,
-            &zeros[..post_u32_bytes],
-        );
-        self.queue.write_buffer(
-            &self.pre_trace_buf,
-            (slot * inputs_bytes) as u64,
-            &zeros[..inputs_bytes],
-        );
-        self.queue.write_buffer(
-            &self.post_trace_buf,
-            (slot * hidden_bytes) as u64,
-            &zeros[..hidden_bytes],
-        );
-        // Sprint 195: clear the whisker spring-damper state so a recycled
-        // slot doesn't inherit the previous occupant's ringing whiskers.
-        let whisker_bytes = 12 * f;
-        self.queue.write_buffer(
-            &self.whisker_state_buf,
-            (slot * whisker_bytes) as u64,
-            &zeros[..whisker_bytes],
-        );
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("cells-reset-slot"),
+            });
+        self.encode_reset_slots(&mut encoder, slot, 1);
+        self.queue.submit(Some(encoder.finish()));
     }
 
     /// GPU-side copy `slot[src] → slot[dst]` for `brain_weights`,
@@ -1406,21 +1357,41 @@ impl CellsGpu {
     /// trace decay would have wiped anyway), but does not inherit the
     /// dead cell's pre×post accumulator.
     pub fn swap_to(&self, dst: usize, src: usize) {
-        assert!(dst < self.capacity && src < self.capacity);
-        if dst == src {
+        self.swap_slots_batch(&[(dst, src)]);
+    }
+
+    /// `swap_to` for a whole death pass: every `(dst, src)` pair is encoded in
+    /// order into one command buffer and submitted once, so a tick with many
+    /// deaths costs one submit instead of one per death.
+    pub fn swap_slots_batch(&self, pairs: &[(usize, usize)]) {
+        if pairs.is_empty() {
             return;
         }
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("cells-swap"),
+            });
+        for &(dst, src) in pairs {
+            assert!(dst < self.capacity && src < self.capacity);
+            if dst == src {
+                continue;
+            }
+            self.encode_swap_copies(&mut encoder, dst, src);
+            // Hebbian traces + recurrent state belong to the slot's occupant;
+            // the dead cell's leftovers must not bleed into the moved cell.
+            self.encode_reset_slots(&mut encoder, dst, 1);
+        }
+        self.queue.submit(Some(encoder.finish()));
+    }
+
+    fn encode_swap_copies(&self, encoder: &mut wgpu::CommandEncoder, dst: usize, src: usize) {
         let brain_bytes = (BRAIN_WEIGHTS_PER_CELL * 4) as u64;
         let brain_src = (src * BRAIN_WEIGHTS_PER_CELL * 4) as u64;
         let brain_dst = (dst * BRAIN_WEIGHTS_PER_CELL * 4) as u64;
         let xosh_bytes = 4u64 * 4;
         let xosh_src = (src * 4 * 4) as u64;
         let xosh_dst = (dst * 4 * 4) as u64;
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("cells-swap"),
-            });
         // wgpu nepovoluje same-buffer copy → routujeme přes staging temps.
         encoder.copy_buffer_to_buffer(
             &self.brain_weights_buf,
@@ -1453,80 +1424,47 @@ impl CellsGpu {
         let tr_bytes = std::mem::size_of::<f32>() as u64;
         let tr_src = src as u64 * tr_bytes;
         let tr_dst = dst as u64 * tr_bytes;
-        encoder.copy_buffer_to_buffer(
+        // All three are f32 / 4 B wide so the single staging slot fits; copies
+        // within one encoder are ordered.
+        for buf in [
             &self.turn_rate_buf,
-            tr_src,
-            &self.swap_turn_rate_temp,
-            0,
-            tr_bytes,
-        );
-        encoder.copy_buffer_to_buffer(
-            &self.swap_turn_rate_temp,
-            0,
-            &self.turn_rate_buf,
-            tr_dst,
-            tr_bytes,
-        );
-        // Sprint 137: route per-cell Hebbian rates through the same swap.
-        // Reuse `swap_turn_rate_temp` — all three buffers are f32 / 4 B
-        // wide so the staging slot fits, and encoder calls serialise.
-        encoder.copy_buffer_to_buffer(
             &self.learning_rates_buf,
-            tr_src,
-            &self.swap_turn_rate_temp,
-            0,
-            tr_bytes,
-        );
-        encoder.copy_buffer_to_buffer(
-            &self.swap_turn_rate_temp,
-            0,
-            &self.learning_rates_buf,
-            tr_dst,
-            tr_bytes,
-        );
-        encoder.copy_buffer_to_buffer(
             &self.trace_decays_buf,
-            tr_src,
-            &self.swap_turn_rate_temp,
-            0,
-            tr_bytes,
-        );
-        encoder.copy_buffer_to_buffer(
-            &self.swap_turn_rate_temp,
-            0,
-            &self.trace_decays_buf,
-            tr_dst,
-            tr_bytes,
-        );
-        self.queue.submit(Some(encoder.finish()));
-        // Hebbian traces + recurrent state belong to the slot's occupant;
-        // the dead cell's leftovers must not bleed into the moved cell.
-        self.reset_persistent_brain_state_at(dst);
+        ] {
+            encoder.copy_buffer_to_buffer(buf, tr_src, &self.swap_turn_rate_temp, 0, tr_bytes);
+            encoder.copy_buffer_to_buffer(&self.swap_turn_rate_temp, 0, buf, tr_dst, tr_bytes);
+        }
+    }
+
+    /// Zero the per-slot persistent brain state of `count` consecutive slots
+    /// starting at `start` (see `reset_persistent_brain_state_at`).
+    fn encode_reset_slots(&self, encoder: &mut wgpu::CommandEncoder, start: usize, count: usize) {
+        let f = std::mem::size_of::<f32>() as u64;
+        let u32sz = std::mem::size_of::<u32>() as u64;
+        let (start, count) = (start as u64, count as u64);
+        let mut clear = |buf: &wgpu::Buffer, per_slot: u64| {
+            encoder.clear_buffer(buf, start * per_slot, Some(count * per_slot));
+        };
+        clear(&self.brain_traces_buf, BRAIN_WEIGHTS_PER_CELL as u64 * f);
+        clear(&self.last_inputs_buf, BRAIN_INPUTS as u64 * f);
+        clear(&self.last_hidden_buf, BRAIN_HIDDEN as u64 * f);
+        clear(&self.last_outputs_buf, BRAIN_OUTPUTS as u64 * f);
+        // Sprint 163: clear STDP state so a recycled slot doesn't inherit
+        // the previous cell's spike timings / traces.
+        clear(&self.pre_spike_times_buf, BRAIN_INPUTS as u64 * u32sz);
+        clear(&self.post_spike_times_buf, BRAIN_HIDDEN as u64 * u32sz);
+        clear(&self.pre_trace_buf, BRAIN_INPUTS as u64 * f);
+        clear(&self.post_trace_buf, BRAIN_HIDDEN as u64 * f);
+        // Sprint 195: clear the whisker spring-damper state so a recycled
+        // slot doesn't inherit the previous occupant's ringing whiskers.
+        clear(&self.whisker_state_buf, 12 * f);
     }
 
     /// Seed the xoshiro state for a single slot. Used after reproduction so
     /// the new cell starts on an independent RNG stream.
     pub fn upload_xoshiro_seed_at(&self, slot: usize, seed: u64) {
         assert!(slot < self.capacity);
-        fn splitmix(z: &mut u64) -> u64 {
-            *z = z.wrapping_add(0x9E3779B97F4A7C15);
-            let mut x = *z;
-            x = (x ^ (x >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
-            x = (x ^ (x >> 27)).wrapping_mul(0x94D049BB133111EB);
-            x ^ (x >> 31)
-        }
-        let mut z = seed.wrapping_add(0x9E3779B97F4A7C15);
-        let a = splitmix(&mut z);
-        let b = splitmix(&mut z);
-        let mut s0 = a as u32;
-        let s1 = (a >> 32) as u32;
-        let s2 = b as u32;
-        let s3 = (b >> 32) as u32;
-        let mut state = [s0, s1, s2, s3];
-        if state == [0u32; 4] {
-            s0 = 1;
-            state[0] = s0;
-        }
+        let state = xoshiro_state_from_seed(seed);
         let offset = (slot * 4 * 4) as u64;
         self.queue.write_buffer(
             &self.xoshiro_state_buf,
@@ -1542,32 +1480,68 @@ impl CellsGpu {
     where
         I: IntoIterator<Item = u64>,
     {
-        fn splitmix(z: &mut u64) -> u64 {
-            *z = z.wrapping_add(0x9E3779B97F4A7C15);
-            let mut x = *z;
-            x = (x ^ (x >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
-            x = (x ^ (x >> 27)).wrapping_mul(0x94D049BB133111EB);
-            x ^ (x >> 31)
-        }
         let mut state: Vec<u32> = Vec::with_capacity(self.capacity * 4);
         for s in seeds {
-            let mut z = s.wrapping_add(0x9E3779B97F4A7C15);
-            let a = splitmix(&mut z);
-            let b = splitmix(&mut z);
-            let mut s0 = a as u32;
-            let s1 = (a >> 32) as u32;
-            let s2 = b as u32;
-            let s3 = (b >> 32) as u32;
-            if s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 {
-                s0 = 1;
-            }
-            state.push(s0);
-            state.push(s1);
-            state.push(s2);
-            state.push(s3);
+            state.extend_from_slice(&xoshiro_state_from_seed(s));
         }
         self.queue
             .write_buffer(&self.xoshiro_state_buf, 0, bytemuck::cast_slice(&state));
+    }
+
+    /// Per-slot genome constants + RNG seed + zeroed persistent brain state for
+    /// the newborn cells occupying the contiguous slot range starting at
+    /// `start`. One `write_buffer` per field for the whole range and one submit
+    /// for the resets, instead of ~15 writes per child.
+    pub fn upload_child_slots(&self, start: usize, children: &[Cell]) {
+        let count = children.len();
+        if count == 0 {
+            return;
+        }
+        assert!(start + count <= self.capacity);
+        let f = std::mem::size_of::<f32>() as u64;
+        let mut xoshiro: Vec<u32> = Vec::with_capacity(count * 4);
+        let mut turn_rates: Vec<f32> = Vec::with_capacity(count);
+        let mut learning_rates: Vec<f32> = Vec::with_capacity(count);
+        let mut trace_decays: Vec<f32> = Vec::with_capacity(count);
+        let mut reproduce_at: Vec<f32> = Vec::with_capacity(count);
+        let mut models: Vec<u32> = Vec::with_capacity(count);
+        for child in children {
+            xoshiro.extend_from_slice(&xoshiro_state_from_seed(child.cell_id));
+            turn_rates.push(child.genome.turn_rate);
+            learning_rates.push(child.genome.learning_rate);
+            trace_decays.push(child.genome.trace_decay_per_sec);
+            reproduce_at.push(child.genome.reproduce_at_energy);
+            models.push(child.genome.neuron_model.as_u32());
+        }
+        let off = start as u64 * f;
+        self.queue.write_buffer(
+            &self.xoshiro_state_buf,
+            (start * 16) as u64,
+            bytemuck::cast_slice(&xoshiro),
+        );
+        self.queue
+            .write_buffer(&self.turn_rate_buf, off, bytemuck::cast_slice(&turn_rates));
+        self.queue.write_buffer(
+            &self.learning_rates_buf,
+            off,
+            bytemuck::cast_slice(&learning_rates),
+        );
+        self.queue
+            .write_buffer(&self.trace_decays_buf, off, bytemuck::cast_slice(&trace_decays));
+        self.queue.write_buffer(
+            &self.reproduce_at_energies_buf,
+            off,
+            bytemuck::cast_slice(&reproduce_at),
+        );
+        self.queue
+            .write_buffer(&self.neuron_models_buf, off, bytemuck::cast_slice(&models));
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("cells-child-reset"),
+            });
+        self.encode_reset_slots(&mut encoder, start, count);
+        self.queue.submit(Some(encoder.finish()));
     }
 
     /// Stáhne (last_hidden, last_outputs) jako Vec — caller je potřebuje pro
@@ -1711,6 +1685,26 @@ impl CellsGpu {
         self.velocities_rb.unmap();
         out
     }
+}
+
+/// SplitMix64 expansion of a 64-bit seed into the 4×32-bit xoshiro128++
+/// state, with the all-zero state (illegal for xoshiro) nudged to `[1, …]`.
+fn xoshiro_state_from_seed(seed: u64) -> [u32; 4] {
+    fn splitmix(z: &mut u64) -> u64 {
+        *z = z.wrapping_add(0x9E3779B97F4A7C15);
+        let mut x = *z;
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D049BB133111EB);
+        x ^ (x >> 31)
+    }
+    let mut z = seed.wrapping_add(0x9E3779B97F4A7C15);
+    let a = splitmix(&mut z);
+    let b = splitmix(&mut z);
+    let mut state = [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32];
+    if state == [0u32; 4] {
+        state[0] = 1;
+    }
+    state
 }
 
 #[cfg(test)]

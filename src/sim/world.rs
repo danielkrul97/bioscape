@@ -331,6 +331,9 @@ pub struct World {
     /// live; headless pulls it once per generation via
     /// `sync_last_inputs_from_gpu` before the CSV/dump pass.
     pub download_inputs_each_tick: bool,
+    /// `(dst, src)` slot pairs collected by the death pass for one batched
+    /// GPU swap submit.
+    swap_pairs_scratch: Vec<(usize, usize)>,
     /// Cells running `NeuronModel::Izhikevich`, counted each tick in
     /// `brain_act_gpu_full`. Gates the Izhikevich / STDP dispatches, which are
     /// per-lane no-ops for perceptron cells.
@@ -614,6 +617,7 @@ impl World {
             gpu_full: None,
             elite_archive: rustc_hash::FxHashMap::default(),
             download_inputs_each_tick: true,
+            swap_pairs_scratch: Vec::new(),
             izhikevich_count: 0,
         }
     }
@@ -1021,6 +1025,7 @@ impl World {
             gpu_full: None,
             elite_archive: rustc_hash::FxHashMap::default(),
             download_inputs_each_tick: true,
+            swap_pairs_scratch: Vec::new(),
             izhikevich_count: 0,
         })
     }
@@ -1280,10 +1285,7 @@ impl World {
             }};
         }
 
-        timed!(update_smell, self.update_smell(dt));
-        timed!(update_pheromone, self.update_pheromone(dt));
-        timed!(update_vibration, self.update_vibration(dt));
-        timed!(update_vibration, self.update_thermal_perturbation(dt));
+        self.update_fields(dt);
         // Persistent cell_id → idx — built once per tick, consumed v pool_bonded_hidden,
         // brain_act, resolve_collisions, eat_food. Cell layout je stable
         // od tady přes eat_food; reproduce/die_and_drop_carrion na konci ticku
@@ -1621,59 +1623,95 @@ impl World {
         }
     }
 
-    fn update_smell(&mut self, dt: f32) {
-        // Deposit + diffuse on GPU without readback. Sensor shader reads
-        // FieldGpu.current_grid_buffer directly — no CPU SmellField sync.
+    /// Deposit this tick's sources and diffuse all six fields (smell, three
+    /// pheromone channels, vibration, thermal) in one submit. The sensor
+    /// shader samples the grids on the GPU, so no CPU field shadow is kept in
+    /// sync here. Under `--gpu-profile` each field is flushed and timed on
+    /// its own so the buckets stay meaningful.
+    fn update_fields(&mut self, dt: f32) {
+        const THERMAL_REFRESH_PERIOD_TICKS: u64 = 60;
+        let tick = self.clock.tick;
         let gpu = self.gpu_full.as_mut().expect("gpu_full mandatory");
+        let profiling = gpu.profiler.enabled();
+        let mut encoder =
+            gpu.cells
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("fields-encoder"),
+                });
+        let flush = |gpu: &mut GpuFullState, encoder: &mut wgpu::CommandEncoder, mark: &'static str| {
+            let done = std::mem::replace(
+                encoder,
+                gpu.cells
+                    .device()
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("fields-encoder"),
+                    }),
+            );
+            gpu.cells.queue().submit(Some(done.finish()));
+            gpu.profiler.mark(mark);
+        };
+
         gpu.profiler.resume();
+        let t = Instant::now();
         for food in &self.foods {
             gpu.smell.add_source(
                 [food.position[0], food.position[1], food.position[2]],
                 SMELL_PER_FOOD * dt,
             );
         }
-        gpu.smell.step(SMELL_DIFFUSION, SMELL_DECAY, dt);
-        gpu.profiler.mark("field_smell");
-    }
+        gpu.smell
+            .step_into(&mut encoder, SMELL_DIFFUSION, SMELL_DECAY, dt);
+        if profiling {
+            flush(gpu, &mut encoder, "field_smell");
+        }
+        self.bench_timings.update_smell += t.elapsed().as_secs_f64() * 1e6;
 
-    fn update_pheromone(&mut self, dt: f32) {
         // Diffuse + decay BEFORE this tick's emissions (added in
         // emit_pheromones, called after brain_act) so cells read the
         // previous-tick gradient — prevents instant self-feedback.
-        // All 3 channels step independently on GPU (Wave L); CPU mirror
-        // fields stay out-of-date until checkpoint readback.
-        let gpu = self.gpu_full.as_mut().expect("gpu_full mandatory");
-        gpu.pheromone
-            .step(PHEROMONE_DIFFUSION_PER_CH[0], PHEROMONE_DECAY_PER_CH[0], dt);
-        gpu.pheromone_ch1
-            .step(PHEROMONE_DIFFUSION_PER_CH[1], PHEROMONE_DECAY_PER_CH[1], dt);
-        gpu.pheromone_ch2
-            .step(PHEROMONE_DIFFUSION_PER_CH[2], PHEROMONE_DECAY_PER_CH[2], dt);
-        gpu.profiler.mark("field_pheromone_x3");
-    }
+        let t = Instant::now();
+        gpu.pheromone.step_into(
+            &mut encoder,
+            PHEROMONE_DIFFUSION_PER_CH[0],
+            PHEROMONE_DECAY_PER_CH[0],
+            dt,
+        );
+        gpu.pheromone_ch1.step_into(
+            &mut encoder,
+            PHEROMONE_DIFFUSION_PER_CH[1],
+            PHEROMONE_DECAY_PER_CH[1],
+            dt,
+        );
+        gpu.pheromone_ch2.step_into(
+            &mut encoder,
+            PHEROMONE_DIFFUSION_PER_CH[2],
+            PHEROMONE_DECAY_PER_CH[2],
+            dt,
+        );
+        if profiling {
+            flush(gpu, &mut encoder, "field_pheromone_x3");
+        }
+        self.bench_timings.update_pheromone += t.elapsed().as_secs_f64() * 1e6;
 
-    fn update_vibration(&mut self, dt: f32) {
         // Deposit each cell's motion-driven emission, then diffuse + decay
-        // BEFORE this tick's brain_act samples the gradient. Brain reads
-        // a propagated field that already reflects this tick's motion.
-        let gpu = self.gpu_full.as_mut().expect("gpu_full mandatory");
+        // BEFORE this tick's brain_act samples the gradient.
+        let t = Instant::now();
         for cell in &self.cells {
             let emit = crate::vibration_emit_for_cell(cell);
             if emit > 0.0 {
                 gpu.vibration.add_source(cell.position, emit * dt);
             }
         }
-        gpu.vibration.step(VIBRATION_DIFFUSION, VIBRATION_DECAY, dt);
-        gpu.profiler.mark("field_vibration");
-    }
+        gpu.vibration
+            .step_into(&mut encoder, VIBRATION_DIFFUSION, VIBRATION_DECAY, dt);
+        if profiling {
+            flush(gpu, &mut encoder, "field_vibration");
+        }
 
-    /// Sprint 202 — diffuse + advect the thermal perturbation field. Every
-    /// `THERMAL_REFRESH_PERIOD_TICKS` ticks, drop a fresh warm patch at a
-    /// rotating angular position so the seasonal warmth has a moving origin.
-    fn update_thermal_perturbation(&mut self, dt: f32) {
-        const THERMAL_REFRESH_PERIOD_TICKS: u64 = 60;
-        let tick = self.clock.tick;
-        let gpu = self.gpu_full.as_mut().expect("gpu_full mandatory");
+        // Sprint 202 — every `THERMAL_REFRESH_PERIOD_TICKS` ticks, drop a fresh
+        // warm patch at a rotating angular position so the seasonal warmth has
+        // a moving origin.
         if tick % THERMAL_REFRESH_PERIOD_TICKS == 0 {
             for s in 0..crate::THERMAL_PERTURBATION_SOURCES_PER_GEN {
                 let phase = (tick as f32 / 60.0
@@ -1692,12 +1730,18 @@ impl World {
                 gpu.thermal_perturbation.add_source([x, y, 0.0], amp);
             }
         }
-        gpu.thermal_perturbation.step(
+        gpu.thermal_perturbation.step_into(
+            &mut encoder,
             crate::THERMAL_PERTURBATION_DIFFUSION,
             crate::THERMAL_PERTURBATION_DECAY,
             dt,
         );
-        gpu.profiler.mark("field_thermal");
+        if profiling {
+            flush(gpu, &mut encoder, "field_thermal");
+        } else {
+            gpu.cells.queue().submit(Some(encoder.finish()));
+        }
+        self.bench_timings.update_vibration += t.elapsed().as_secs_f64() * 1e6;
     }
 
     fn emit_pheromones(&mut self, dt: f32) {
@@ -4154,31 +4198,11 @@ impl World {
             gpu.cppn.dispatch(&pairs, &gpu.cells);
             gpu.profiler.mark("cppn");
             drop(pairs);
-            for off in 0..n_births {
-                let slot = child_start + off;
-                let child = &self.cells[slot];
-                // V7-unification: seed from `cell_id` to keep CPU + GPU
-                // xoshiro streams in lockstep across reproduce events.
-                gpu.cells.upload_xoshiro_seed_at(slot, child.cell_id);
-                gpu.cells.upload_turn_rate_at(slot, child.genome.turn_rate);
-                // Sprint 137: child's per-cell Hebbian rates inherited /
-                // mutated from parents.
-                gpu.cells.upload_rates_at(
-                    slot,
-                    child.genome.learning_rate,
-                    child.genome.trace_decay_per_sec,
-                );
-                gpu.cells
-                    .upload_reproduce_at_energy_at(slot, child.genome.reproduce_at_energy);
-                // Sprint 147: child's NeuronModel — slot recycled from a
-                // Perceptron parent might need flipping to Izhikevich.
-                gpu.cells
-                    .upload_neuron_model_at(slot, child.genome.neuron_model.as_u32());
-                // Slot may be a recycled one (post-swap_to from a death this
-                // tick or earlier); zero per-slot Hebbian state so the child
-                // doesn't inherit previous-occupant traces or recurrent input.
-                gpu.cells.reset_persistent_brain_state_at(slot);
-            }
+            // xoshiro seeds from `cell_id` keep CPU + GPU streams in lockstep;
+            // the slot range may be recycled (post-swap), so persistent brain
+            // state is zeroed so children don't inherit previous traces.
+            gpu.cells
+                .upload_child_slots(child_start, &self.cells[child_start..child_start + n_births]);
             gpu.profiler.count("births", n_births);
             gpu.profiler.mark("birth_uploads");
         }
@@ -4512,12 +4536,13 @@ impl World {
             let before = self.cells.len();
             let gpu = self.gpu_full.as_mut().unwrap();
             gpu.profiler.resume();
+            self.swap_pairs_scratch.clear();
             let mut i = 0;
             while i < self.cells.len() {
                 if self.cells[i].energy <= 0.0 {
                     let last = self.cells.len() - 1;
                     if i != last {
-                        gpu.cells.swap_to(i, last);
+                        self.swap_pairs_scratch.push((i, last));
                     }
                     self.cells.swap_remove(i);
                     // i nezvyšuju — moved cell ze slotu last je teď ve slotu i.
@@ -4525,6 +4550,7 @@ impl World {
                     i += 1;
                 }
             }
+            gpu.cells.swap_slots_batch(&self.swap_pairs_scratch);
             let deaths = (before - self.cells.len()) as u64;
             if deaths > 0 {
                 gpu.profiler.count("deaths", deaths as usize);

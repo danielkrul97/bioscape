@@ -530,6 +530,24 @@ impl FieldGpu {
     /// toroidal XY and bounded Z. `decay_per_sec` is converted to a
     /// per-step factor `(1 - decay × dt).max(0)`.
     pub fn step(&mut self, diffusion: f32, decay_per_sec: f32, dt: f32) {
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("field-encoder"),
+            });
+        self.step_into(&mut encoder, diffusion, decay_per_sec, dt);
+        self.queue.submit(Some(encoder.finish()));
+    }
+
+    /// `step` without its own submit: records deposit + diffuse into the
+    /// caller's encoder so several fields share one submission per tick.
+    pub fn step_into(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        diffusion: f32,
+        decay_per_sec: f32,
+        dt: f32,
+    ) {
         let num_sources = self.pending_sources.len() / 4;
         self.ensure_sources_capacity(num_sources.max(1));
         if num_sources > 0 {
@@ -566,11 +584,6 @@ impl FieldGpu {
             &self.bg_round_b
         };
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("field-encoder"),
-            });
         // Per-step scratch — clear before `deposit` accumulates into it.
         encoder.clear_buffer(&self.deposit_buf, 0, None);
         if num_sources > 0 {
@@ -590,13 +603,13 @@ impl FieldGpu {
             });
             pass.set_pipeline(&self.pipeline_diffuse);
             pass.set_bind_group(0, bg, &[]);
-            // 3D dispatch — shader uses `@workgroup_size(4, 4, 4)`.
-            let wg_x = ((self.resolution[0] as u32) + 3) / 4;
-            let wg_y = ((self.resolution[1] as u32) + 3) / 4;
-            let wg_z = ((self.resolution[2] as u32) + 3) / 4;
+            // Shader uses `@workgroup_size(64, 1, 1)`: one workgroup per
+            // 64-voxel x-run of each (y, z) row.
+            let wg_x = ((self.resolution[0] as u32) + 63) / 64;
+            let wg_y = self.resolution[1] as u32;
+            let wg_z = self.resolution[2] as u32;
             pass.dispatch_workgroups(wg_x, wg_y, wg_z);
         }
-        self.queue.submit(Some(encoder.finish()));
 
         self.current_is_a = !self.current_is_a;
         self.pending_sources.clear();
