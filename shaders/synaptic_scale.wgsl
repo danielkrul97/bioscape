@@ -43,56 +43,17 @@ const W1_LEN: u32 = 3825u;           // BRAIN_HIDDEN * BRAIN_INPUTS
 const W2_LEN: u32 = 675u;            // BRAIN_OUTPUTS * BRAIN_HIDDEN
 const WG_SIZE: u32 = 64u;
 
-// One workgroup per cell. The weight block is staged through workgroup
-// memory with coalesced loads/stores (consecutive lanes, consecutive
-// addresses); every per-row reduction then runs in the original serial
-// order over shared memory, so results are byte-identical to the former
-// thread-per-cell kernel, which streamed each lane's 18 KB block with a
-// 18 KB stride between adjacent lanes.
+// Two entry points sharing one bind group:
+// - `gram_schmidt` (thread per cell, GS ticks only) orthogonalises rows in
+//   place in global memory. MGS is a serial chain per cell; one lane per cell
+//   lets all cells run concurrently, while a lane-0-per-workgroup variant was
+//   capped at ~4 resident workgroups per SM by the 15 KB stage (~50 ms GS
+//   ticks).
+// - `synaptic_scale` (workgroup per cell, every tick) stages the weight block
+//   through workgroup memory with coalesced loads/stores; every per-row
+//   reduction runs in the original serial order over shared memory, so the
+//   pair is byte-identical to the former single thread-per-cell kernel.
 var<workgroup> stage: array<f32, W1_LEN>;
-var<workgroup> rowh: array<f32, BRAIN_INPUTS>;
-
-// Modified Gram-Schmidt over `rows` staged rows of `stride` elements,
-// using the first `n_active` columns. Serial on one lane: the row-k reads of
-// row h must see the already-orthogonalised rows k < h.
-fn gram_schmidt(rows: u32, stride: u32, n_active: u32, gs: f32) {
-    for (var h: u32 = 1u; h < rows; h = h + 1u) {
-        let row_base = h * stride;
-        var orig_sq: f32 = 0.0;
-        for (var j: u32 = 0u; j < n_active; j = j + 1u) {
-            let v = stage[row_base + j];
-            rowh[j] = v;
-            orig_sq = orig_sq + v * v;
-        }
-        for (var k: u32 = 0u; k < h; k = k + 1u) {
-            let k_base = k * stride;
-            var dot: f32 = 0.0;
-            var ksq: f32 = 0.0;
-            for (var j: u32 = 0u; j < n_active; j = j + 1u) {
-                let kv = stage[k_base + j];
-                dot = dot + rowh[j] * kv;
-                ksq = ksq + kv * kv;
-            }
-            if (ksq > 1e-12) {
-                let coef = gs * dot / ksq;
-                for (var j: u32 = 0u; j < n_active; j = j + 1u) {
-                    rowh[j] = rowh[j] - coef * stage[k_base + j];
-                }
-            }
-        }
-        var new_sq: f32 = 0.0;
-        for (var j: u32 = 0u; j < n_active; j = j + 1u) {
-            new_sq = new_sq + rowh[j] * rowh[j];
-        }
-        if (new_sq > 1e-8) {
-            let renorm = min(sqrt(orig_sq / new_sq), 3.0);
-            for (var j: u32 = 0u; j < n_active; j = j + 1u) {
-                stage[row_base + j] = rowh[j] * renorm;
-            }
-        }
-    }
-}
-
 // Clamp the staged row's L2 norm into [floor, cap], then apply the per-tick
 // decay. The floor rescues reward-starved rows from decaying to ~0; decay is
 // uniform scaling so it preserves direction.
@@ -127,23 +88,12 @@ fn synaptic_scale(
     let b1_base = w_off + B1_OFFSET;
     let w2_base = w_off + W2_OFFSET;
     let b2_base = w_off + B2_OFFSET;
-    let gs = params.gs_strength;
-    let h_n = min(hidden_n[i], BRAIN_HIDDEN);
-    let do_gs = gs > 0.0 && h_n > 1u;
 
     // ---- L1 ----
     for (var e: u32 = tid; e < W1_LEN; e = e + WG_SIZE) {
         stage[e] = brain_weights[w1_base + e];
     }
     workgroupBarrier();
-    if (do_gs) {
-        // Active range only — dead-zone rows / recurrent columns carry
-        // CPPN-materialised garbage on freshly-born cells.
-        if (tid == 0u) {
-            gram_schmidt(h_n, BRAIN_INPUTS, BRAIN_INPUTS_SENSORY + h_n, gs);
-        }
-        workgroupBarrier();
-    }
     if (tid < BRAIN_HIDDEN) {
         scale_row(tid * BRAIN_INPUTS, BRAIN_INPUTS, cap, decay_keep, floor);
     }
@@ -158,12 +108,6 @@ fn synaptic_scale(
         stage[e] = brain_weights[w2_base + e];
     }
     workgroupBarrier();
-    if (do_gs) {
-        if (tid == 0u) {
-            gram_schmidt(BRAIN_OUTPUTS, BRAIN_HIDDEN, h_n, gs);
-        }
-        workgroupBarrier();
-    }
     if (tid < BRAIN_OUTPUTS) {
         scale_row(tid * BRAIN_HIDDEN, BRAIN_HIDDEN, cap, decay_keep, floor);
     }
@@ -181,5 +125,108 @@ fn synaptic_scale(
     if (tid < BRAIN_OUTPUTS) {
         let idx = b2_base + tid;
         brain_weights[idx] = brain_weights[idx] * decay_keep;
+    }
+}
+
+@compute @workgroup_size(64)
+fn gram_schmidt(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= params.num_cells) {
+        return;
+    }
+    let w_off = i * WEIGHTS_PER_CELL;
+    let w1_base = w_off + W1_OFFSET;
+    let w2_base = w_off + W2_OFFSET;
+
+    // Gram-Schmidt decorrelation (modified GS, in place). Each active row is
+    // partially orthogonalised against the lower-indexed rows, then
+    // renormalised to its pre-GS L2 norm so no neuron is zeroed. This is the
+    // explicit weight-space deflation term the Oja + lateral-inhibition stack
+    // was missing: per-neuron Oja drives every hidden neuron to the *same*
+    // principal component, so the layer collapses to rank 1; lateral
+    // inhibition is 96 % common-mode (deleted by the next LayerNorm) and
+    // cannot decorrelate weight directions. GS acts directly on that
+    // collapsed dimension. Active range only — dead-zone rows / recurrent
+    // columns carry CPPN-materialised garbage on freshly-born cells and must
+    // not enter the dot products. Reads of rows `< h` see this invocation's
+    // own earlier writes (program-order coherent within a single invocation).
+    let gs = params.gs_strength;
+    let h_n = min(hidden_n[i], BRAIN_HIDDEN);
+    if (gs > 0.0 && h_n > 1u) {
+        let active_inputs = BRAIN_INPUTS_SENSORY + h_n;
+        // L1: w1 rows [1, h_n) against rows [0, h), columns [0, active_inputs).
+        for (var h: u32 = 1u; h < h_n; h = h + 1u) {
+            let row_base = w1_base + h * BRAIN_INPUTS;
+            var rowh: array<f32, BRAIN_INPUTS>;
+            var orig_sq: f32 = 0.0;
+            for (var j: u32 = 0u; j < active_inputs; j = j + 1u) {
+                let v = brain_weights[row_base + j];
+                rowh[j] = v;
+                orig_sq = orig_sq + v * v;
+            }
+            for (var k: u32 = 0u; k < h; k = k + 1u) {
+                let k_base = w1_base + k * BRAIN_INPUTS;
+                var dot: f32 = 0.0;
+                var ksq: f32 = 0.0;
+                for (var j: u32 = 0u; j < active_inputs; j = j + 1u) {
+                    let kv = brain_weights[k_base + j];
+                    dot = dot + rowh[j] * kv;
+                    ksq = ksq + kv * kv;
+                }
+                if (ksq > 1e-12) {
+                    let coef = gs * dot / ksq;
+                    for (var j: u32 = 0u; j < active_inputs; j = j + 1u) {
+                        rowh[j] = rowh[j] - coef * brain_weights[k_base + j];
+                    }
+                }
+            }
+            var new_sq: f32 = 0.0;
+            for (var j: u32 = 0u; j < active_inputs; j = j + 1u) {
+                new_sq = new_sq + rowh[j] * rowh[j];
+            }
+            if (new_sq > 1e-8) {
+                let renorm = min(sqrt(orig_sq / new_sq), 3.0);
+                for (var j: u32 = 0u; j < active_inputs; j = j + 1u) {
+                    brain_weights[row_base + j] = rowh[j] * renorm;
+                }
+            }
+        }
+        // L2: w2 rows [1, BRAIN_OUTPUTS) against rows [0, o), columns [0, h_n).
+        for (var o: u32 = 1u; o < BRAIN_OUTPUTS; o = o + 1u) {
+            let row_base = w2_base + o * BRAIN_HIDDEN;
+            var rowo: array<f32, BRAIN_HIDDEN>;
+            var orig_sq2: f32 = 0.0;
+            for (var j: u32 = 0u; j < h_n; j = j + 1u) {
+                let v = brain_weights[row_base + j];
+                rowo[j] = v;
+                orig_sq2 = orig_sq2 + v * v;
+            }
+            for (var k: u32 = 0u; k < o; k = k + 1u) {
+                let k_base = w2_base + k * BRAIN_HIDDEN;
+                var dot2: f32 = 0.0;
+                var ksq2: f32 = 0.0;
+                for (var j: u32 = 0u; j < h_n; j = j + 1u) {
+                    let kv = brain_weights[k_base + j];
+                    dot2 = dot2 + rowo[j] * kv;
+                    ksq2 = ksq2 + kv * kv;
+                }
+                if (ksq2 > 1e-12) {
+                    let coef = gs * dot2 / ksq2;
+                    for (var j: u32 = 0u; j < h_n; j = j + 1u) {
+                        rowo[j] = rowo[j] - coef * brain_weights[k_base + j];
+                    }
+                }
+            }
+            var new_sq2: f32 = 0.0;
+            for (var j: u32 = 0u; j < h_n; j = j + 1u) {
+                new_sq2 = new_sq2 + rowo[j] * rowo[j];
+            }
+            if (new_sq2 > 1e-8) {
+                let renorm = min(sqrt(orig_sq2 / new_sq2), 3.0);
+                for (var j: u32 = 0u; j < h_n; j = j + 1u) {
+                    brain_weights[row_base + j] = rowo[j] * renorm;
+                }
+            }
+        }
     }
 }

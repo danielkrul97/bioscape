@@ -26,6 +26,7 @@ pub struct SynapticScaleGpu {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     pipeline: wgpu::ComputePipeline,
+    pipeline_gs: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     params_buf: wgpu::Buffer,
     bg: BindGroupCache,
@@ -100,6 +101,14 @@ impl SynapticScaleGpu {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
+        let pipeline_gs = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("synaptic-scale-gs-pipeline"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("gram_schmidt"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
         let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("synaptic-scale-params"),
             contents: bytemuck::bytes_of(&ScaleParams::default()),
@@ -109,6 +118,7 @@ impl SynapticScaleGpu {
             device,
             queue,
             pipeline,
+            pipeline_gs,
             bind_group_layout,
             params_buf,
             bg: BindGroupCache::new(),
@@ -149,6 +159,15 @@ impl SynapticScaleGpu {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("synaptic-scale-encoder"),
             });
+        if gs_strength > 0.0 {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("synaptic-scale-gs-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline_gs);
+            pass.set_bind_group(0, bind_group, &[]);
+            pass.dispatch_workgroups(((n as u32) + 63) / 64, 1, 1);
+        }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("synaptic-scale-pass"),

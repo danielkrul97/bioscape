@@ -1396,7 +1396,11 @@ impl World {
                     W_NORM_FLOOR,
                     gpu.brain.hidden_n_buffer(),
                 );
-                gpu.profiler.mark("synaptic_scale");
+                gpu.profiler.mark(if gs_strength > 0.0 {
+                    "synaptic_scale_gs"
+                } else {
+                    "synaptic_scale"
+                });
             }
         }
         // Maze navigation tracker — no-op when obstacles is None, so the
