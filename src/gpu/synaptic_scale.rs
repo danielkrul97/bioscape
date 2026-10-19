@@ -156,7 +156,8 @@ impl SynapticScaleGpu {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, bind_group, &[]);
-            pass.dispatch_workgroups(((n as u32) + 63) / 64, 1, 1);
+            // 1 workgroup = 1 cell (weight block staged in workgroup memory).
+            pass.dispatch_workgroups(n as u32, 1, 1);
         }
         self.queue.submit(Some(encoder.finish()));
     }
