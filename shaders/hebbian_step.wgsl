@@ -7,11 +7,14 @@
 //   trace_w1[h][in] = decay · trace_w1[h][in] + last_hidden[h] · last_inputs[in]
 //   trace_w2[o][h]  = decay · trace_w2[o][h]  + last_outputs[o] · last_hidden[h]
 //
-// Decomposition (post-S189): 1 cell = 1 workgroup. The 64 threads cooperate
-// on loading `last_inputs` / `last_hidden` into workgroup-shared memory once
-// per cell, then each thread owns one L1 / L2 row. Pre-S189 layout was
-// 1 cell = 1 thread, so every thread re-read the full input+hidden vectors
-// from global storage on every (h, in) outer iteration.
+// Decomposition: 1 cell = 1 workgroup of 64 threads. The threads first load
+// `last_inputs` / `last_hidden` / `last_outputs` into workgroup-shared memory,
+// then walk the trace rows one at a time with all 64 threads cooperating on
+// each row's CONTIGUOUS elements (`row_base + tid`), so consecutive threads
+// touch consecutive trace addresses (coalesced loads/stores). The earlier
+// row-per-thread layout put adjacent threads 340 B apart and made this the
+// single most expensive dispatch of the tick (~8 ms at 1500 cells); the
+// per-element arithmetic is unchanged, so results are byte-identical.
 
 const BRAIN_INPUTS: u32 = 85u;       // 27 + 2 bond inbox + 4 vibration + 6 whisker + 45 recurrent
 const BRAIN_HIDDEN: u32 = 45u;
@@ -43,6 +46,7 @@ struct StepParams {
 
 var<workgroup> in_shared: array<f32, BRAIN_INPUTS>;
 var<workgroup> hid_shared: array<f32, BRAIN_HIDDEN>;
+var<workgroup> out_shared: array<f32, BRAIN_OUTPUTS>;
 
 @compute @workgroup_size(64)
 fn hebbian_step(
@@ -54,47 +58,50 @@ fn hebbian_step(
         return;
     }
     let tid = lid.x;
+    let tid2 = tid + WG_SIZE;
     let inp_off = i * BRAIN_INPUTS;
     let hid_off = i * BRAIN_HIDDEN;
     let out_off = i * BRAIN_OUTPUTS;
     let t_off = i * WEIGHTS_PER_CELL;
 
-    // Cooperative load: each thread fetches ceil(BRAIN_INPUTS / 64) = 2 inputs
-    // and ceil(BRAIN_HIDDEN / 64) = 1 hidden into workgroup-shared memory.
     if (tid < BRAIN_INPUTS) {
         in_shared[tid] = last_inputs[inp_off + tid];
     }
-    let tid2 = tid + WG_SIZE;
     if (tid2 < BRAIN_INPUTS) {
         in_shared[tid2] = last_inputs[inp_off + tid2];
     }
     if (tid < BRAIN_HIDDEN) {
         hid_shared[tid] = last_hidden[hid_off + tid];
     }
+    if (tid < BRAIN_OUTPUTS) {
+        out_shared[tid] = last_outputs[out_off + tid];
+    }
     workgroupBarrier();
 
     let decay = max(0.0, 1.0 - trace_decays[i] * params.dt);
 
-    // L1 trace_w1[h][in] = decay · trace + hidden[h] · inputs[in].
-    // Thread `tid` owns row `h = tid` (only the first BRAIN_HIDDEN=45 threads
-    // do work; threads 45..63 fall through to the L2 stage).
-    if (tid < BRAIN_HIDDEN) {
-        let post = hid_shared[tid];
-        let row_base = t_off + W1_OFFSET + tid * BRAIN_INPUTS;
-        for (var in_i: u32 = 0u; in_i < BRAIN_INPUTS; in_i = in_i + 1u) {
-            let idx = row_base + in_i;
-            brain_traces[idx] = decay * brain_traces[idx] + post * in_shared[in_i];
+    // L1 trace_w1[h][in] = decay · trace + hidden[h] · inputs[in], one row at
+    // a time, the 64 threads spread over the row's inputs.
+    for (var h: u32 = 0u; h < BRAIN_HIDDEN; h = h + 1u) {
+        let post = hid_shared[h];
+        let row_base = t_off + W1_OFFSET + h * BRAIN_INPUTS;
+        if (tid < BRAIN_INPUTS) {
+            let idx = row_base + tid;
+            brain_traces[idx] = decay * brain_traces[idx] + post * in_shared[tid];
+        }
+        if (tid2 < BRAIN_INPUTS) {
+            let idx = row_base + tid2;
+            brain_traces[idx] = decay * brain_traces[idx] + post * in_shared[tid2];
         }
     }
 
     // L2 trace_w2[o][h] = decay · trace + outputs[o] · hidden[h].
-    // First BRAIN_OUTPUTS=14 threads each own one output row.
-    if (tid < BRAIN_OUTPUTS) {
-        let post = last_outputs[out_off + tid];
-        let row_base = t_off + W2_OFFSET + tid * BRAIN_HIDDEN;
-        for (var h: u32 = 0u; h < BRAIN_HIDDEN; h = h + 1u) {
-            let idx = row_base + h;
-            brain_traces[idx] = decay * brain_traces[idx] + post * hid_shared[h];
+    for (var o: u32 = 0u; o < BRAIN_OUTPUTS; o = o + 1u) {
+        let post = out_shared[o];
+        let row_base = t_off + W2_OFFSET + o * BRAIN_HIDDEN;
+        if (tid < BRAIN_HIDDEN) {
+            let idx = row_base + tid;
+            brain_traces[idx] = decay * brain_traces[idx] + post * hid_shared[tid];
         }
     }
 }
