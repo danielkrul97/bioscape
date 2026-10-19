@@ -1132,6 +1132,8 @@ impl World {
         for c in &self.cells {
             let key = elite_grid_key(c, WORLD_HALF);
             let age = c.age;
+            // `or_insert_with`: the eager form copied every 44 KB genome
+            // (66 MB per generation) even when the entry already existed.
             self.elite_archive
                 .entry(key)
                 .and_modify(|e| {
@@ -1139,7 +1141,7 @@ impl World {
                         *e = (c.genome, age);
                     }
                 })
-                .or_insert((c.genome, age));
+                .or_insert_with(|| (c.genome, age));
         }
     }
 
@@ -4037,15 +4039,23 @@ impl World {
             if n == 0 {
                 return;
             }
-            let brains = gpu.cells.download_brains(n);
-            for (cell, brain) in self.cells.iter_mut().zip(brains) {
-                // `download_brains` hardcodes `hidden_n = BRAIN_HIDDEN_DEFAULT`
-                // (it reads only the weight buffer); the evolved topology size
-                // lives in the CPU genome, so preserve it across the replace.
-                let hidden_n = cell.genome.brain.hidden_n;
-                cell.genome.brain = brain;
-                cell.genome.brain.hidden_n = hidden_n;
-            }
+            // Copy w1/b1/w2/b2 straight from the mapped readback into each
+            // genome; the GPU block is row-major like the CPU arrays. Traces,
+            // Izhikevich and STDP state are not part of the weight buffer and
+            // `hidden_n` lives only in the CPU genome.
+            let cells = &mut self.cells;
+            gpu.cells.with_downloaded_weights(n, |i, w| {
+                let b = &mut cells[i].genome.brain;
+                for (h, row) in b.w1.iter_mut().enumerate() {
+                    row.copy_from_slice(&w[h * BRAIN_INPUTS..(h + 1) * BRAIN_INPUTS]);
+                }
+                b.b1.copy_from_slice(&w[crate::gpu::B1_OFFSET..crate::gpu::B1_OFFSET + BRAIN_HIDDEN]);
+                for (o, row) in b.w2.iter_mut().enumerate() {
+                    let base = crate::gpu::W2_OFFSET + o * BRAIN_HIDDEN;
+                    row.copy_from_slice(&w[base..base + BRAIN_HIDDEN]);
+                }
+                b.b2.copy_from_slice(&w[crate::gpu::B2_OFFSET..crate::gpu::B2_OFFSET + BRAIN_OUTPUTS]);
+            });
         }
     }
 

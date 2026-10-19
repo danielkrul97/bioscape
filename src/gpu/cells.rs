@@ -1163,6 +1163,38 @@ impl CellsGpu {
         );
     }
 
+    /// Map the first `n` weight blocks and hand each cell's 4 560-float slice
+    /// to `f(slot, slice)` while the readback is mapped — no intermediate
+    /// `Vec<Brain>`.
+    pub fn with_downloaded_weights<F: FnMut(usize, &[f32])>(&self, n: usize, mut f: F) {
+        assert!(n <= self.capacity);
+        if n == 0 {
+            return;
+        }
+        let bytes = (n * BRAIN_WEIGHTS_PER_CELL * 4) as u64;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("cells-download-brains"),
+            });
+        encoder.copy_buffer_to_buffer(&self.brain_weights_buf, 0, &self.brain_weights_rb, 0, bytes);
+        self.queue.submit(Some(encoder.finish()));
+        let s = self.brain_weights_rb.slice(0..bytes);
+        s.map_async(wgpu::MapMode::Read, |_| {});
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        {
+            let data = s.get_mapped_range();
+            let all: &[f32] = bytemuck::cast_slice(&data);
+            for i in 0..n {
+                let off = i * BRAIN_WEIGHTS_PER_CELL;
+                f(i, &all[off..off + BRAIN_WEIGHTS_PER_CELL]);
+            }
+        }
+        self.brain_weights_rb.unmap();
+    }
+
     /// Sync brains z GPU zpátky na CPU. Pomalá operace — kvůli checkpoint
     /// nebo introspekci. Hot loop ji nevolá.
     pub fn download_brains(&self, n: usize) -> Vec<Brain> {
