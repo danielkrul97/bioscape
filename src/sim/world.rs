@@ -1295,14 +1295,24 @@ impl World {
         // GPU pipeline runs the equivalent on-device; skip CPU Hebbian
         // to avoid double-decay (CPU `genome.brain.trace_w*` stays stale
         // until next-gen `sync_brains_from_gpu`).
-        if let Some(gpu) = self.gpu_full.as_ref() {
+        if let Some(gpu) = self.gpu_full.as_mut() {
             let n = self.cells.len();
+            if gpu.profiler.enabled() {
+                let k = self
+                    .cells
+                    .iter()
+                    .filter(|c| c.genome.neuron_model.as_u32() != 0)
+                    .count();
+                gpu.profiler.count("izhikevich_cells", k);
+            }
+            gpu.profiler.resume();
             gpu.hebbian.dispatch_step_persistent(
                 &gpu.cells,
                 n,
                 dt,
                 crate::HEBBIAN_TRACE_DECAY_PER_SEC,
             );
+            gpu.profiler.mark("hebbian_step");
             // Sprint 139: per-tick excitability regulator. Reads
             // `last_hidden` (already populated by brain_act above), updates
             // its private activity EMA buffer, and slides `b1` slots of
@@ -1313,6 +1323,7 @@ impl World {
                 ACTIVITY_EMA_ALPHA,
                 EXCITABILITY_DRIFT_PER_TICK,
             );
+            gpu.profiler.mark("excitability");
         }
         timed!(emit_pheromones, self.emit_pheromones(dt));
         timed!(apply_morph, self.apply_morph(dt));
@@ -1349,7 +1360,7 @@ impl World {
         // tick's Hebbian dispatches so this period's weight growth gets
         // capped before the next decay window opens.
         if self.clock.tick % SCALING_PERIOD_TICKS == 0 {
-            if let Some(gpu) = self.gpu_full.as_ref() {
+            if let Some(gpu) = self.gpu_full.as_mut() {
                 let n = self.cells.len();
                 // Cap/decay/floor run every tick; the O(hidden_n²) GS pass is
                 // throttled to every GS_PERIOD_TICKS with its per-application
@@ -1370,6 +1381,7 @@ impl World {
                     W_NORM_FLOOR,
                     gpu.brain.hidden_n_buffer(),
                 );
+                gpu.profiler.mark("synaptic_scale");
             }
         }
         // Maze navigation tracker — no-op when obstacles is None, so the
@@ -1602,6 +1614,7 @@ impl World {
         // Deposit + diffuse on GPU without readback. Sensor shader reads
         // FieldGpu.current_grid_buffer directly — no CPU SmellField sync.
         let gpu = self.gpu_full.as_mut().expect("gpu_full mandatory");
+        gpu.profiler.resume();
         for food in &self.foods {
             gpu.smell.add_source(
                 [food.position[0], food.position[1], food.position[2]],
@@ -1609,6 +1622,7 @@ impl World {
             );
         }
         gpu.smell.step(SMELL_DIFFUSION, SMELL_DECAY, dt);
+        gpu.profiler.mark("field_smell");
     }
 
     fn update_pheromone(&mut self, dt: f32) {
@@ -1624,6 +1638,7 @@ impl World {
             .step(PHEROMONE_DIFFUSION_PER_CH[1], PHEROMONE_DECAY_PER_CH[1], dt);
         gpu.pheromone_ch2
             .step(PHEROMONE_DIFFUSION_PER_CH[2], PHEROMONE_DECAY_PER_CH[2], dt);
+        gpu.profiler.mark("field_pheromone_x3");
     }
 
     fn update_vibration(&mut self, dt: f32) {
@@ -1638,6 +1653,7 @@ impl World {
             }
         }
         gpu.vibration.step(VIBRATION_DIFFUSION, VIBRATION_DECAY, dt);
+        gpu.profiler.mark("field_vibration");
     }
 
     /// Sprint 202 — diffuse + advect the thermal perturbation field. Every
@@ -1670,6 +1686,7 @@ impl World {
             crate::THERMAL_PERTURBATION_DECAY,
             dt,
         );
+        gpu.profiler.mark("field_thermal");
     }
 
     fn emit_pheromones(&mut self, dt: f32) {
@@ -2658,17 +2675,23 @@ impl World {
                 let n = self.cells.len();
                 let mut rewards: Vec<f32> = vec![0.0; n];
                 acc.flush_to(&mut rewards, FlushMode::SumAndClamp);
-                let gpu = self.gpu_full.as_ref().unwrap();
+                let gpu = self.gpu_full.as_mut().unwrap();
+                let tick_u32_prof = self.clock.tick as u32;
                 gpu.cells.upload_rewards(&rewards);
                 gpu.hebbian
                     .dispatch_apply_reward_persistent(&gpu.cells, n, LEARNING_RATE);
                 gpu.stdp_apply.dispatch(
                     &gpu.cells,
                     n,
-                    self.clock.tick as u32,
+                    tick_u32_prof,
                     DEFAULT_STDP_A_PLUS,
                     DEFAULT_STDP_A_MINUS,
                 );
+                if gpu.profiler.enabled() {
+                    let k = rewards.iter().filter(|r| **r != 0.0).count();
+                    gpu.profiler.count("rewarded_cells_novelty", k);
+                    gpu.profiler.mark("reward_novelty");
+                }
             }
             return;
         }
@@ -2801,17 +2824,23 @@ impl World {
             let n = self.cells.len();
             let mut rewards: Vec<f32> = vec![0.0; n];
             acc.flush_to(&mut rewards, FlushMode::SumAndClamp);
-            let gpu = self.gpu_full.as_ref().unwrap();
+            let gpu = self.gpu_full.as_mut().unwrap();
+            let tick_u32_prof = self.clock.tick as u32;
             gpu.cells.upload_rewards(&rewards);
             gpu.hebbian
                 .dispatch_apply_reward_persistent(&gpu.cells, n, LEARNING_RATE);
             gpu.stdp_apply.dispatch(
                 &gpu.cells,
                 n,
-                self.clock.tick as u32,
+                tick_u32_prof,
                 DEFAULT_STDP_A_PLUS,
                 DEFAULT_STDP_A_MINUS,
             );
+            if gpu.profiler.enabled() {
+                let k = rewards.iter().filter(|r| **r != 0.0).count();
+                gpu.profiler.count("rewarded_cells_hazard", k);
+                gpu.profiler.mark("reward_hazard");
+            }
         }
     }
 
@@ -3280,17 +3309,23 @@ impl World {
             let n = self.cells.len();
             let mut rewards: Vec<f32> = vec![0.0; n];
             bond_acc.flush_to(&mut rewards, FlushMode::SumAndClamp);
-            let gpu = self.gpu_full.as_ref().unwrap();
+            let gpu = self.gpu_full.as_mut().unwrap();
+            let tick_u32_prof = self.clock.tick as u32;
             gpu.cells.upload_rewards(&rewards);
             gpu.hebbian
                 .dispatch_apply_reward_persistent(&gpu.cells, n, LEARNING_RATE);
             gpu.stdp_apply.dispatch(
                 &gpu.cells,
                 n,
-                self.clock.tick as u32,
+                tick_u32_prof,
                 DEFAULT_STDP_A_PLUS,
                 DEFAULT_STDP_A_MINUS,
             );
+            if gpu.profiler.enabled() {
+                let k = rewards.iter().filter(|r| **r != 0.0).count();
+                gpu.profiler.count("rewarded_cells_bond", k);
+                gpu.profiler.mark("reward_bond");
+            }
         }
     }
 
@@ -3385,6 +3420,15 @@ impl World {
                 ]);
             }
             s.lt_spike_counts.push(active);
+        }
+        if gpu.profiler.enabled() {
+            let k = s
+                .lt_attack_signals
+                .iter()
+                .zip(s.lt_attack_gates.iter())
+                .filter(|(sig, gate)| *sig > *gate)
+                .count();
+            gpu.profiler.count("predate_attackers", k);
         }
         // Refresh GPU spatial hash with current (post-resolve_collisions)
         // positions before the predate dispatch.
@@ -3533,17 +3577,23 @@ impl World {
             let n = self.cells.len();
             let mut rewards: Vec<f32> = vec![0.0; n];
             acc.flush_to(&mut rewards, FlushMode::SumAndClamp);
-            let gpu = self.gpu_full.as_ref().unwrap();
+            let gpu = self.gpu_full.as_mut().unwrap();
+            let tick_u32_prof = self.clock.tick as u32;
             gpu.cells.upload_rewards(&rewards);
             gpu.hebbian
                 .dispatch_apply_reward_persistent(&gpu.cells, n, LEARNING_RATE);
             gpu.stdp_apply.dispatch(
                 &gpu.cells,
                 n,
-                self.clock.tick as u32,
+                tick_u32_prof,
                 DEFAULT_STDP_A_PLUS,
                 DEFAULT_STDP_A_MINUS,
             );
+            if gpu.profiler.enabled() {
+                let k = rewards.iter().filter(|r| **r != 0.0).count();
+                gpu.profiler.count("rewarded_cells_predate", k);
+                gpu.profiler.mark("reward_predate");
+            }
         }
     }
 
@@ -3784,17 +3834,23 @@ impl World {
             let n = self.cells.len();
             let mut rewards: Vec<f32> = vec![0.0; n];
             acc.flush_to(&mut rewards, FlushMode::SumAndClamp);
-            let gpu = self.gpu_full.as_ref().unwrap();
+            let gpu = self.gpu_full.as_mut().unwrap();
+            let tick_u32_prof = self.clock.tick as u32;
             gpu.cells.upload_rewards(&rewards);
             gpu.hebbian
                 .dispatch_apply_reward_persistent(&gpu.cells, n, LEARNING_RATE);
             gpu.stdp_apply.dispatch(
                 &gpu.cells,
                 n,
-                self.clock.tick as u32,
+                tick_u32_prof,
                 DEFAULT_STDP_A_PLUS,
                 DEFAULT_STDP_A_MINUS,
             );
+            if gpu.profiler.enabled() {
+                let k = rewards.iter().filter(|r| **r != 0.0).count();
+                gpu.profiler.count("rewarded_cells_eat", k);
+                gpu.profiler.mark("reward_eat");
+            }
         }
     }
 
@@ -3857,10 +3913,14 @@ impl World {
         };
         let result = {
             let gpu = self.gpu_full.as_mut().expect("gpu_full Some");
+            gpu.profiler.resume();
             gpu.cell_hash.dispatch(&positions);
             gpu.food_spawn.seed_attempts(&seeds);
-            gpu.food_spawn
-                .compute(k, &positions, &max_axes, &gpu.cell_hash, params)
+            let r = gpu
+                .food_spawn
+                .compute(k, &positions, &max_axes, &gpu.cell_hash, params);
+            gpu.profiler.mark("food_spawn");
+            r
         };
         let mut pushed = 0usize;
         for i in 0..k {
@@ -4009,17 +4069,23 @@ impl World {
             }
             let mut rewards: Vec<f32> = vec![0.0; n];
             mate_acc.flush_to(&mut rewards, FlushMode::SumAndClamp);
-            let gpu = self.gpu_full.as_ref().unwrap();
+            let gpu = self.gpu_full.as_mut().unwrap();
+            let tick_u32_prof = self.clock.tick as u32;
             gpu.cells.upload_rewards(&rewards);
             gpu.hebbian
                 .dispatch_apply_reward_persistent(&gpu.cells, n, LEARNING_RATE);
             gpu.stdp_apply.dispatch(
                 &gpu.cells,
                 n,
-                self.clock.tick as u32,
+                tick_u32_prof,
                 DEFAULT_STDP_A_PLUS,
                 DEFAULT_STDP_A_MINUS,
             );
+            if gpu.profiler.enabled() {
+                let k = rewards.iter().filter(|r| **r != 0.0).count();
+                gpu.profiler.count("rewarded_cells_mate", k);
+                gpu.profiler.mark("reward_mate");
+            }
         }
 
         self.cells.extend(to_spawn);
@@ -4041,7 +4107,9 @@ impl World {
                 })
                 .collect();
             let gpu = self.gpu_full.as_mut().unwrap();
+            gpu.profiler.resume();
             gpu.cppn.dispatch(&pairs, &gpu.cells);
+            gpu.profiler.mark("cppn");
             drop(pairs);
             for off in 0..n_births {
                 let slot = child_start + off;
@@ -4068,6 +4136,8 @@ impl World {
                 // doesn't inherit previous-occupant traces or recurrent input.
                 gpu.cells.reset_persistent_brain_state_at(slot);
             }
+            gpu.profiler.count("births", n_births);
+            gpu.profiler.mark("birth_uploads");
         }
         // Heritable multicellularity: wire each fresh division daughter to its
         // parent. Post-extend the parent index is still valid (extend only
@@ -4397,7 +4467,8 @@ impl World {
         // GPU memcpy operations (žádný full re-upload).
         let deaths = {
             let before = self.cells.len();
-            let gpu = self.gpu_full.as_ref().unwrap();
+            let gpu = self.gpu_full.as_mut().unwrap();
+            gpu.profiler.resume();
             let mut i = 0;
             while i < self.cells.len() {
                 if self.cells[i].energy <= 0.0 {
@@ -4412,6 +4483,10 @@ impl World {
                 }
             }
             let deaths = (before - self.cells.len()) as u64;
+            if deaths > 0 {
+                gpu.profiler.count("deaths", deaths as usize);
+                gpu.profiler.mark("death_swaps");
+            }
             self.deaths_gen += deaths;
             deaths
         };

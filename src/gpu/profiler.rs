@@ -18,6 +18,13 @@ pub struct GpuProfiler {
     last: Instant,
     frames: u64,
     buckets: Vec<Bucket>,
+    counters: Vec<Counter>,
+}
+
+struct Counter {
+    name: &'static str,
+    total: u64,
+    calls: u64,
 }
 
 struct Bucket {
@@ -34,6 +41,7 @@ impl GpuProfiler {
             last: Instant::now(),
             frames: 0,
             buckets: Vec::new(),
+            counters: Vec::new(),
         }
     }
 
@@ -93,6 +101,24 @@ impl GpuProfiler {
         }
     }
 
+    /// Accumulate a per-tick event count (e.g. rewarded cells) under `name`.
+    pub fn count(&mut self, name: &'static str, n: usize) {
+        if !self.enabled {
+            return;
+        }
+        match self.counters.iter_mut().find(|c| c.name == name) {
+            Some(c) => {
+                c.total += n as u64;
+                c.calls += 1;
+            }
+            None => self.counters.push(Counter {
+                name,
+                total: n as u64,
+                calls: 1,
+            }),
+        }
+    }
+
     /// Per-shader mean µs/tick, sorted by descending total time.
     pub fn report(&self) -> String {
         if self.frames == 0 {
@@ -113,6 +139,14 @@ impl GpuProfiler {
                 b.total_us / frames,
                 100.0 * b.total_us / grand_total,
                 b.calls as f64 / frames,
+            ));
+        }
+        for c in &self.counters {
+            out.push_str(&format!(
+                "  counter {:<22} mean/tick={:>9.2}  ticks_with_calls={:>5.1}%\n",
+                c.name,
+                c.total as f64 / frames,
+                100.0 * c.calls as f64 / frames,
             ));
         }
         out
