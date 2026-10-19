@@ -17,8 +17,8 @@ use super::components::{CellEntity, CellView, SpikeEntity, StatsRoot, StatsText,
 use super::config::CAMERA_OFFSET_DISTANCE;
 use super::material::{adhesion_material, cell_rotation, cell_scale, BioMaterial};
 use super::resources::{
-    AdhesionMaterials, CellMesh, CellSlotMap, EventCalendarResource, OrbitCamera, SimRng,
-    SimWorld, SpikeMaterial, SpikeMesh, WorldExtent,
+    AdhesionMaterials, CellMesh, CellSlotMap, EventCalendarResource, OrbitCamera, SimRng, SimWorld,
+    SpikeMaterial, SpikeMesh, WorldExtent,
 };
 use super::sim_config::{SimConfig, CONFIG_FILENAME};
 use super::world_map::world_map_image;

@@ -31,7 +31,10 @@ pub(super) fn tick_end(mut counter: ResMut<TickCounter>, mut fixed: ResMut<Time<
 /// the sim advanced or its population changed (god-mode spawn, restart) since
 /// the last frame it fired, so paused frames skip the copy and the
 /// transform / visibility writes that would dirty every entity.
-pub(super) fn sim_view_stale(sim_world: Res<SimWorld>, mut last: Local<Option<(u64, usize)>>) -> bool {
+pub(super) fn sim_view_stale(
+    sim_world: Res<SimWorld>,
+    mut last: Local<Option<(u64, usize)>>,
+) -> bool {
     let now = (sim_world.0.clock.tick, sim_world.0.cells.len());
     if *last == Some(now) {
         return false;

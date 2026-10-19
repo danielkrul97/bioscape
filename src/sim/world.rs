@@ -34,14 +34,13 @@ use crate::{
     CELL_RADIUS, CONTACT_DECAY_TICKS, COOP_FOOD_MAX_CONCURRENT, COOP_FOOD_SPAWN_RATE_PER_TICK,
     CYCLE_AMPLITUDE, CYCLE_GEN_PERIOD, EAT_RADIUS, FIXED_TIMESTEP_HZ, FOOD_SPAWN_RATE,
     GENERATIONS_PER_EPOCH, GRID_CELL_SIZE, HAZARD_AMP, HAZARD_DRAIN_PER_SEC, HAZARD_FLOOR,
-    MATING_COOLDOWN_TICKS, MATING_PHEROMONE_THRESHOLD, MAX_BONDS_PER_CELL,
-    MAX_SPAWN_ATTEMPTS, N_PHEROMONE_CHANNELS, PHEROMONE_BASELINE_EMIT, PHEROMONE_BRAIN_MOD,
-    PHEROMONE_COST_PER_RATE, PHEROMONE_DECAY_PER_CH, PHEROMONE_DIFFUSION_PER_CH,
-    PHEROMONE_GRID_RES, PHEROMONE_GRID_RES_Z, PHEROMONE_SAMPLE_EPSILON, PHYSICS_CONFIG,
-    SMELL_DECAY, SMELL_DIFFUSION, SMELL_GRID_RES, SMELL_GRID_RES_Z, SMELL_PER_FOOD,
-    SMELL_SAMPLE_EPSILON, TICKS_PER_GENERATION, VIBRATION_DECAY, VIBRATION_DIFFUSION,
-    VIBRATION_GRID_RES, VIBRATION_GRID_RES_Z, VIBRATION_SAMPLE_EPSILON, WORLD_HALF,
-    WORLD_MAP_BASE_RES, WORLD_MAP_BASE_RES_Z, WORLD_MAP_FOOD_AMP, WORLD_MAP_FOOD_FLOOR,
+    MATING_COOLDOWN_TICKS, MATING_PHEROMONE_THRESHOLD, MAX_BONDS_PER_CELL, MAX_SPAWN_ATTEMPTS,
+    N_PHEROMONE_CHANNELS, PHEROMONE_BASELINE_EMIT, PHEROMONE_BRAIN_MOD, PHEROMONE_COST_PER_RATE,
+    PHEROMONE_DECAY_PER_CH, PHEROMONE_DIFFUSION_PER_CH, PHEROMONE_GRID_RES, PHEROMONE_GRID_RES_Z,
+    PHEROMONE_SAMPLE_EPSILON, PHYSICS_CONFIG, SMELL_DECAY, SMELL_DIFFUSION, SMELL_GRID_RES,
+    SMELL_GRID_RES_Z, SMELL_PER_FOOD, SMELL_SAMPLE_EPSILON, TICKS_PER_GENERATION, VIBRATION_DECAY,
+    VIBRATION_DIFFUSION, VIBRATION_GRID_RES, VIBRATION_GRID_RES_Z, VIBRATION_SAMPLE_EPSILON,
+    WORLD_HALF, WORLD_MAP_BASE_RES, WORLD_MAP_BASE_RES_Z, WORLD_MAP_FOOD_AMP, WORLD_MAP_FOOD_FLOOR,
     WORLD_MAP_RES, WORLD_MAP_RES_Z, WORLD_UNITS_PER_FOOD,
 };
 use crate::{BRAIN_HIDDEN, BRAIN_INPUTS};
@@ -1319,7 +1318,8 @@ impl World {
         // until next-gen `sync_brains_from_gpu`).
         if let Some(gpu) = self.gpu_full.as_mut() {
             let n = self.cells.len();
-            gpu.profiler.count("izhikevich_cells", self.izhikevich_count);
+            gpu.profiler
+                .count("izhikevich_cells", self.izhikevich_count);
             gpu.profiler.resume();
             gpu.hebbian.dispatch_step_persistent(
                 &gpu.cells,
@@ -1650,18 +1650,19 @@ impl World {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("fields-encoder"),
                 });
-        let flush = |gpu: &mut GpuFullState, encoder: &mut wgpu::CommandEncoder, mark: &'static str| {
-            let done = std::mem::replace(
-                encoder,
-                gpu.cells
-                    .device()
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("fields-encoder"),
-                    }),
-            );
-            gpu.cells.queue().submit(Some(done.finish()));
-            gpu.profiler.mark(mark);
-        };
+        let flush =
+            |gpu: &mut GpuFullState, encoder: &mut wgpu::CommandEncoder, mark: &'static str| {
+                let done = std::mem::replace(
+                    encoder,
+                    gpu.cells
+                        .device()
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("fields-encoder"),
+                        }),
+                );
+                gpu.cells.queue().submit(Some(done.finish()));
+                gpu.profiler.mark(mark);
+            };
 
         gpu.profiler.resume();
         let t = Instant::now();
@@ -1906,13 +1907,8 @@ impl World {
 
         gpu.profiler.frame_start();
         // Phase 2: upload cell metadata + velocities + angular/pitch velocities.
-        gpu.cells.upload_metadata(
-            &energies,
-            &damage_accums,
-            &max_speeds,
-            &eff_radii,
-            &masses,
-        );
+        gpu.cells
+            .upload_metadata(&energies, &damage_accums, &max_speeds, &eff_radii, &masses);
         gpu.cells.upload_velocities(&velocities);
         gpu.cells.upload_angular_pitch(&angular_vels, &pitch_vels);
         // Sprint 63: step shader uploads.
@@ -1921,7 +1917,8 @@ impl World {
         gpu.cells.upload_body_dims(&body_dims);
         gpu.cells.upload_aux(&aux);
         gpu.cells.upload_bonded_inboxes(s.bonded_inboxes.as_slice());
-        gpu.cells.upload_coop_call_signals(s.coop_call_signals.as_slice());
+        gpu.cells
+            .upload_coop_call_signals(s.coop_call_signals.as_slice());
         gpu.profiler.mark("uploads");
 
         // Phase 3: GPU spatial hash dispatch (no readback).
@@ -3443,7 +3440,9 @@ impl World {
         rewards.clear();
         rewards.resize(n, 0.0);
         acc.flush_to(&mut rewards, FlushMode::SumAndClamp);
-        let k = gpu.hebbian.dispatch_apply_reward_persistent(&gpu.cells, &rewards);
+        let k = gpu
+            .hebbian
+            .dispatch_apply_reward_persistent(&gpu.cells, &rewards);
         if k > 0 && izhikevich_count > 0 {
             gpu.stdp_apply.dispatch(
                 &gpu.cells,
@@ -4049,9 +4048,9 @@ impl World {
             // `cell_hash` still holds predate's rebuild from these same
             // positions: nothing moves cells between predate and here.
             gpu.food_spawn.seed_attempts(&seeds);
-            let r = gpu
-                .food_spawn
-                .compute(k, &s.lt_positions, &s.lt_max_axes, &gpu.cell_hash, params);
+            let r =
+                gpu.food_spawn
+                    .compute(k, &s.lt_positions, &s.lt_max_axes, &gpu.cell_hash, params);
             gpu.profiler.mark("food_spawn");
             r
         };
@@ -4102,12 +4101,16 @@ impl World {
                 for (h, row) in b.w1.iter_mut().enumerate() {
                     row.copy_from_slice(&w[h * BRAIN_INPUTS..(h + 1) * BRAIN_INPUTS]);
                 }
-                b.b1.copy_from_slice(&w[crate::gpu::B1_OFFSET..crate::gpu::B1_OFFSET + BRAIN_HIDDEN]);
+                b.b1.copy_from_slice(
+                    &w[crate::gpu::B1_OFFSET..crate::gpu::B1_OFFSET + BRAIN_HIDDEN],
+                );
                 for (o, row) in b.w2.iter_mut().enumerate() {
                     let base = crate::gpu::W2_OFFSET + o * BRAIN_HIDDEN;
                     row.copy_from_slice(&w[base..base + BRAIN_HIDDEN]);
                 }
-                b.b2.copy_from_slice(&w[crate::gpu::B2_OFFSET..crate::gpu::B2_OFFSET + BRAIN_OUTPUTS]);
+                b.b2.copy_from_slice(
+                    &w[crate::gpu::B2_OFFSET..crate::gpu::B2_OFFSET + BRAIN_OUTPUTS],
+                );
             });
         }
     }
@@ -4270,8 +4273,10 @@ impl World {
             // xoshiro seeds from `cell_id` keep CPU + GPU streams in lockstep;
             // the slot range may be recycled (post-swap), so persistent brain
             // state is zeroed so children don't inherit previous traces.
-            gpu.cells
-                .upload_child_slots(child_start, &self.cells[child_start..child_start + n_births]);
+            gpu.cells.upload_child_slots(
+                child_start,
+                &self.cells[child_start..child_start + n_births],
+            );
             gpu.profiler.count("births", n_births);
             gpu.profiler.mark("birth_uploads");
         }

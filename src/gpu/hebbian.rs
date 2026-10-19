@@ -373,12 +373,21 @@ impl HebbianGpu {
     /// and a compact index list, then launches one workgroup per rewarded
     /// cell. Returns the number of rewarded cells; nothing is uploaded or
     /// dispatched when it is zero (the shader would be a no-op anyway).
-    pub fn dispatch_apply_reward_persistent(&mut self, cells_gpu: &CellsGpu, rewards: &[f32]) -> usize {
+    pub fn dispatch_apply_reward_persistent(
+        &mut self,
+        cells_gpu: &CellsGpu,
+        rewards: &[f32],
+    ) -> usize {
         let n = rewards.len();
         assert!(n <= self.capacity, "hebbian apply capacity overflow");
         self.rewarded_scratch.clear();
-        self.rewarded_scratch
-            .extend(rewards.iter().enumerate().filter(|(_, r)| **r != 0.0).map(|(i, _)| i as u32));
+        self.rewarded_scratch.extend(
+            rewards
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| **r != 0.0)
+                .map(|(i, _)| i as u32),
+        );
         let k = self.rewarded_scratch.len();
         if k == 0 {
             return 0;

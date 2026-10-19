@@ -688,7 +688,13 @@ impl CellsGpu {
         let cd_bytes = (n * 4) as u64;
         let e_bytes = (n * 4) as u64;
         if with_inputs {
-            encoder.copy_buffer_to_buffer(&self.last_inputs_buf, 0, &self.last_inputs_rb, 0, i_bytes);
+            encoder.copy_buffer_to_buffer(
+                &self.last_inputs_buf,
+                0,
+                &self.last_inputs_rb,
+                0,
+                i_bytes,
+            );
         }
         encoder.copy_buffer_to_buffer(&self.last_hidden_buf, 0, &self.last_hidden_rb, 0, h_bytes);
         encoder.copy_buffer_to_buffer(&self.last_outputs_buf, 0, &self.last_outputs_rb, 0, o_bytes);
@@ -1595,8 +1601,11 @@ impl CellsGpu {
             off,
             bytemuck::cast_slice(&learning_rates),
         );
-        self.queue
-            .write_buffer(&self.trace_decays_buf, off, bytemuck::cast_slice(&trace_decays));
+        self.queue.write_buffer(
+            &self.trace_decays_buf,
+            off,
+            bytemuck::cast_slice(&trace_decays),
+        );
         self.queue.write_buffer(
             &self.reproduce_at_energies_buf,
             off,

@@ -346,14 +346,7 @@ fn cells_gpu_upload_positions_roundtrip_via_full_batch() {
     cells.upload_age_cooldown(&ages, &cooldowns);
     cells.upload_heading_pitch(&headings, &pitches);
 
-    cells.upload_metadata(
-
-        &energies,
-        &damages,
-        &max_speeds,
-        &eff_radii,
-        &eff_radii,
-    );
+    cells.upload_metadata(&energies, &damages, &max_speeds, &eff_radii, &eff_radii);
     cells.upload_angular_pitch(&angulars, &pitch_vels);
 
     let mut inputs_out = Vec::new();
@@ -544,14 +537,7 @@ fn cells_gpu_upload_metadata_roundtrip_via_full_batch() {
     let eff_radii = vec![5.0; n];
     cells.upload_heading_pitch(&headings, &pitches);
 
-    cells.upload_metadata(
-
-        &energies,
-        &damages,
-        &max_speeds,
-        &eff_radii,
-        &eff_radii,
-    );
+    cells.upload_metadata(&energies, &damages, &max_speeds, &eff_radii, &eff_radii);
     let positions = vec![[0.0_f32; 3]; n];
     let velocities = vec![[0.0_f32; 3]; n];
     let ages = vec![0u32; n];
@@ -689,7 +675,6 @@ fn cells_gpu_age_cooldown_roundtrip_via_full_batch() {
     cells.upload_heading_pitch(&vec![0.0_f32; n], &vec![0.0_f32; n]);
 
     cells.upload_metadata(
-
         &vec![100.0_f32; n],
         &vec![0.0_f32; n],
         &vec![60.0_f32; n],
@@ -842,7 +827,12 @@ fn cells_gpu_swap_to_moves_persistent_state_with_the_cell() {
     );
     let (hidden_after, _outputs_after) = cells.download_hidden_outputs(n);
     for (k, &v) in hidden_after[1].iter().enumerate() {
-        assert_eq!(v, hidden_pattern[3 * BRAIN_HIDDEN + k], "last_hidden[1][{}] should be slot 3's", k);
+        assert_eq!(
+            v,
+            hidden_pattern[3 * BRAIN_HIDDEN + k],
+            "last_hidden[1][{}] should be slot 3's",
+            k
+        );
     }
     let models_rb = ctx.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("test-models-rb"),
@@ -850,12 +840,23 @@ fn cells_gpu_swap_to_moves_persistent_state_with_the_cell() {
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let mut enc = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    enc.copy_buffer_to_buffer(cells.neuron_models_buffer(), 0, &models_rb, 0, (n * 4) as u64);
+    let mut enc = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    enc.copy_buffer_to_buffer(
+        cells.neuron_models_buffer(),
+        0,
+        &models_rb,
+        0,
+        (n * 4) as u64,
+    );
     ctx.queue.submit(Some(enc.finish()));
     models_rb.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-    ctx.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    let moved_models: Vec<u32> = bytemuck::cast_slice::<u8, u32>(&models_rb.slice(..).get_mapped_range()).to_vec();
+    ctx.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    let moved_models: Vec<u32> =
+        bytemuck::cast_slice::<u8, u32>(&models_rb.slice(..).get_mapped_range()).to_vec();
     assert_eq!(moved_models[1], 1, "neuron model must move with the cell");
     assert_eq!(moved_models[0], 0);
 }

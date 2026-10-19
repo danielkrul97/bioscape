@@ -211,20 +211,45 @@ pub(super) fn god_mode_handle_action(
     );
     match action {
         GodAction::BigFood => {
-            spawn_food_cluster(&mut world.foods, world_pos, 50, 30.0, FoodKind::Plant, half, &mut rng);
+            spawn_food_cluster(
+                &mut world.foods,
+                world_pos,
+                50,
+                30.0,
+                FoodKind::Plant,
+                half,
+                &mut rng,
+            );
         }
         GodAction::FoodCluster => {
-            spawn_food_cluster(&mut world.foods, world_pos, 8, 12.0, FoodKind::Plant, half, &mut rng);
+            spawn_food_cluster(
+                &mut world.foods,
+                world_pos,
+                8,
+                12.0,
+                FoodKind::Plant,
+                half,
+                &mut rng,
+            );
         }
         GodAction::Carrion => {
-            spawn_food_cluster(&mut world.foods, world_pos, 12, 15.0, FoodKind::Carrion, half, &mut rng);
+            spawn_food_cluster(
+                &mut world.foods,
+                world_pos,
+                12,
+                15.0,
+                FoodKind::Carrion,
+                half,
+                &mut rng,
+            );
         }
         GodAction::SpawnCell => {
             let cell_id = world.next_cell_id;
             world.next_cell_id += 1;
             // Brand new lineage — distinct from any existing one.
             let lineage_id = cell_id;
-            let mut cell = Cell::random(&mut rng, half, lineage_id, world.clock.generation, cell_id);
+            let mut cell =
+                Cell::random(&mut rng, half, lineage_id, world.clock.generation, cell_id);
             cell.position = [world_pos.x, world_pos.y, world_pos.z];
             if world.spawn_cell(cell) {
                 info!("god-mode: population now {}", world.cells.len());

@@ -505,19 +505,27 @@ impl CollisionGpu {
         // only on morph (content-cached like eff_radii / max_axes).
         self.queue
             .write_buffer(&self.headings_buf, 0, bytemuck::cast_slice(headings));
-        self.body_dims_m.upload(&self.queue, &self.body_dims_buf, body_dims, 3);
+        self.body_dims_m
+            .upload(&self.queue, &self.body_dims_buf, body_dims, 3);
         let bpc2 = self.bonds.bonds_per_cell as usize * self.bonds.bonds_per_cell as usize;
         self.bond_rest_cos_m
             .upload(&self.queue, &self.bond_rest_cos_buf, bond_rest_cos, bpc2);
         // Content-cached stable uploads — `eff_radii` / `max_axes` change on
         // `apply_morph` (rare), `adhesion_types` only on mutation. Comparing
         // the slice is ~1 µs at 1.5k cells, vs ~30 µs for `queue.write_buffer`.
-        self.eff_radii_m.upload(&self.queue, &self.eff_radii_buf, eff_radii, 1);
-        self.max_axes_m.upload(&self.queue, &self.max_axes_buf, max_axes, 1);
-        self.adhesion_types_m.upload(&self.queue, &self.adhesion_types_buf, adhesion_types, 1);
+        self.eff_radii_m
+            .upload(&self.queue, &self.eff_radii_buf, eff_radii, 1);
+        self.max_axes_m
+            .upload(&self.queue, &self.max_axes_buf, max_axes, 1);
+        self.adhesion_types_m
+            .upload(&self.queue, &self.adhesion_types_buf, adhesion_types, 1);
         let bpc = self.bonds.bonds_per_cell as usize;
-        self.bond_partner_idx_m
-            .upload(&self.queue, &self.bond_partner_idx_buf, bond_partner_idx, bpc);
+        self.bond_partner_idx_m.upload(
+            &self.queue,
+            &self.bond_partner_idx_buf,
+            bond_partner_idx,
+            bpc,
+        );
         self.bond_rest_m
             .upload(&self.queue, &self.bond_rest_buf, bond_rest, bpc);
         self.bond_stiffness_m
@@ -736,12 +744,19 @@ impl CollisionGpu {
         self.bond_rest_cos_m
             .upload(&self.queue, &self.bond_rest_cos_buf, bond_rest_cos, bpc2);
         // Content-cached stable uploads — same logic as `dispatch_into`.
-        self.eff_radii_m.upload(&self.queue, &self.eff_radii_buf, eff_radii, 1);
-        self.max_axes_m.upload(&self.queue, &self.max_axes_buf, max_axes, 1);
-        self.adhesion_types_m.upload(&self.queue, &self.adhesion_types_buf, adhesion_types, 1);
+        self.eff_radii_m
+            .upload(&self.queue, &self.eff_radii_buf, eff_radii, 1);
+        self.max_axes_m
+            .upload(&self.queue, &self.max_axes_buf, max_axes, 1);
+        self.adhesion_types_m
+            .upload(&self.queue, &self.adhesion_types_buf, adhesion_types, 1);
         let bpc = self.bonds.bonds_per_cell as usize;
-        self.bond_partner_idx_m
-            .upload(&self.queue, &self.bond_partner_idx_buf, bond_partner_idx, bpc);
+        self.bond_partner_idx_m.upload(
+            &self.queue,
+            &self.bond_partner_idx_buf,
+            bond_partner_idx,
+            bpc,
+        );
         self.bond_rest_m
             .upload(&self.queue, &self.bond_rest_buf, bond_rest, bpc);
         self.bond_stiffness_m
@@ -757,7 +772,8 @@ impl CollisionGpu {
         );
         // Sprint 203: body_dims content-cached (changes on morph only). Heading
         // is bound from the persistent cells buffer (holds the post-step value).
-        self.body_dims_m.upload(&self.queue, &self.body_dims_buf, body_dims, 3);
+        self.body_dims_m
+            .upload(&self.queue, &self.body_dims_buf, body_dims, 3);
 
         // Positions / velocities / mass / heading come from the persistent
         // `CellsGpu` buffers (uploaded in brain_act); eff_radii stays on the

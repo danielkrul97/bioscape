@@ -306,7 +306,10 @@ fn overstep_after_tick_end(sim_ms_before: f64) -> Duration {
 #[test]
 fn tick_end_discards_overstep_once_frame_budget_is_spent() {
     use super::config::SIM_BUDGET_MS_PER_FRAME;
-    assert_eq!(overstep_after_tick_end(SIM_BUDGET_MS_PER_FRAME), Duration::ZERO);
+    assert_eq!(
+        overstep_after_tick_end(SIM_BUDGET_MS_PER_FRAME),
+        Duration::ZERO
+    );
 }
 
 #[test]

@@ -386,8 +386,12 @@ impl PredateGpu {
             .upload(&self.queue, &self.eff_radii_buf, eff_radii, 1);
         self.queue
             .write_buffer(&self.headings_buf, 0, bytemuck::cast_slice(headings));
-        self.spikes_packed_m
-            .upload(&self.queue, &self.spikes_packed_buf, spikes_packed, SPIKE_SLOTS);
+        self.spikes_packed_m.upload(
+            &self.queue,
+            &self.spikes_packed_buf,
+            spikes_packed,
+            SPIKE_SLOTS,
+        );
         self.queue
             .write_buffer(&self.attack_buf, 0, bytemuck::cast_slice(attack_signals));
         self.spike_counts_m

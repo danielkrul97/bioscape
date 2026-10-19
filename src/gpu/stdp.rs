@@ -300,7 +300,14 @@ impl StdpApplyGpu {
         })
     }
 
-    pub fn dispatch(&mut self, cells_gpu: &CellsGpu, n: usize, tick: u32, a_plus: f32, a_minus: f32) {
+    pub fn dispatch(
+        &mut self,
+        cells_gpu: &CellsGpu,
+        n: usize,
+        tick: u32,
+        a_plus: f32,
+        a_minus: f32,
+    ) {
         if n == 0 {
             return;
         }

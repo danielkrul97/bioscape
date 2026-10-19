@@ -155,7 +155,14 @@ pub fn run() {
         //   tick_end  → frame-timing diagnostic close
         .add_systems(
             FixedUpdate,
-            (tick_start, advance_clock, sim_tick, tick_death_fade, tick_end).chain(),
+            (
+                tick_start,
+                advance_clock,
+                sim_tick,
+                tick_death_fade,
+                tick_end,
+            )
+                .chain(),
         )
         // The visual mirror of `world.cells` runs once per frame (not once
         // per tick: with 2-3 catch-up ticks per frame only the last copy was
