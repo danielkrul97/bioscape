@@ -33,9 +33,13 @@ struct CollisionParams {
     /// at pair formation in `bond_rest_cos`.
     bond_bend_stiffness: f32,
     bond_bend_damping: f32,
-    /// Sprint 202 hotfix — stability ceiling on `dt/mass` for the bond spring +
-    /// damper + bending impulse. See `crate::DT_OVER_M_BOND_MAX`.
-    dt_over_m_bond_max: f32,
+    /// `dt/mass` ceiling for the bending impulse (`crate::DT_OVER_M_BEND_MAX`).
+    dt_over_m_bend_max: f32,
+    /// Per-bond `k·dt²·w` ceiling (`crate::BOND_SPRING_STABILITY_LIMIT`).
+    bond_spring_limit: f32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -88,7 +92,6 @@ pub struct CollisionGpu {
     body_dims_buf: wgpu::Buffer,
     adhesion_types_buf: wgpu::Buffer,
     bond_partner_idx_buf: wgpu::Buffer,
-    bond_rest_buf: wgpu::Buffer,
     bond_stiffness_buf: wgpu::Buffer,
     bond_damping_buf: wgpu::Buffer,
     /// Sprint 202: per-cell mass for bond impulse `/m` conversion.
@@ -116,7 +119,6 @@ pub struct CollisionGpu {
     body_dims_m: RowMirror,
     adhesion_types_m: RowMirror,
     bond_partner_idx_m: RowMirror,
-    bond_rest_m: RowMirror,
     bond_stiffness_m: RowMirror,
     bond_damping_m: RowMirror,
     bond_rest_cos_m: RowMirror,
@@ -201,11 +203,11 @@ impl CollisionGpu {
             label: Some("collision"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../../shaders/collision.wgsl").into()),
         });
-        let entries: Vec<wgpu::BindGroupLayoutEntry> = (0..20)
+        let entries: Vec<wgpu::BindGroupLayoutEntry> = (0..19)
             .map(|i| {
                 let ty = if i == 0 {
                     wgpu::BufferBindingType::Uniform
-                } else if i == 6 || i == 8 || i == 14 || i == 15 {
+                } else if i == 6 || i == 8 || i == 13 || i == 14 {
                     wgpu::BufferBindingType::Storage { read_only: false }
                 } else {
                     wgpu::BufferBindingType::Storage { read_only: true }
@@ -266,7 +268,6 @@ impl CollisionGpu {
         let adhesion_types_buf = mk("collision-adhesion-types", n * f, stor_dst);
         let bonds_total = n * (bonds.bonds_per_cell.max(1) as u64);
         let bond_partner_idx_buf = mk("collision-bond-partner-idx", bonds_total * f, stor_dst);
-        let bond_rest_buf = mk("collision-bond-rest", bonds_total * f, stor_dst);
         let bond_stiffness_buf = mk("collision-bond-stiffness", bonds_total * f, stor_dst);
         let bond_damping_buf = mk("collision-bond-damping", bonds_total * f, stor_dst);
         let masses_buf = mk("collision-masses", n * f, stor_dst);
@@ -316,7 +317,6 @@ impl CollisionGpu {
             body_dims_buf,
             adhesion_types_buf,
             bond_partner_idx_buf,
-            bond_rest_buf,
             bond_stiffness_buf,
             bond_damping_buf,
             masses_buf,
@@ -336,7 +336,6 @@ impl CollisionGpu {
             body_dims_m: RowMirror::new(),
             adhesion_types_m: RowMirror::new(),
             bond_partner_idx_m: RowMirror::new(),
-            bond_rest_m: RowMirror::new(),
             bond_stiffness_m: RowMirror::new(),
             bond_damping_m: RowMirror::new(),
             bond_rest_cos_m: RowMirror::new(),
@@ -361,7 +360,6 @@ impl CollisionGpu {
         body_dims: &[f32],
         adhesion_types: &[u32],
         bond_partner_idx: &[i32],
-        bond_rest: &[f32],
         bond_stiffness: &[f32],
         bond_damping: &[f32],
         masses: &[f32],
@@ -392,7 +390,6 @@ impl CollisionGpu {
             body_dims,
             adhesion_types,
             bond_partner_idx,
-            bond_rest,
             bond_stiffness,
             bond_damping,
             masses,
@@ -421,7 +418,6 @@ impl CollisionGpu {
         body_dims: &[f32],
         adhesion_types: &[u32],
         bond_partner_idx: &[i32],
-        bond_rest: &[f32],
         bond_stiffness: &[f32],
         bond_damping: &[f32],
         masses: &[f32],
@@ -445,7 +441,6 @@ impl CollisionGpu {
             bonds_total,
             "bond_partner_idx length mismatch"
         );
-        assert_eq!(bond_rest.len(), bonds_total, "bond_rest length mismatch");
         assert_eq!(
             bond_stiffness.len(),
             bonds_total,
@@ -485,7 +480,11 @@ impl CollisionGpu {
             dt: 1.0 / crate::FIXED_TIMESTEP_HZ,
             bond_bend_stiffness: crate::BOND_BENDING_STIFFNESS,
             bond_bend_damping: crate::BOND_BENDING_DAMPING,
-            dt_over_m_bond_max: crate::DT_OVER_M_BOND_MAX,
+            dt_over_m_bend_max: crate::DT_OVER_M_BEND_MAX,
+            bond_spring_limit: crate::BOND_SPRING_STABILITY_LIMIT,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
         };
         self.queue
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
@@ -526,8 +525,6 @@ impl CollisionGpu {
             bond_partner_idx,
             bpc,
         );
-        self.bond_rest_m
-            .upload(&self.queue, &self.bond_rest_buf, bond_rest, bpc);
         self.bond_stiffness_m
             .upload(&self.queue, &self.bond_stiffness_buf, bond_stiffness, bpc);
         self.bond_damping_m
@@ -591,38 +588,34 @@ impl CollisionGpu {
                 },
                 wgpu::BindGroupEntry {
                     binding: 11,
-                    resource: self.bond_rest_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 12,
                     resource: self.bond_stiffness_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 13,
+                    binding: 12,
                     resource: self.bond_damping_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 14,
+                    binding: 13,
                     resource: self.contact_count_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 15,
+                    binding: 14,
                     resource: self.contact_partners_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 16,
+                    binding: 15,
                     resource: self.masses_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 17,
+                    binding: 16,
                     resource: self.bond_rest_cos_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 18,
+                    binding: 17,
                     resource: self.headings_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 19,
+                    binding: 18,
                     resource: self.body_dims_buf.as_entire_binding(),
                 },
             ],
@@ -685,7 +678,6 @@ impl CollisionGpu {
         body_dims: &[f32],
         adhesion_types: &[u32],
         bond_partner_idx: &[i32],
-        bond_rest: &[f32],
         bond_stiffness: &[f32],
         bond_damping: &[f32],
         bond_rest_cos: &[f32],
@@ -706,7 +698,6 @@ impl CollisionGpu {
             bonds_total,
             "bond_partner_idx length mismatch"
         );
-        assert_eq!(bond_rest.len(), bonds_total, "bond_rest length mismatch");
         assert_eq!(
             bond_stiffness.len(),
             bonds_total,
@@ -736,7 +727,11 @@ impl CollisionGpu {
             dt: 1.0 / crate::FIXED_TIMESTEP_HZ,
             bond_bend_stiffness: crate::BOND_BENDING_STIFFNESS,
             bond_bend_damping: crate::BOND_BENDING_DAMPING,
-            dt_over_m_bond_max: crate::DT_OVER_M_BOND_MAX,
+            dt_over_m_bend_max: crate::DT_OVER_M_BEND_MAX,
+            bond_spring_limit: crate::BOND_SPRING_STABILITY_LIMIT,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
         };
         self.queue
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
@@ -757,8 +752,6 @@ impl CollisionGpu {
             bond_partner_idx,
             bpc,
         );
-        self.bond_rest_m
-            .upload(&self.queue, &self.bond_rest_buf, bond_rest, bpc);
         self.bond_stiffness_m
             .upload(&self.queue, &self.bond_stiffness_buf, bond_stiffness, bpc);
         self.bond_damping_m
@@ -795,7 +788,6 @@ impl CollisionGpu {
                 &self.vel_deltas_buf,
                 &self.adhesion_types_buf,
                 &self.bond_partner_idx_buf,
-                &self.bond_rest_buf,
                 &self.bond_stiffness_buf,
                 &self.bond_damping_buf,
                 &self.contact_count_buf,

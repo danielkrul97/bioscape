@@ -78,7 +78,6 @@ pub struct GpuFullScratch {
     pub lt_spike_counts: Vec<u32>,
     pub lt_spikes_packed: Vec<[f32; 4]>,
     pub lt_partner_idx: Vec<i32>,
-    pub lt_bond_rest: Vec<f32>,
     pub lt_bond_stiff: Vec<f32>,
     pub lt_bond_damp: Vec<f32>,
     /// Sprint 202: BPC² flattened rest cosines per cell for the bond-bend

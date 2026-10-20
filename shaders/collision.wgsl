@@ -39,10 +39,13 @@ struct CollisionParams {
     // in `params::physics`.
     bond_bend_stiffness: f32,
     bond_bend_damping: f32,
-    // Sprint 202 hotfix: stability ceiling on dt/mass for the bond spring +
-    // damper + bending impulse (`crate::DT_OVER_M_BOND_MAX`). Dividing by the
-    // 0.01 mass floor pushed small/stiff cells past the explicit-Euler limit.
-    dt_over_m_bond_max: f32,
+    // `crate::DT_OVER_M_BEND_MAX`: dt/mass ceiling for the bending impulse.
+    dt_over_m_bend_max: f32,
+    // `crate::BOND_SPRING_STABILITY_LIMIT`: ceiling on k·dt²·w per bond.
+    bond_spring_limit: f32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: CollisionParams;
@@ -56,27 +59,26 @@ struct CollisionParams {
 @group(0) @binding(8) var<storage, read_write> vel_deltas: array<f32>;
 @group(0) @binding(9) var<storage, read> adhesion_types: array<u32>;
 @group(0) @binding(10) var<storage, read> bond_partner_idx: array<i32>;
-@group(0) @binding(11) var<storage, read> bond_rest: array<f32>;
-@group(0) @binding(12) var<storage, read> bond_stiffness: array<f32>;
-@group(0) @binding(13) var<storage, read> bond_damping: array<f32>;
-@group(0) @binding(14) var<storage, read_write> contact_count: array<atomic<u32>>;
-@group(0) @binding(15) var<storage, read_write> contact_partners: array<u32>;
+@group(0) @binding(11) var<storage, read> bond_stiffness: array<f32>;
+@group(0) @binding(12) var<storage, read> bond_damping: array<f32>;
+@group(0) @binding(13) var<storage, read_write> contact_count: array<atomic<u32>>;
+@group(0) @binding(14) var<storage, read_write> contact_partners: array<u32>;
 // Sprint 202: per-cell inertial mass for bond spring impulse conversion
 // (`Δv = F · dt / mass`). Adhesion and depenetration stay mass-free —
 // adhesion is a per-tick velocity nudge (not a force), and depenetration
 // is position-only.
-@group(0) @binding(16) var<storage, read> masses: array<f32>;
+@group(0) @binding(15) var<storage, read> masses: array<f32>;
 // Sprint 202: per-cell heading/pitch used by bond-bending to apply the
 // restoring force in the bond-pair plane. Bend storage:
 // `bond_rest_cos[i * BPC² + a * BPC + b]` = cosine of the rest angle
 // between bond slot `a` and slot `b` on cell `i`, captured at the moment
 // the second bond formed. `b > a` is canonical; `b <= a` slots are unused.
-@group(0) @binding(17) var<storage, read> bond_rest_cos: array<f32>;
+@group(0) @binding(16) var<storage, read> bond_rest_cos: array<f32>;
 // Sprint 203: per-cell heading + body dims for the oriented-ellipsoid contact
 // radius. Pitch is ignored (clamped ±15°, negligible for the collision
 // footprint). `headings[j]` / `body_dims[j*3..]` give the neighbor's ellipsoid.
-@group(0) @binding(18) var<storage, read> headings: array<f32>;
-@group(0) @binding(19) var<storage, read> body_dims: array<f32>;
+@group(0) @binding(17) var<storage, read> headings: array<f32>;
+@group(0) @binding(18) var<storage, read> body_dims: array<f32>;
 
 // Fixed upper bound for the per-thread bond stack arrays in the bending pass.
 // WGSL array sizes must be compile-time; this must stay ≥ params.bonds_per_cell
@@ -274,20 +276,23 @@ fn collision(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // Sprint 66 spring bonds: each cell carries up to `bonds_per_cell` slots
-    // pre-resolved by the caller to partner indices (-1 = empty). The bond
-    // force is Hookean spring × (dist − rest) plus per-bond linear damping
-    // along the spring axis. Sprint 202: divided by cell mass so the same
-    // genome-encoded stiffness produces consistent kinematics regardless of
-    // cell size. Overstretched bonds (dist > rest × break_factor) contribute
-    // zero force — the CPU side handles the actual break decision in a
-    // follow-up pass.
+    // Spring bonds (≤ `bonds_per_cell` slots, partner idx -1 = empty) model an
+    // adhesion junction: a tension-only spring pulls the pair toward the
+    // touching distance along the bond axis — the same ellipsoid contact the
+    // depenetration above uses, recomputed each tick so rotation, morphing or
+    // a bond formed just after separating can't leave a gap. Overlap is left
+    // to depenetration. Overstretched bonds (beyond contact × break_factor)
+    // apply no spring/damper force; the CPU prunes them.
     let bond_base = i * params.bonds_per_cell;
     let inv_mass = 1.0 / max(masses[i], 0.01);
-    // Sprint 202 hotfix: clamp dt/mass to the explicit-Euler stability ceiling.
-    // Dividing the spring+damper impulse by the 0.01 mass floor let small/stiff
-    // cells blow up (k·dt²/m, c·dt/m ≫ stability limit) → overstretch → break.
-    let dt_over_m = min(params.dt * inv_mass, params.dt_over_m_bond_max);
+    let dt = params.dt;
+    let dt_over_m = min(dt * inv_mass, params.dt_over_m_bend_max);
+    var n_bonds_i: f32 = 0.0;
+    for (var slot = 0u; slot < params.bonds_per_cell; slot = slot + 1u) {
+        if (bond_partner_idx[bond_base + slot] >= 0) {
+            n_bonds_i = n_bonds_i + 1.0;
+        }
+    }
     // First pass: cache per-bond unit direction (partner → i) and distance for
     // every geometrically present bond. `bond_present` excludes only missing
     // (-1) or coincident (d² ≈ 0) partners; overstretched bonds stay present
@@ -328,28 +333,46 @@ fn collision(@builtin(global_invocation_id) gid: vec3<u32>) {
         bond_dir[slot] = n;
         bond_dist[slot] = dist;
         bond_present[slot] = 1u;
-        let rest = bond_rest[bond_idx];
-        if (dist > rest * params.bond_break_factor) {
+        let dims_j = vec3<f32>(
+            body_dims[j * 3u + 0u],
+            body_dims[j * 3u + 1u],
+            body_dims[j * 3u + 2u],
+        );
+        let contact = crc * (
+            ellipsoid_support(n, head_i, dims_i)
+            + ellipsoid_support(n, headings[j], dims_j)
+        );
+        if (dist > contact * params.bond_break_factor) {
             continue;  // overstretched: no spring force, CPU prunes it
         }
-        let extension = dist - rest;
-        let stiffness = bond_stiffness[bond_idx];
-        let damping = bond_damping[bond_idx];
-        let spring = -stiffness * extension;
+        var n_bonds_j: f32 = 0.0;
+        let j_base = j * params.bonds_per_cell;
+        for (var s = 0u; s < params.bonds_per_cell; s = s + 1u) {
+            if (bond_partner_idx[j_base + s] >= 0) {
+                n_bonds_j = n_bonds_j + 1.0;
+            }
+        }
+        // Mass splitting: each bond sees its endpoints' mass divided by their
+        // bond count, so the parallel per-bond impulses of a cell can't jointly
+        // overshoot. Both endpoints evaluate the identical scalar impulse.
+        let w = max(n_bonds_i, 1.0) / max(masses[i], 0.01)
+            + max(n_bonds_j, 1.0) / max(masses[j], 0.01);
+        let k = min(bond_stiffness[bond_idx], params.bond_spring_limit / (w * dt * dt));
+        let stretch = max(dist - contact, 0.0);
         let vel_j = vec3<f32>(
             velocities[j * 3u + 0u],
             velocities[j * 3u + 1u],
             velocities[j * 3u + 2u],
         );
-        let v_rel = vel_i - vel_j;
-        let v_rel_n = dot(v_rel, n);
-        let damp = -damping * v_rel_n;
-        // Sprint 192/202: integrate Hookean force over the tick AND divide
-        // by mass (`Δv = F · dt / m`, dt/m clamped above).
-        let mag = (spring + damp) * dt_over_m;
-        vdx_acc = vdx_acc + mag * n.x;
-        vdy_acc = vdy_acc + mag * n.y;
-        vdz_acc = vdz_acc + mag * n.z;
+        let v_rel_n = dot(vel_i - vel_j, n);
+        // Exact exponential decay of the normal relative velocity: never
+        // reverses it, at any damping/mass ratio.
+        let impulse = -k * stretch * dt
+            - (1.0 - exp(-bond_damping[bond_idx] * w * dt)) * v_rel_n / w;
+        let dv = impulse * inv_mass;
+        vdx_acc = vdx_acc + dv * n.x;
+        vdy_acc = vdy_acc + dv * n.y;
+        vdz_acc = vdz_acc + dv * n.z;
     }
 
     // Sprint 202 (rewritten): bond bending as a CONSERVATIVE cosine angle

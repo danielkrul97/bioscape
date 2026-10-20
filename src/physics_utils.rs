@@ -10,6 +10,18 @@ pub fn forward_vector(yaw: f32, pitch: f32) -> [f32; 3] {
     [yaw.cos() * cos_p, yaw.sin() * cos_p, pitch.sin()]
 }
 
+/// Touching distance of two oriented ellipsoid bodies along unit direction `n`
+/// — the `pair_r` of `collision.wgsl`, and the length a bond pulls toward.
+pub fn contact_distance(
+    n: [f32; 3],
+    heading_a: f32,
+    a: &Phenotype,
+    heading_b: f32,
+    b: &Phenotype,
+) -> f32 {
+    CELL_RADIUS * (a.support(n, heading_a) + b.support(n, heading_b))
+}
+
 /// Sprint 121: směr spike v world frame. `azimuth_offset` přidá k yaw,
 /// `elevation_offset` přidá k pitch. Pre-S121 (azimuth=elevation=0) redukuje
 /// na `forward_vector` — single frontal spike.

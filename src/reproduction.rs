@@ -279,48 +279,26 @@ pub fn adhesion_velocity_delta(
     [mag * nx, mag * ny, mag * nz]
 }
 
-/// Sprint 66: spring-bond force pro jeden bond (drží cell_i, ukazuje na j).
-/// Vrací `(velocity_delta_i, broken)` — broken=true pokud se bond v tomto
-/// ticku trhá (overstretch). Caller zodpovídá za clear bondu. Damping
-/// aplikujeme na rel velocity podél spring osy → utlumí oscilace bez
-/// over-damping (kritické pro stabilní tissue).
-///
-/// `delta_ji` = `pos_i - pos_j` (toroidal min-imaged), `dist` jeho délka,
-/// `vel_i`, `vel_j` aktuální velocities (caller předal). Vrací delta NA
-/// velocity_i, j strana ji aplikuje sama z vlastního Bond slotu (Newton
-/// 3rd law symmetric).
-pub fn bond_velocity_delta(
-    bond: &Bond,
-    delta_ji: [f32; 3],
-    dist: f32,
-    vel_i: [f32; 3],
-    vel_j: [f32; 3],
+/// Mass-split inverse mass of a bonded pair: each endpoint's mass is shared
+/// among its bonds, so the parallel per-bond impulses of one cell can't
+/// jointly overshoot. Mirrors `collision.wgsl`.
+pub fn bond_inv_mass(bonds_i: u32, mass_i: f32, bonds_j: u32, mass_j: f32) -> f32 {
+    bonds_i.max(1) as f32 / mass_i.max(0.01) + bonds_j.max(1) as f32 / mass_j.max(0.01)
+}
+
+/// Scalar impulse on a bonded pair along the bond normal (partner → self),
+/// mirroring `collision.wgsl`: a tension-only spring toward the touching
+/// distance (`stretch = dist − contact`) plus exact exponential decay of the
+/// normal relative velocity `v_rel_n`, so damping never reverses it. `w` comes
+/// from [`bond_inv_mass`]; the cell applies `impulse / mass` along the normal.
+pub fn bond_impulse(
+    stiffness: f32,
+    damping: f32,
+    stretch: f32,
+    v_rel_n: f32,
+    w: f32,
     dt: f32,
-) -> ([f32; 3], bool) {
-    let break_len = bond.rest_length * BOND_BREAK_FACTOR;
-    if dist > break_len || dist <= f32::EPSILON {
-        return ([0.0; 3], true);
-    }
-    let inv_d = 1.0 / dist;
-    let nx = delta_ji[0] * inv_d;
-    let ny = delta_ji[1] * inv_d;
-    let nz = delta_ji[2] * inv_d;
-    // Spring: extension = dist - rest. Pozitivní = roztažení → pulls i toward j
-    // (force along -n_ji, kde n_ji ukazuje od j k i). Negativní = stlačení →
-    // pushes i away from j (force along +n_ji).
-    let extension = dist - bond.rest_length;
-    // Sprint 68: per-bond stiffness/damping (uložené při formaci jako mean
-    // obou cells' genome values). BOND_STIFFNESS / BOND_DAMPING konstanty
-    // jen pro initial draw v Genome::random.
-    let spring = -bond.stiffness * extension;
-    // Damping: relativní velocity podél normálu. v_rel = v_i - v_j; closing
-    // pair má v_rel·n < 0 (pos_i přibližuje k pos_j). Damping force opacuje
-    // relative motion → -bond.damping × v_rel_n × n.
-    let v_rel_n =
-        (vel_i[0] - vel_j[0]) * nx + (vel_i[1] - vel_j[1]) * ny + (vel_i[2] - vel_j[2]) * nz;
-    let damp = -bond.damping * v_rel_n;
-    // Sprint 192: integrate Hookean force over the tick (`Δv = F · dt`).
-    // Pre-S192 returned mag directly → 60× too strong impulses.
-    let mag = (spring + damp) * dt;
-    ([mag * nx, mag * ny, mag * nz], false)
+) -> f32 {
+    let k = stiffness.min(BOND_SPRING_STABILITY_LIMIT / (w * dt * dt));
+    -k * stretch.max(0.0) * dt - (1.0 - (-damping * w * dt).exp()) * v_rel_n / w
 }

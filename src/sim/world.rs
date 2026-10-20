@@ -30,17 +30,17 @@ use crate::{
     reject_food_for_richness, Bond, Cell, CoopFood, EventCalendar, Food, MazeDifficulty,
     ObstacleField, RipeningFood, ShockEvent, ShockKind, SimClock, SmellField, SpatialGrid,
     WorldMap, BOND_BREAK_THRESHOLD, BOND_FORMATION_COST, BOND_FORM_THRESHOLD, BOND_FORM_TICKS,
-    BOND_MAINTENANCE_PER_SEC, BOND_REST_LENGTH_SLACK, BRAIN_RECURRENT, CARRION_FOOD_COUNT,
-    CELL_RADIUS, CONTACT_DECAY_TICKS, COOP_FOOD_MAX_CONCURRENT, COOP_FOOD_SPAWN_RATE_PER_TICK,
-    CYCLE_AMPLITUDE, CYCLE_GEN_PERIOD, EAT_RADIUS, FIXED_TIMESTEP_HZ, FOOD_SPAWN_RATE,
-    GENERATIONS_PER_EPOCH, GRID_CELL_SIZE, HAZARD_AMP, HAZARD_DRAIN_PER_SEC, HAZARD_FLOOR,
-    MATING_COOLDOWN_TICKS, MATING_PHEROMONE_THRESHOLD, MAX_BONDS_PER_CELL, MAX_SPAWN_ATTEMPTS,
-    N_PHEROMONE_CHANNELS, PHEROMONE_BASELINE_EMIT, PHEROMONE_BRAIN_MOD, PHEROMONE_COST_PER_RATE,
-    PHEROMONE_DECAY_PER_CH, PHEROMONE_DIFFUSION_PER_CH, PHEROMONE_GRID_RES, PHEROMONE_GRID_RES_Z,
-    PHEROMONE_SAMPLE_EPSILON, PHYSICS_CONFIG, SMELL_DECAY, SMELL_DIFFUSION, SMELL_GRID_RES,
-    SMELL_GRID_RES_Z, SMELL_PER_FOOD, SMELL_SAMPLE_EPSILON, TICKS_PER_GENERATION, VIBRATION_DECAY,
-    VIBRATION_DIFFUSION, VIBRATION_GRID_RES, VIBRATION_GRID_RES_Z, VIBRATION_SAMPLE_EPSILON,
-    WORLD_HALF, WORLD_MAP_BASE_RES, WORLD_MAP_BASE_RES_Z, WORLD_MAP_FOOD_AMP, WORLD_MAP_FOOD_FLOOR,
+    BOND_MAINTENANCE_PER_SEC, BRAIN_RECURRENT, CARRION_FOOD_COUNT, CELL_RADIUS,
+    CONTACT_DECAY_TICKS, COOP_FOOD_MAX_CONCURRENT, COOP_FOOD_SPAWN_RATE_PER_TICK, CYCLE_AMPLITUDE,
+    CYCLE_GEN_PERIOD, EAT_RADIUS, FIXED_TIMESTEP_HZ, FOOD_SPAWN_RATE, GENERATIONS_PER_EPOCH,
+    GRID_CELL_SIZE, HAZARD_AMP, HAZARD_DRAIN_PER_SEC, HAZARD_FLOOR, MATING_COOLDOWN_TICKS,
+    MATING_PHEROMONE_THRESHOLD, MAX_BONDS_PER_CELL, MAX_SPAWN_ATTEMPTS, N_PHEROMONE_CHANNELS,
+    PHEROMONE_BASELINE_EMIT, PHEROMONE_BRAIN_MOD, PHEROMONE_COST_PER_RATE, PHEROMONE_DECAY_PER_CH,
+    PHEROMONE_DIFFUSION_PER_CH, PHEROMONE_GRID_RES, PHEROMONE_GRID_RES_Z, PHEROMONE_SAMPLE_EPSILON,
+    PHYSICS_CONFIG, SMELL_DECAY, SMELL_DIFFUSION, SMELL_GRID_RES, SMELL_GRID_RES_Z, SMELL_PER_FOOD,
+    SMELL_SAMPLE_EPSILON, TICKS_PER_GENERATION, VIBRATION_DECAY, VIBRATION_DIFFUSION,
+    VIBRATION_GRID_RES, VIBRATION_GRID_RES_Z, VIBRATION_SAMPLE_EPSILON, WORLD_HALF,
+    WORLD_MAP_BASE_RES, WORLD_MAP_BASE_RES_Z, WORLD_MAP_FOOD_AMP, WORLD_MAP_FOOD_FLOOR,
     WORLD_MAP_RES, WORLD_MAP_RES_Z, WORLD_UNITS_PER_FOOD,
 };
 use crate::{BRAIN_HIDDEN, BRAIN_INPUTS};
@@ -77,7 +77,8 @@ const CHECKPOINT_MAGIC: &[u8; 8] = b"BIOSCP01";
 /// truncate / pad.
 // S203: removed 2 symbiont brain-input slots → BRAIN_INPUTS 86→84, w1 reshaped.
 // S213+: added 1 coop-call sensory slot → BRAIN_INPUTS 84→85, w1 reshaped again.
-const CHECKPOINT_VERSION: u32 = 12;
+// Bonds dropped their stored rest length (they target the touching distance).
+const CHECKPOINT_VERSION: u32 = 13;
 
 /// Sprint 48: serializovatelný snapshot sim state. Skip fields:
 /// - SpatialGrid (rebuild from cells/foods on load)
@@ -2980,8 +2981,6 @@ impl World {
         }
         s.lt_partner_idx.clear();
         s.lt_partner_idx.resize(total, -1);
-        s.lt_bond_rest.clear();
-        s.lt_bond_rest.resize(total, 0.0);
         s.lt_bond_stiff.clear();
         s.lt_bond_stiff.resize(total, 0.0);
         s.lt_bond_damp.clear();
@@ -2997,7 +2996,6 @@ impl World {
                     if let Some(&j) = id_to_idx.get(&b.other_cell_id) {
                         let idx = i * slots + k;
                         s.lt_partner_idx[idx] = j as i32;
-                        s.lt_bond_rest[idx] = b.rest_length;
                         s.lt_bond_stiff[idx] = b.stiffness;
                         s.lt_bond_damp[idx] = b.damping;
                     }
@@ -3045,7 +3043,6 @@ impl World {
             bytemuck::cast_slice(&s.lt_body_dims),
             &s.lt_adhesion_types,
             &s.lt_partner_idx,
-            &s.lt_bond_rest,
             &s.lt_bond_stiff,
             &s.lt_bond_damp,
             &s.lt_bond_rest_cos,
@@ -3166,7 +3163,7 @@ impl World {
         //  2. mutual-consent break: OBA endpointy musí emitnout
         //     output[9] < BREAK_THRESHOLD ve stejném ticku → drop. Jedna buňka
         //     se sama neodpojí; jediný unilaterální únik je fyzický overstretch.
-        //  3. distance > rest × BREAK_FACTOR → drop (overstretch).
+        //  3. distance > contact × BREAK_FACTOR → drop (overstretch).
         //  4. jinak inkrement age + accumulate per-cell bond count pro maintenance.
         // Phase 3 / 4 bond lookups need this map (Phase 1 binds its own
         // shorter-lived copy inside the CPU branch above).
@@ -3204,7 +3201,17 @@ impl World {
                 let pos_j = positions_snapshot[j_idx];
                 let d_vec = crate::min_image_delta(pos_j, pos_i, WORLD_HALF);
                 let d = (d_vec[0] * d_vec[0] + d_vec[1] * d_vec[1] + d_vec[2] * d_vec[2]).sqrt();
-                if d > bond.rest_length * crate::BOND_BREAK_FACTOR || d <= f32::EPSILON {
+                let overstretched = d <= f32::EPSILON || {
+                    let contact = crate::contact_distance(
+                        [d_vec[0] / d, d_vec[1] / d, d_vec[2] / d],
+                        self.cells[i].heading,
+                        &self.cells[i].phenotype,
+                        self.cells[j_idx].heading,
+                        &self.cells[j_idx].phenotype,
+                    );
+                    d > contact * crate::BOND_BREAK_FACTOR
+                };
+                if overstretched {
                     self.cells[i].bonds[slot] = None;
                     Self::clear_bond_rest_cos_slot(&mut self.cells[i], slot);
                     bonds_broken_this_tick += 1;
@@ -3320,7 +3327,21 @@ impl World {
             let pos_b = positions_snapshot[i_b];
             let d_vec = crate::min_image_delta(pos_b, pos_a, WORLD_HALF);
             let dist = (d_vec[0] * d_vec[0] + d_vec[1] * d_vec[1] + d_vec[2] * d_vec[2]).sqrt();
-            let rest = dist * BOND_REST_LENGTH_SLACK;
+            if dist <= f32::EPSILON {
+                continue;
+            }
+            let contact = crate::contact_distance(
+                [d_vec[0] / dist, d_vec[1] / dist, d_vec[2] / dist],
+                self.cells[i_a].heading,
+                &self.cells[i_a].phenotype,
+                self.cells[i_b].heading,
+                &self.cells[i_b].phenotype,
+            );
+            // contact_progress outlives the contact by a few ticks; a pair that
+            // has already drifted past the tear distance would be pruned next tick.
+            if dist > contact * crate::BOND_BREAK_FACTOR {
+                continue;
+            }
             // Sprint 68: per-bond stiffness/damping = mean obou cells' genes.
             let stiffness = (self.cells[i_a].genome.bond_stiffness
                 + self.cells[i_b].genome.bond_stiffness)
@@ -3329,14 +3350,12 @@ impl World {
                 (self.cells[i_a].genome.bond_damping + self.cells[i_b].genome.bond_damping) * 0.5;
             self.cells[i_a].bonds[sa] = Some(Bond {
                 other_cell_id: id_b,
-                rest_length: rest,
                 stiffness,
                 damping,
                 age_ticks: 0,
             });
             self.cells[i_b].bonds[sb] = Some(Bond {
                 other_cell_id: id_a,
-                rest_length: rest,
                 stiffness,
                 damping,
                 age_ticks: 0,
@@ -4301,31 +4320,28 @@ impl World {
     /// distance along its heritable polarity (`heading + division_angle`),
     /// replacing the random cluster jitter. A lineage thereby evolves a
     /// reproducible body-build direction (bud forward → chains, sideways →
-    /// sheets). The tight oriented spawn also makes the inherited bond rest at
-    /// contact distance. World-bounds wrap is left to next tick's `step`
-    /// (same accepted race as the jitter path).
+    /// sheets). World-bounds wrap is left to next tick's `step` (same accepted
+    /// race as the jitter path).
     fn orient_division_daughter(&mut self, parent_idx: usize, child_idx: usize) {
         let parent = &self.cells[parent_idx];
+        let child = &self.cells[child_idx];
         let angle = parent.heading + parent.genome.division_angle;
+        let dir = [angle.cos(), angle.sin(), 0.0];
         let pos_p = parent.position;
-        let d = CELL_RADIUS
-            * (parent.phenotype.effective_radius()
-                + self.cells[child_idx].phenotype.effective_radius());
-        self.cells[child_idx].position = [
-            pos_p[0] + angle.cos() * d,
-            pos_p[1] + angle.sin() * d,
-            pos_p[2],
-        ];
+        let d = crate::contact_distance(
+            dir,
+            parent.heading,
+            &parent.phenotype,
+            child.heading,
+            &child.phenotype,
+        );
+        self.cells[child_idx].position = [pos_p[0] + dir[0] * d, pos_p[1] + dir[1] * d, pos_p[2]];
     }
 
     /// Symmetric parent↔daughter bond at birth (heritable multicellularity).
     /// Mirrors the contact-driven formation in `resolve_collisions` — same
     /// pair-mean stiffness/damping and bend rest-cos capture — but skips the
-    /// handshake and one-shot cost. Rest length is the spawn distance floored
-    /// at the touching distance: the floor keeps a coincident lone-divider spawn
-    /// from collapsing to a zero-rest spring, and `dist ≤ rest` guarantees the
-    /// pair never starts past the overstretch break. No-op if the parent's bond
-    /// slots are full.
+    /// handshake and one-shot cost. No-op if the parent's bond slots are full.
     fn attach_birth_bond(&mut self, parent_idx: usize, child_idx: usize) {
         let Some(ps) = self.cells[parent_idx]
             .bonds
@@ -4341,12 +4357,8 @@ impl World {
         let child_id = self.cells[child_idx].cell_id;
         let pos_p = self.cells[parent_idx].position;
         let pos_c = self.cells[child_idx].position;
-        let contact = CELL_RADIUS
-            * (self.cells[parent_idx].phenotype.effective_radius()
-                + self.cells[child_idx].phenotype.effective_radius());
         let d_vec = crate::min_image_delta(pos_c, pos_p, WORLD_HALF);
         let dist = (d_vec[0] * d_vec[0] + d_vec[1] * d_vec[1] + d_vec[2] * d_vec[2]).sqrt();
-        let rest = dist.max(contact) * BOND_REST_LENGTH_SLACK;
         let stiffness = (self.cells[parent_idx].genome.bond_stiffness
             + self.cells[child_idx].genome.bond_stiffness)
             * 0.5;
@@ -4355,14 +4367,12 @@ impl World {
             * 0.5;
         self.cells[parent_idx].bonds[ps] = Some(Bond {
             other_cell_id: child_id,
-            rest_length: rest,
             stiffness,
             damping,
             age_ticks: 0,
         });
         self.cells[child_idx].bonds[cs] = Some(Bond {
             other_cell_id: parent_id,
-            rest_length: rest,
             stiffness,
             damping,
             age_ticks: 0,
@@ -4911,10 +4921,6 @@ mod birth_bond_tests {
         )
     }
 
-    fn contact_distance(a: &Cell, b: &Cell) -> f32 {
-        CELL_RADIUS * (a.phenotype.effective_radius() + b.phenotype.effective_radius())
-    }
-
     #[test]
     fn division_inherits_symmetric_bond() {
         let mut world = empty_world();
@@ -4922,8 +4928,7 @@ mod birth_bond_tests {
         parent.cell_id = 1;
         let mut child = base_cell();
         child.cell_id = 2;
-        let offset = contact_distance(&parent, &child) + 5.0;
-        child.position = [offset, 0.0, 0.0];
+        child.position = [12.0, 0.0, 0.0];
         world.cells = vec![parent, child];
 
         world.attach_birth_bond(0, 1);
@@ -4936,40 +4941,41 @@ mod birth_bond_tests {
         let cb = c.bonds.iter().flatten().next().unwrap();
         assert_eq!(pb.other_cell_id, 2);
         assert_eq!(cb.other_cell_id, 1);
-        assert_eq!(pb.rest_length, cb.rest_length);
-        // dist > contact → rest tracks the actual spawn separation (zero strain).
-        let expected = offset * crate::BOND_REST_LENGTH_SLACK;
-        assert!(
-            (pb.rest_length - expected).abs() < 1e-3,
-            "{}",
-            pb.rest_length
-        );
+        assert_eq!(pb.stiffness, cb.stiffness);
+        assert_eq!(pb.damping, cb.damping);
         assert_eq!(pb.stiffness, world.cells[0].genome.bond_stiffness);
     }
 
     #[test]
-    fn division_bond_rest_floored_at_contact() {
+    fn division_daughter_spawns_touching_along_polarity() {
         let mut world = empty_world();
         let mut parent = base_cell();
         parent.cell_id = 1;
+        parent.position = [0.0, 0.0, 0.0];
+        parent.heading = 0.0;
+        parent.phenotype.body_length = 2.0;
+        parent.phenotype.body_width = 0.8;
         let mut child = base_cell();
         child.cell_id = 2;
-        // Lone divider: daughter spawns coincident with the parent.
-        child.position = parent.position;
+        child.heading = 0.0;
+        child.phenotype.body_length = 2.0;
+        child.phenotype.body_width = 0.8;
+
+        // Forward bud: the long axes touch tip to tip.
+        parent.genome.division_angle = 0.0;
         world.cells = vec![parent, child];
+        world.orient_division_daughter(0, 1);
+        let pos = world.cells[1].position;
+        assert!((pos[0] - CELL_RADIUS * 4.0).abs() < 1e-4, "{pos:?}");
+        assert!(pos[1].abs() < 1e-4, "{pos:?}");
 
-        world.attach_birth_bond(0, 1);
-
-        let pb = world.cells[0].bonds.iter().flatten().next().unwrap();
-        let contact = contact_distance(&world.cells[0], &world.cells[1]);
-        let expected = contact * crate::BOND_REST_LENGTH_SLACK;
-        // Floored at contact → a non-degenerate spring, never zero-rest.
-        assert!(pb.rest_length > 0.0);
-        assert!(
-            (pb.rest_length - expected).abs() < 1e-3,
-            "{}",
-            pb.rest_length
-        );
+        // Sideways bud: the narrow flanks touch.
+        parent.genome.division_angle = core::f32::consts::FRAC_PI_2;
+        world.cells = vec![parent, child];
+        world.orient_division_daughter(0, 1);
+        let pos = world.cells[1].position;
+        assert!(pos[0].abs() < 1e-4, "{pos:?}");
+        assert!((pos[1] - CELL_RADIUS * 1.6).abs() < 1e-4, "{pos:?}");
     }
 
     #[test]
@@ -4980,7 +4986,6 @@ mod birth_bond_tests {
         for slot in 0..MAX_BONDS_PER_CELL {
             parent.bonds[slot] = Some(Bond {
                 other_cell_id: 100 + slot as u64,
-                rest_length: 2.0,
                 stiffness: crate::BOND_STIFFNESS,
                 damping: crate::BOND_DAMPING,
                 age_ticks: 0,

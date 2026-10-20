@@ -1012,7 +1012,6 @@ fn collision_gpu_matches_cpu() {
     // Random sparse bonds: each slot is empty (idx=-1) with 70% probability,
     // otherwise points at a random other cell. self-pointers are filtered.
     let mut bond_partner_idx: Vec<i32> = vec![-1; n * slots];
-    let mut bond_rest: Vec<f32> = vec![0.0; n * slots];
     let mut bond_stiffness: Vec<f32> = vec![0.0; n * slots];
     let mut bond_damping: Vec<f32> = vec![0.0; n * slots];
     // At most one bond per cell: with no shared-vertex angles the conservative
@@ -1029,12 +1028,12 @@ fn collision_gpu_matches_cpu() {
         }
         let idx = i * slots + s;
         bond_partner_idx[idx] = j as i32;
-        bond_rest[idx] = rng.random_range(5.0_f32..30.0);
-        bond_stiffness[idx] = rng.random_range(0.5_f32..16.0);
-        bond_damping[idx] = rng.random_range(0.0_f32..2.0);
+        bond_stiffness[idx] =
+            rng.random_range(crate::MIN_BOND_STIFFNESS..crate::MAX_BOND_STIFFNESS);
+        bond_damping[idx] = rng.random_range(crate::MIN_BOND_DAMPING..crate::MAX_BOND_DAMPING);
     }
-    // Sprint 202: per-cell mass (a mix that exercises both the clamped and
-    // unclamped dt/m branch) and zeroed rest cosines for the bending pass.
+    // Per-cell mass mix: light pairs hit the stiffness ceiling, heavy ones
+    // keep their genome k. Zeroed rest cosines for the bending pass.
     let masses: Vec<f32> = (0..n).map(|_| rng.random_range(0.3_f32..6.0)).collect();
     let bond_rest_cos: Vec<f32> = vec![0.0; n * slots * slots];
 
@@ -1069,7 +1068,6 @@ fn collision_gpu_matches_cpu() {
         &body_dims,
         &adhesion_types,
         &bond_partner_idx,
-        &bond_rest,
         &bond_stiffness,
         &bond_damping,
         &masses,
@@ -1141,7 +1139,14 @@ fn collision_gpu_matches_cpu() {
                 }
             }
         }
-        // Bonds — spring + damping along (pos_i - pos_j) / dist.
+        // Bonds — tension-only spring toward the touching distance plus
+        // exponential damping, mass-split per bond (isotropic dims → contact
+        // is the sphere sum).
+        let bonds_of = |c: usize| {
+            (0..slots)
+                .filter(|&s| bond_partner_idx[c * slots + s] >= 0)
+                .count() as u32
+        };
         for s in 0..slots {
             let idx = i * slots + s;
             let j_signed = bond_partner_idx[idx];
@@ -1157,33 +1162,31 @@ fn collision_gpu_matches_cpu() {
                 continue;
             }
             let dist = d2.sqrt();
-            let rest = bond_rest[idx];
-            let break_len = rest * BOND_BREAK_FACTOR;
-            if dist > break_len {
+            let contact = CELL_RADIUS * (eff_radii[i] + eff_radii[j]);
+            if dist > contact * BOND_BREAK_FACTOR {
                 continue;
             }
             let inv_d = 1.0 / dist;
             let nx = dx * inv_d;
             let ny = dy * inv_d;
             let nz = dz * inv_d;
-            let stiffness = bond_stiffness[idx];
-            let damping = bond_damping[idx];
-            let extension = dist - rest;
-            let spring = -stiffness * extension;
             let vrx = velocities[i][0] - velocities[j][0];
             let vry = velocities[i][1] - velocities[j][1];
             let vrz = velocities[i][2] - velocities[j][2];
             let v_rel_n = vrx * nx + vry * ny + vrz * nz;
-            let damp = -damping * v_rel_n;
-            // Sprint 192/202: integrate over the tick AND divide by mass, with
-            // the same explicit-Euler stability clamp on dt/m as the shader.
-            let inv_mass = 1.0 / masses[i].max(0.01);
-            let dt_over_m =
-                (1.0 / crate::FIXED_TIMESTEP_HZ * inv_mass).min(crate::DT_OVER_M_BOND_MAX);
-            let mag = (spring + damp) * dt_over_m;
-            cpu_vel_deltas[i][0] += mag * nx;
-            cpu_vel_deltas[i][1] += mag * ny;
-            cpu_vel_deltas[i][2] += mag * nz;
+            let w = crate::bond_inv_mass(bonds_of(i), masses[i], bonds_of(j), masses[j]);
+            let impulse = crate::bond_impulse(
+                bond_stiffness[idx],
+                bond_damping[idx],
+                dist - contact,
+                v_rel_n,
+                w,
+                1.0 / crate::FIXED_TIMESTEP_HZ,
+            );
+            let dv = impulse / masses[i].max(0.01);
+            cpu_vel_deltas[i][0] += dv * nx;
+            cpu_vel_deltas[i][1] += dv * ny;
+            cpu_vel_deltas[i][2] += dv * nz;
         }
     }
 
@@ -1197,9 +1200,11 @@ fn collision_gpu_matches_cpu() {
                 gpu_deltas[i][k],
                 d
             );
+            // Ceiling-capped bonds close a whole stretch per tick (|Δv| ~ 1e3),
+            // so compare relative to magnitude.
             let dv = (cpu_vel_deltas[i][k] - gpu_vel_deltas[i][k]).abs();
             assert!(
-                dv < 1e-3,
+                dv < 1e-3 * (1.0 + cpu_vel_deltas[i][k].abs()),
                 "vel i={i} k={k} cpu={} gpu={} diff={}",
                 cpu_vel_deltas[i][k],
                 gpu_vel_deltas[i][k],
@@ -1299,7 +1304,6 @@ fn collision_oriented_ellipsoid_matches_cpu() {
     let slots = MAX_BONDS_PER_CELL;
     // No bonds — isolate the oriented depenetration / adhesion / contact path.
     let bond_partner_idx = vec![-1i32; n * slots];
-    let bond_rest = vec![0.0f32; n * slots];
     let bond_stiffness = vec![0.0f32; n * slots];
     let bond_damping = vec![0.0f32; n * slots];
     let masses = vec![1.0f32; n];
@@ -1336,7 +1340,6 @@ fn collision_oriented_ellipsoid_matches_cpu() {
         &body_dims,
         &adhesion_types,
         &bond_partner_idx,
-        &bond_rest,
         &bond_stiffness,
         &bond_damping,
         &masses,
@@ -1493,7 +1496,6 @@ fn collision_z_edge_no_double_count() {
     let slots = MAX_BONDS_PER_CELL;
     // No bonds — isolate the neighbour-walk so any mismatch is the z rescan.
     let bond_partner_idx: Vec<i32> = vec![-1; n * slots];
-    let bond_rest: Vec<f32> = vec![0.0; n * slots];
     let bond_stiffness: Vec<f32> = vec![0.0; n * slots];
     let bond_damping: Vec<f32> = vec![0.0; n * slots];
     let masses: Vec<f32> = vec![1.0; n];
@@ -1530,7 +1532,6 @@ fn collision_z_edge_no_double_count() {
         &body_dims,
         &adhesion_types,
         &bond_partner_idx,
-        &bond_rest,
         &bond_stiffness,
         &bond_damping,
         &masses,
@@ -1657,7 +1658,6 @@ fn bond_bending_conserves_momentum() {
     let masses = vec![1.0_f32; n];
 
     let mut bond_partner_idx = vec![-1i32; n * slots];
-    let mut bond_rest = vec![0.0f32; n * slots];
     let bond_stiffness = vec![0.0f32; n * slots]; // no spring force — isolate bending
     let bond_damping = vec![0.0f32; n * slots];
     // Mutual bonds: c1.slot0→c0, c1.slot1→c2, c0.slot0→c1, c2.slot0→c1.
@@ -1665,9 +1665,6 @@ fn bond_bending_conserves_momentum() {
     bond_partner_idx[1 * slots + 1] = 2;
     bond_partner_idx[0 * slots] = 1;
     bond_partner_idx[2 * slots] = 1;
-    for &(c, s) in &[(1usize, 0usize), (1, 1), (0, 0), (2, 0)] {
-        bond_rest[c * slots + s] = dist;
-    }
     // Rest cosine of the vertex bond pair (c1 slots 0,1) = 0.5, stored symmetric.
     let mut bond_rest_cos = vec![0.0f32; n * slots * slots];
     bond_rest_cos[1 * slots * slots + 1] = 0.5; // [c1][slot0][slot1]
@@ -1715,7 +1712,6 @@ fn bond_bending_conserves_momentum() {
         &body_dims,
         &adhesion_types,
         &bond_partner_idx,
-        &bond_rest,
         &bond_stiffness,
         &bond_damping,
         &masses,
@@ -1741,120 +1737,421 @@ fn bond_bending_conserves_momentum() {
     assert!(vd[2][0] < 0.0, "c2 should move -x, got {}", vd[2][0]);
 }
 
-/// Sprint 202 regression: a bonded light + stiff pair must stay BOUNDED under
-/// the explicit-Euler bond integration. With `mass = 0.01` (the floor) and
-/// `k = BOND_STIFFNESS` (240), the raw `dt/m` is 1.667, giving `k·dt·(dt/m) ≈
-/// 6.7` — an unstable semi-implicit step that explodes the spring and rips the
-/// bond apart by overstretch ("vazby se rozpadají"). `DT_OVER_M_BOND_MAX`
-/// clamps it back into the stable region. Integrate the pair for 600 ticks and
-/// assert the bond length stays well below the break threshold and finite.
-#[test]
-fn bond_spring_stable_under_low_mass() {
-    use crate::{
-        ADHESION_CROSS_TYPE, ADHESION_RANGE_FACTOR, ADHESION_STRENGTH, BOND_BREAK_FACTOR,
-        BOND_STIFFNESS, CELL_RADIUS, COLLISION_RESTITUTION, FIXED_TIMESTEP_HZ, MAX_BONDS_PER_CELL,
-    };
-    let n = 2usize;
-    let slots = MAX_BONDS_PER_CELL;
-    let dt = 1.0_f32 / FIXED_TIMESTEP_HZ;
-    let rest = 10.0_f32;
-    // Start 10% stretched so the spring is active from tick 0.
-    let mut positions: Vec<[f32; 3]> = vec![[0.0, 0.0, 0.0], [rest * 1.1, 0.0, 0.0]];
-    let mut velocities: Vec<[f32; 3]> = vec![[0.0; 3]; n];
-    let eff_radii = vec![0.3_f32; n]; // tiny → no collision/adhesion at dist ~10
-    let max_axes: Vec<f32> = eff_radii.iter().map(|r| r * 1.2).collect();
-    // Sprint 203: isotropic body dims (l=w=h=eff_r) + zero heading make the
-    // oriented-ellipsoid support reduce to eff_r — i.e. the legacy sphere test,
-    // so these existing parity tests stay valid unchanged. The anisotropic case
-    // is covered by `collision_oriented_ellipsoid_matches_cpu`.
-    let headings = vec![0.0_f32; n];
-    let body_dims: Vec<f32> = eff_radii.iter().flat_map(|&r| [r, r, r]).collect();
-    let adhesion_types = vec![0u32; n];
-    let masses = vec![0.01_f32; n]; // the mass floor — worst case for stability
+/// Small bonded system driven through the GPU collision pass in the sim's tick
+/// order: external acceleration (motor), position step, then the collision /
+/// bond Δv and depenetration. Adhesion is off so only bonds and contacts act.
+struct BondRig {
+    positions: Vec<[f32; 3]>,
+    velocities: Vec<[f32; 3]>,
+    headings: Vec<f32>,
+    phenotypes: Vec<Phenotype>,
+    masses: Vec<f32>,
+    partner_idx: Vec<i32>,
+    stiffness: Vec<f32>,
+    damping: Vec<f32>,
+    rest_cos: Vec<f32>,
+    hash: SpatialHashGpu,
+    col: CollisionGpu,
+}
 
-    let mut bond_partner_idx = vec![-1i32; n * slots];
-    let mut bond_rest = vec![0.0f32; n * slots];
-    let mut bond_stiffness = vec![0.0f32; n * slots];
-    let bond_damping = vec![0.0f32; n * slots]; // 0 damping = underdamped worst case
-    bond_partner_idx[0] = 1;
-    bond_partner_idx[slots] = 0;
-    bond_rest[0] = rest;
-    bond_rest[slots] = rest;
-    bond_stiffness[0] = BOND_STIFFNESS;
-    bond_stiffness[slots] = BOND_STIFFNESS;
-    let bond_rest_cos = vec![0.0f32; n * slots * slots];
+impl BondRig {
+    fn new(positions: Vec<[f32; 3]>, dims: &[[f32; 3]], masses: Vec<f32>) -> Option<Self> {
+        let n = positions.len();
+        let ctx = match GpuContext::new() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("skip: no GPU adapter ({e})");
+                return None;
+            }
+        };
+        let hash = SpatialHashGpu::with_context(&ctx, n, 64.0, [1000.0, 1000.0]).expect("hash");
+        let col = CollisionGpu::with_context(
+            &ctx,
+            n,
+            64.0,
+            CELL_RADIUS,
+            COLLISION_RESTITUTION,
+            AdhesionParams {
+                strength: 0.0,
+                cross_type: 0.0,
+                range_factor: ADHESION_RANGE_FACTOR,
+            },
+            BondParams {
+                bonds_per_cell: MAX_BONDS_PER_CELL as u32,
+                break_factor: BOND_BREAK_FACTOR,
+            },
+            32,
+            [1000.0, 1000.0],
+        )
+        .expect("collision init");
+        let phenotypes = dims
+            .iter()
+            .map(|d| {
+                let mut p = crate::test_helpers::base_cell().phenotype;
+                p.body_length = d[0];
+                p.body_width = d[1];
+                p.body_height = d[2];
+                p
+            })
+            .collect();
+        let slots = MAX_BONDS_PER_CELL;
+        Some(Self {
+            velocities: vec![[0.0; 3]; n],
+            headings: vec![0.0; n],
+            phenotypes,
+            masses,
+            partner_idx: vec![-1; n * slots],
+            stiffness: vec![0.0; n * slots],
+            damping: vec![0.0; n * slots],
+            rest_cos: vec![0.0; n * slots * slots],
+            positions,
+            hash,
+            col,
+        })
+    }
 
-    let adhesion = AdhesionParams {
-        strength: ADHESION_STRENGTH,
-        cross_type: ADHESION_CROSS_TYPE,
-        range_factor: ADHESION_RANGE_FACTOR,
-    };
-    let bond_params = BondParams {
-        bonds_per_cell: slots as u32,
-        break_factor: BOND_BREAK_FACTOR,
-    };
-
-    let ctx = match GpuContext::new() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("skip: no GPU adapter ({e})");
-            return;
+    fn bond(&mut self, a: usize, b: usize, stiffness: f32, damping: f32) {
+        let slots = MAX_BONDS_PER_CELL;
+        for (c, other) in [(a, b), (b, a)] {
+            let s = (0..slots)
+                .find(|&s| self.partner_idx[c * slots + s] < 0)
+                .expect("free bond slot");
+            self.partner_idx[c * slots + s] = other as i32;
+            self.stiffness[c * slots + s] = stiffness;
+            self.damping[c * slots + s] = damping;
         }
-    };
-    let mut hash = SpatialHashGpu::with_context(&ctx, n, 64.0, [1000.0, 1000.0]).expect("hash");
-    let mut col = CollisionGpu::with_context(
-        &ctx,
-        n,
-        64.0,
-        CELL_RADIUS,
-        COLLISION_RESTITUTION,
-        adhesion,
-        bond_params,
-        32,
-        [1000.0, 1000.0],
-    )
-    .expect("collision init");
+    }
 
-    let mut max_dist = 0.0_f32;
-    for _ in 0..600 {
-        let _ = hash.rebuild(&positions);
-        let res = col.compute(
-            &positions,
-            &velocities,
-            &eff_radii,
-            &max_axes,
-            &headings,
-            &body_dims,
-            &adhesion_types,
-            &bond_partner_idx,
-            &bond_rest,
-            &bond_stiffness,
-            &bond_damping,
-            &masses,
-            &bond_rest_cos,
-            &hash,
-        );
-        // Semi-implicit Euler, matching the sim: v += Δv, then p += Δp + v·dt.
-        for i in 0..n {
-            for k in 0..3 {
-                velocities[i][k] += res.velocity_deltas[i][k];
-                positions[i][k] += res.position_deltas[i][k] + velocities[i][k] * dt;
+    /// Captures every vertex's current bond-pair cosines as the bending rest
+    /// angles, as bond formation does.
+    fn capture_rest_angles(&mut self) {
+        let slots = MAX_BONDS_PER_CELL;
+        for c in 0..self.positions.len() {
+            let dir = |s: usize| -> Option<[f32; 3]> {
+                let j = self.partner_idx[c * slots + s];
+                (j >= 0).then(|| {
+                    let p = self.positions[j as usize];
+                    let d = [
+                        p[0] - self.positions[c][0],
+                        p[1] - self.positions[c][1],
+                        p[2] - self.positions[c][2],
+                    ];
+                    let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                    [d[0] / l, d[1] / l, d[2] / l]
+                })
+            };
+            for a in 0..slots {
+                for b in 0..slots {
+                    if let (Some(u), Some(v)) = (dir(a), dir(b)) {
+                        self.rest_cos[c * slots * slots + a * slots + b] =
+                            u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+                    }
+                }
             }
         }
-        let dx = positions[0][0] - positions[1][0];
-        let dy = positions[0][1] - positions[1][1];
-        let dz = positions[0][2] - positions[1][2];
-        let d = (dx * dx + dy * dy + dz * dz).sqrt();
-        max_dist = max_dist.max(d);
-        assert!(d.is_finite(), "bond length diverged to non-finite ({d})");
     }
-    // A stable spring oscillates around rest; an unstable one blows past the
-    // break threshold within a few ticks. Require it to stay clear of break.
-    assert!(
-        max_dist < rest * BOND_BREAK_FACTOR,
-        "bond overstretched (max_dist={max_dist}, break at {})",
-        rest * BOND_BREAK_FACTOR
+
+    fn tick(&mut self, accel: &[[f32; 3]]) {
+        let dt = 1.0 / FIXED_TIMESTEP_HZ;
+        for i in 0..self.positions.len() {
+            for k in 0..3 {
+                self.velocities[i][k] += accel[i][k] * dt;
+                self.positions[i][k] += self.velocities[i][k] * dt;
+            }
+        }
+        let eff_radii: Vec<f32> = self
+            .phenotypes
+            .iter()
+            .map(|p| p.effective_radius())
+            .collect();
+        let max_axes: Vec<f32> = self.phenotypes.iter().map(|p| p.max_axis()).collect();
+        let body_dims: Vec<f32> = self
+            .phenotypes
+            .iter()
+            .flat_map(|p| [p.body_length, p.body_width, p.body_height])
+            .collect();
+        let adhesion_types = vec![0u32; self.positions.len()];
+        let _ = self.hash.rebuild(&self.positions);
+        let res = self.col.compute(
+            &self.positions,
+            &self.velocities,
+            &eff_radii,
+            &max_axes,
+            &self.headings,
+            &body_dims,
+            &adhesion_types,
+            &self.partner_idx,
+            &self.stiffness,
+            &self.damping,
+            &self.masses,
+            &self.rest_cos,
+            &self.hash,
+        );
+        for i in 0..self.positions.len() {
+            for k in 0..3 {
+                self.velocities[i][k] += res.velocity_deltas[i][k];
+                self.positions[i][k] += res.position_deltas[i][k];
+            }
+        }
+    }
+
+    fn dist(&self, a: usize, b: usize) -> f32 {
+        let (p, q) = (self.positions[a], self.positions[b]);
+        ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt()
+    }
+
+    fn contact(&self, a: usize, b: usize) -> f32 {
+        let (p, q) = (self.positions[a], self.positions[b]);
+        let d = self.dist(a, b);
+        let n = [(q[0] - p[0]) / d, (q[1] - p[1]) / d, (q[2] - p[2]) / d];
+        crate::contact_distance(
+            n,
+            self.headings[a],
+            &self.phenotypes[a],
+            self.headings[b],
+            &self.phenotypes[b],
+        )
+    }
+}
+
+/// Shader bond impulse vs the CPU mirror for cells carrying several bonds, so
+/// the mass-split inverse mass sees real bond counts. Hubs bond to collinear
+/// partners on both sides: every bond-pair angle is 0° or 180°, where the
+/// bending gradient vanishes, so the spring/damper is the only force.
+#[test]
+fn collision_multi_bond_impulse_matches_cpu() {
+    let mut rng = StdRng::seed_from_u64(4021);
+    let slots = MAX_BONDS_PER_CELL;
+    let contact = CELL_RADIUS * 2.0;
+    let mut positions = Vec::new();
+    let mut masses = Vec::new();
+    let mut bonds = Vec::new();
+    for g in 0..6 {
+        let y = g as f32 * 100.0 - 250.0;
+        let hub = positions.len();
+        positions.push([0.0, y, 0.0]);
+        masses.push(rng.random_range(0.01_f32..6.0));
+        for side in [-1.0_f32, 1.0] {
+            // Out of contact: overlap would add depenetration damping.
+            let near = rng.random_range(1.0_f32..1.4) * contact;
+            let far = near + rng.random_range(1.05_f32..1.5) * contact;
+            for x in [near, far] {
+                bonds.push((hub, positions.len()));
+                positions.push([side * x, y, 0.0]);
+                masses.push(rng.random_range(0.01_f32..6.0));
+            }
+        }
+    }
+    let n = positions.len();
+    let Some(mut rig) = BondRig::new(positions, &vec![[1.0, 1.0, 1.0]; n], masses) else {
+        return;
+    };
+    for &(a, b) in &bonds {
+        let k = rng.random_range(MIN_BOND_STIFFNESS..MAX_BOND_STIFFNESS);
+        let c = rng.random_range(MIN_BOND_DAMPING..MAX_BOND_DAMPING);
+        rig.bond(a, b, k, c);
+    }
+    rig.capture_rest_angles();
+    for v in rig.velocities.iter_mut() {
+        *v = [rng.random_range(-40.0_f32..40.0), 0.0, 0.0];
+    }
+
+    let eff_radii = vec![1.0_f32; n];
+    let body_dims = vec![1.0_f32; n * 3];
+    let _ = rig.hash.rebuild(&rig.positions);
+    let res = rig.col.compute(
+        &rig.positions,
+        &rig.velocities,
+        &eff_radii,
+        &eff_radii,
+        &rig.headings,
+        &body_dims,
+        &vec![0u32; n],
+        &rig.partner_idx,
+        &rig.stiffness,
+        &rig.damping,
+        &rig.masses,
+        &rig.rest_cos,
+        &rig.hash,
     );
+    let bonds_of = |c: usize| {
+        (0..slots)
+            .filter(|&s| rig.partner_idx[c * slots + s] >= 0)
+            .count() as u32
+    };
+    for i in 0..n {
+        let mut expected = 0.0_f32;
+        for s in 0..slots {
+            let j_signed = rig.partner_idx[i * slots + s];
+            if j_signed < 0 {
+                continue;
+            }
+            let j = j_signed as usize;
+            let dx = rig.positions[i][0] - rig.positions[j][0];
+            let dist = dx.abs();
+            let contact_ij = rig.contact(i, j);
+            if dist > contact_ij * BOND_BREAK_FACTOR {
+                continue;
+            }
+            let nx = dx / dist;
+            let v_rel_n = (rig.velocities[i][0] - rig.velocities[j][0]) * nx;
+            let w = crate::bond_inv_mass(bonds_of(i), rig.masses[i], bonds_of(j), rig.masses[j]);
+            let impulse = crate::bond_impulse(
+                rig.stiffness[i * slots + s],
+                rig.damping[i * slots + s],
+                dist - contact_ij,
+                v_rel_n,
+                w,
+                1.0 / FIXED_TIMESTEP_HZ,
+            );
+            expected += impulse / rig.masses[i] * nx;
+        }
+        let got = res.velocity_deltas[i][0];
+        assert!(
+            (got - expected).abs() < 1e-3 * (1.0 + expected.abs()),
+            "cell {i} (bonds {}): gpu Δv {got} vs cpu {expected}",
+            bonds_of(i)
+        );
+        assert!(res.velocity_deltas[i][1].abs() < 1e-3 && res.velocity_deltas[i][2].abs() < 1e-3);
+    }
+}
+
+/// Regression for the explicit spring at the mass floor: maximal stiffness,
+/// zero damping and a pair started at twice the touching distance. Without the
+/// per-bond stiffness ceiling `k·dt²·w` the spring overshoots, oscillation
+/// grows and the pair tears apart.
+#[test]
+fn bond_spring_stable_under_low_mass() {
+    let contact = CELL_RADIUS * 2.0;
+    let Some(mut rig) = BondRig::new(
+        vec![[0.0, 0.0, 0.0], [2.0 * contact, 0.0, 0.0]],
+        &[[1.0, 1.0, 1.0]; 2],
+        vec![0.01; 2],
+    ) else {
+        return;
+    };
+    rig.bond(0, 1, MAX_BOND_STIFFNESS, 0.0);
+    let mut max_dist = 0.0_f32;
+    for _ in 0..600 {
+        rig.tick(&[[0.0; 3]; 2]);
+        let d = rig.dist(0, 1);
+        assert!(d.is_finite(), "bond length diverged to non-finite ({d})");
+        max_dist = max_dist.max(d);
+    }
+    assert!(
+        max_dist <= 2.0 * contact * 1.001,
+        "spring overshot past its start (max_dist={max_dist}, start {})",
+        2.0 * contact
+    );
+}
+
+/// The bug behind visible gaps: the old `dt/m` clamp made typical-mass bonds
+/// ~8× softer than their genome stiffness, so motors stretched them by whole
+/// units. Two median-mass cells thrusting apart at full power must settle at
+/// the Hookean stretch `F/k`, i.e. still touching.
+#[test]
+fn bonded_pair_holds_genome_stiffness_under_opposing_thrust() {
+    let mass = 0.26_f32;
+    let force = DRAG_COEFFICIENT * 150.0 * 150.0; // full thrust at max_speed 150
+    let contact = CELL_RADIUS * 2.0;
+    let Some(mut rig) = BondRig::new(
+        vec![[0.0, 0.0, 0.0], [contact, 0.0, 0.0]],
+        &[[1.0, 1.0, 1.0]; 2],
+        vec![mass; 2],
+    ) else {
+        return;
+    };
+    rig.bond(0, 1, BOND_STIFFNESS, BOND_DAMPING);
+    let a = force / mass;
+    for _ in 0..600 {
+        rig.tick(&[[-a, 0.0, 0.0], [a, 0.0, 0.0]]);
+    }
+    let stretch = rig.dist(0, 1) - rig.contact(0, 1);
+    let hooke = force / BOND_STIFFNESS;
+    assert!(
+        (stretch - hooke).abs() < 0.05 * hooke,
+        "stretch {stretch} vs Hookean {hooke}"
+    );
+    assert!(stretch < 0.05 * contact, "visible gap: stretch {stretch}");
+}
+
+/// The bond targets the current touching distance, so turning an elongated
+/// cell from tip-on to flank-on (contact 15 → 9) must pull its partner in
+/// instead of leaving the 6-unit gap a fixed rest length would.
+#[test]
+fn bond_keeps_contact_while_elongated_cell_rotates() {
+    let Some(mut rig) = BondRig::new(
+        vec![[0.0, 0.0, 0.0], [0.0, CELL_RADIUS * 3.0, 0.0]],
+        &[[2.0, 0.8, 0.8], [1.0, 1.0, 1.0]],
+        vec![0.26; 2],
+    ) else {
+        return;
+    };
+    rig.headings[0] = core::f32::consts::FRAC_PI_2;
+    assert!((rig.contact(0, 1) - CELL_RADIUS * 3.0).abs() < 1e-4);
+    rig.bond(0, 1, BOND_STIFFNESS, BOND_DAMPING);
+    let turn_ticks = 120;
+    for t in 0..360 {
+        let progress = ((t + 1) as f32 / turn_ticks as f32).min(1.0);
+        rig.headings[0] = core::f32::consts::FRAC_PI_2 * (1.0 - progress);
+        rig.tick(&[[0.0; 3]; 2]);
+        let gap = rig.dist(0, 1) - rig.contact(0, 1);
+        assert!(
+            gap < 0.1 * rig.contact(0, 1),
+            "tick {t}: gap {gap} opened during turn"
+        );
+    }
+    assert!((rig.contact(0, 1) - CELL_RADIUS * 1.8).abs() < 1e-3);
+    let gap = rig.dist(0, 1) - rig.contact(0, 1);
+    assert!(gap.abs() < 0.02 * rig.contact(0, 1), "final gap {gap}");
+}
+
+/// Mass splitting keeps the parallel per-bond impulses stable when one light
+/// cell carries every bond slot at maximal stiffness and damping: a hub with
+/// ten partners started at 1.5× the touching distance must stay bounded and
+/// settle into contact.
+#[test]
+fn bond_star_of_light_stiff_cells_settles_into_contact() {
+    let partners = MAX_BONDS_PER_CELL;
+    let contact = CELL_RADIUS * 2.0 * 0.5;
+    let mut positions = vec![[0.0, 0.0, 0.0]];
+    for k in 0..partners {
+        // Fibonacci sphere: well-spread bond directions, like a packed cluster.
+        let y = 1.0 - 2.0 * (k as f32 + 0.5) / partners as f32;
+        let r = (1.0 - y * y).sqrt();
+        let phi = k as f32 * 2.399_963;
+        let d = 1.5 * contact;
+        positions.push([d * r * phi.cos(), d * y, d * r * phi.sin()]);
+    }
+    let n = positions.len();
+    let Some(mut rig) = BondRig::new(positions, &vec![[0.5, 0.5, 0.5]; n], vec![0.05; n]) else {
+        return;
+    };
+    for k in 1..n {
+        rig.bond(0, k, MAX_BOND_STIFFNESS, MAX_BOND_DAMPING);
+    }
+    rig.capture_rest_angles();
+    for t in 0..600 {
+        rig.tick(&vec![[0.0; 3]; n]);
+        for k in 1..n {
+            let d = rig.dist(0, k);
+            assert!(d.is_finite(), "tick {t}: partner {k} diverged");
+            assert!(
+                d < contact * BOND_BREAK_FACTOR,
+                "tick {t}: partner {k} tore away (d={d})"
+            );
+        }
+        let v_max = rig
+            .velocities
+            .iter()
+            .map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt())
+            .fold(0.0_f32, f32::max);
+        assert!(v_max < 1e3, "tick {t}: runaway velocity {v_max}");
+    }
+    for k in 1..n {
+        let gap = rig.dist(0, k) - rig.contact(0, k);
+        assert!(gap < 0.05 * contact, "partner {k} still {gap} from contact");
+    }
 }
 
 /// Sprint 50: step GPU vs CPU `Cell::step` parity. Random cells, jeden step

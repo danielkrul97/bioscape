@@ -44,7 +44,6 @@ fn n_bonds_counts_all_full_slots() {
     for slot in 0..MAX_BONDS_PER_CELL {
         c.bonds[slot] = Some(Bond {
             other_cell_id: slot as u64 + 1,
-            rest_length: 10.0,
             stiffness: BOND_STIFFNESS,
             damping: BOND_DAMPING,
             age_ticks: 0,
@@ -84,7 +83,6 @@ fn cell_state_clamped_to_unit_range() {
     for slot in 0..MAX_BONDS_PER_CELL {
         c.bonds[slot] = Some(Bond {
             other_cell_id: slot as u64 + 1,
-            rest_length: 10.0,
             stiffness: BOND_STIFFNESS,
             damping: BOND_DAMPING,
             age_ticks: 0,
@@ -110,7 +108,6 @@ fn cell_state_bond_bias_drives_altruist() {
     for slot in 0..3 {
         bonded.bonds[slot] = Some(Bond {
             other_cell_id: slot as u64 + 1,
-            rest_length: 10.0,
             stiffness: BOND_STIFFNESS,
             damping: BOND_DAMPING,
             age_ticks: 0,

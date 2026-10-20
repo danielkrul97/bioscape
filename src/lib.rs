@@ -191,22 +191,17 @@ pub const BOND_DAMPING: f32 = 36.0;
 /// Sprint 192: rozsah scaled 60× (z [0, 2] na [0, 120]).
 pub const MIN_BOND_DAMPING: f32 = 0.0;
 pub const MAX_BOND_DAMPING: f32 = 120.0;
-/// Bond se trhá při current_length > rest_length × factor. 3.0 = 200 % strain
-/// před break — víc tolerance kolizním impulse v dense clusterech (Sprint 132+
-/// jemný bump z 2.5 pro stabilnější struktury), naturální oscilace stále uvnitř
-/// safe zone díky damping.
+/// A bond tears once the centre distance exceeds this multiple of the pair's
+/// current touching distance (200 % strain) — slack for collision impulses in
+/// dense clusters (Sprint 132+ bump from 2.5).
 pub const BOND_BREAK_FACTOR: f32 = 3.0;
-/// Násobitel kontaktní vzdálenosti pro rest_length. 1.05 = mírný "buffer"
-/// (kontakt drží trochu volněji než exact touching) → preventivní polštář
-/// proti inicial overlap při formaci.
-pub const BOND_REST_LENGTH_SLACK: f32 = 1.05;
 /// Brain output[9] musí být ≥ tento threshold u OBOU buněk pro vznik bondu.
 /// Mirror MATING_PHEROMONE_THRESHOLD / ATTACK_THRESHOLD semantiku.
 pub const BOND_FORM_THRESHOLD: f32 = 0.0;
 /// Brain output[9] < tento threshold → endpoint signalizuje "pusť mě".
 /// Mutual consent: bond se brainem trhá jen když jsou OBA endpointy pod
 /// thresholdem ve stejném ticku — jedna buňka se sama neodpojí. Jediný solo
-/// únik je fyzický overstretch (dist > rest × BOND_BREAK_FACTOR). Sprint 132+
+/// únik je fyzický overstretch (dist > contact × BOND_BREAK_FACTOR). Sprint 132+
 /// bump z -0.5 na -1.0 — predchozí hodnota chytala náhodný brain noise (tanh
 /// distribuce přes 0 dávala ~17 % per-tick šanci spadnout pod -0.5), takže
 /// clustery se rozpadaly dřív, než selekce stihla "naučit" bonding-positive

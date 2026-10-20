@@ -566,7 +566,6 @@ fn pool_bonded_hidden_pair_averages() {
     cell.cell_id = 1;
     cell.bonds[0] = Some(Bond {
         other_cell_id: 2,
-        rest_length: 5.0,
         stiffness: BOND_STIFFNESS,
         damping: BOND_DAMPING,
         age_ticks: 0,
@@ -604,7 +603,6 @@ fn pool_bonded_hidden_skips_dead_partners() {
     let mut cell = base_cell();
     cell.bonds[0] = Some(Bond {
         other_cell_id: 99,
-        rest_length: 5.0,
         stiffness: BOND_STIFFNESS,
         damping: BOND_DAMPING,
         age_ticks: 0,
@@ -674,7 +672,6 @@ fn pool_bonded_sensors_takes_max_magnitude_from_partner() {
     cell.cell_id = 1;
     cell.bonds[0] = Some(Bond {
         other_cell_id: 2,
-        rest_length: 5.0,
         stiffness: BOND_STIFFNESS,
         damping: BOND_DAMPING,
         age_ticks: 0,
@@ -699,7 +696,6 @@ fn pool_bonded_sensors_ignores_proprio_slots() {
     let mut cell = base_cell();
     cell.bonds[0] = Some(Bond {
         other_cell_id: 7,
-        rest_length: 5.0,
         stiffness: BOND_STIFFNESS,
         damping: BOND_DAMPING,
         age_ticks: 0,
@@ -2516,92 +2512,81 @@ fn adhesion_repels_cross_type_outward() {
     assert!(v[0] > 0.0, "expected push away, got Δv = {:?}", v);
 }
 
+const BOND_TEST_DT: f32 = 1.0 / 60.0;
+
 #[test]
 fn bond_spring_pulls_when_stretched() {
-    // Bond rest 5, current 10 (stretched) → cell i taženo k j.
-    let bond = Bond {
-        other_cell_id: 1,
-        rest_length: 5.0,
-        stiffness: BOND_STIFFNESS,
-        damping: BOND_DAMPING,
-        age_ticks: 0,
-    };
-    let delta = [10.0, 0.0, 0.0];
-    let dt = 1.0 / 60.0;
-    let (v, broken) = bond_velocity_delta(&bond, delta, 10.0, [0.0; 3], [0.0; 3], dt);
-    assert!(!broken);
+    let w = bond_inv_mass(1, 0.26, 1, 0.26);
+    let impulse = bond_impulse(BOND_STIFFNESS, BOND_DAMPING, 2.0, 0.0, w, BOND_TEST_DT);
     assert!(
-        v[0] < 0.0,
-        "stretched bond should pull i toward j, got {:?}",
-        v
+        impulse < 0.0,
+        "stretched bond should pull i toward j, got {impulse}"
     );
 }
 
 #[test]
-fn bond_spring_pushes_when_compressed() {
-    // Bond rest 10, current 5 (compressed) → cell i tlačeno od j.
-    let bond = Bond {
-        other_cell_id: 1,
-        rest_length: 10.0,
-        stiffness: BOND_STIFFNESS,
-        damping: BOND_DAMPING,
-        age_ticks: 0,
-    };
-    let delta = [5.0, 0.0, 0.0];
-    let dt = 1.0 / 60.0;
-    let (v, broken) = bond_velocity_delta(&bond, delta, 5.0, [0.0; 3], [0.0; 3], dt);
-    assert!(!broken);
-    assert!(
-        v[0] > 0.0,
-        "compressed bond should push i away, got {:?}",
-        v
-    );
+fn bond_spring_is_tension_only() {
+    // Overlap (negative stretch) is depenetration's job, not the bond's.
+    let w = bond_inv_mass(1, 0.26, 1, 0.26);
+    let impulse = bond_impulse(BOND_STIFFNESS, BOND_DAMPING, -2.0, 0.0, w, BOND_TEST_DT);
+    assert_eq!(impulse, 0.0);
 }
 
 #[test]
-fn bond_breaks_past_break_factor() {
-    let rest = 5.0;
-    let bond = Bond {
-        other_cell_id: 1,
-        rest_length: rest,
-        stiffness: BOND_STIFFNESS,
-        damping: BOND_DAMPING,
-        age_ticks: 0,
-    };
-    let stretched = rest * BOND_BREAK_FACTOR + 0.1;
-    let (v, broken) = bond_velocity_delta(
-        &bond,
-        [stretched, 0.0, 0.0],
-        stretched,
-        [0.0; 3],
-        [0.0; 3],
-        1.0 / 60.0,
-    );
-    assert!(broken, "bond should break past BOND_BREAK_FACTOR");
-    assert_eq!(v, [0.0; 3]);
+fn bond_spring_uses_genome_stiffness_at_typical_mass() {
+    // A median cell pair (mass 0.26, one bond each) sits well below the
+    // stability ceiling: the impulse is the plain Hookean F·dt.
+    let w = bond_inv_mass(1, 0.26, 1, 0.26);
+    let stretch = 0.5;
+    let impulse = bond_impulse(BOND_STIFFNESS, 0.0, stretch, 0.0, w, BOND_TEST_DT);
+    let hooke = -BOND_STIFFNESS * stretch * BOND_TEST_DT;
+    assert!((impulse - hooke).abs() < 1e-6, "{impulse} vs {hooke}");
 }
 
 #[test]
-fn bond_damping_opposes_closing_velocity() {
-    // Cell i at +x, j at origin, bond at rest. v_i moves toward j (−x).
-    // Damping should *resist* closing → push i back (+x).
-    let bond = Bond {
-        other_cell_id: 1,
-        rest_length: 5.0,
-        stiffness: BOND_STIFFNESS,
-        damping: BOND_DAMPING,
-        age_ticks: 0,
-    };
-    let delta = [5.0, 0.0, 0.0];
-    let v_i = [-1.0, 0.0, 0.0];
-    let v_j = [0.0, 0.0, 0.0];
-    let dt = 1.0 / 60.0;
-    let (dv, _) = bond_velocity_delta(&bond, delta, 5.0, v_i, v_j, dt);
-    assert!(
-        dv[0] > 0.0,
-        "damping should oppose closing motion, got {:?}",
-        dv
-    );
+fn bond_spring_never_closes_more_than_its_stretch_per_tick() {
+    // Lightest bodies with every slot bonded: the stability ceiling caps k so
+    // the relative closure in one tick never exceeds the stretch.
+    for &(bonds, mass) in &[(1u32, 0.01_f32), (10, 0.01), (4, 0.26), (10, 3.0)] {
+        let w = bond_inv_mass(bonds, mass, bonds, mass);
+        let stretch = 3.0;
+        let impulse = bond_impulse(MAX_BOND_STIFFNESS, 0.0, stretch, 0.0, w, BOND_TEST_DT);
+        let closure = -impulse * w * BOND_TEST_DT;
+        assert!(closure > 0.0);
+        assert!(
+            closure <= stretch * (1.0 + 1e-5),
+            "bonds={bonds} mass={mass}: closure {closure} > stretch {stretch}"
+        );
+    }
+}
+
+#[test]
+fn bond_damping_never_reverses_relative_velocity() {
+    for &(damping, mass) in &[
+        (MAX_BOND_DAMPING, 0.01_f32),
+        (BOND_DAMPING, 0.26),
+        (1.0, 5.0),
+    ] {
+        let w = bond_inv_mass(1, mass, 1, mass);
+        let v_rel_n = 50.0; // separating
+        let impulse = bond_impulse(0.0, damping, 0.0, v_rel_n, w, BOND_TEST_DT);
+        let dv_rel = impulse * w;
+        assert!(dv_rel < 0.0, "damping must oppose separation");
+        assert!(
+            dv_rel >= -v_rel_n,
+            "damping={damping} mass={mass}: Δv_rel {dv_rel} overshoots {v_rel_n}"
+        );
+    }
+}
+
+#[test]
+fn bond_inv_mass_splits_mass_across_bonds() {
+    let single = bond_inv_mass(1, 0.5, 1, 0.5);
+    assert!((single - 4.0).abs() < 1e-6);
+    // Three bonds on i → i's share of each bond is a third of its mass.
+    assert!((bond_inv_mass(3, 0.5, 1, 0.5) - 8.0).abs() < 1e-6);
+    // An empty count (asymmetric test fixtures) still counts the bond itself.
+    assert_eq!(bond_inv_mass(0, 0.5, 0, 0.5), single);
 }
 
 #[test]
@@ -2631,14 +2616,12 @@ fn n_bonds_counts_only_populated_slots() {
     assert_eq!(cell.n_bonds(), 0);
     cell.bonds[0] = Some(Bond {
         other_cell_id: 99,
-        rest_length: 5.0,
         age_ticks: 0,
         stiffness: BOND_STIFFNESS,
         damping: 0.6,
     });
     cell.bonds[3] = Some(Bond {
         other_cell_id: 100,
-        rest_length: 5.0,
         age_ticks: 0,
         stiffness: BOND_STIFFNESS,
         damping: 0.6,
@@ -2655,7 +2638,6 @@ fn pick_cluster_parent_prefers_bonded_matching_adhesion() {
     b.genome.adhesion_type = 5;
     a.bonds[0] = Some(Bond {
         other_cell_id: 99,
-        rest_length: 5.0,
         stiffness: BOND_STIFFNESS,
         damping: 0.6,
         age_ticks: 0,
@@ -2675,7 +2657,6 @@ fn pick_cluster_parent_falls_back_to_any_bonded() {
     b.genome.adhesion_type = 5;
     b.bonds[0] = Some(Bond {
         other_cell_id: 99,
-        rest_length: 5.0,
         stiffness: BOND_STIFFNESS,
         damping: 0.6,
         age_ticks: 0,
@@ -2705,7 +2686,6 @@ fn mating_child_spawns_near_bonded_parent() {
     b.genome.adhesion_type = 3;
     a.bonds[0] = Some(Bond {
         other_cell_id: 99,
-        rest_length: 5.0,
         stiffness: BOND_STIFFNESS,
         damping: 0.6,
         age_ticks: 0,

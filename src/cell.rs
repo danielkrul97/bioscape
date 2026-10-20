@@ -10,15 +10,14 @@ use crate::*;
 /// Stiffness and damping freeze at formation (the pair-mean of both genomes)
 /// — later mutations in those genes affect only future bonds, making
 /// existing bonds stable contracts rather than per-tick re-evaluations.
+/// There is no stored length: the spring targets the pair's current touching
+/// distance (see `contact_distance`), so bonded cells stay in contact.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Bond {
     /// Stable identifier of the partner (`Cell.cell_id`). Resolved to an
     /// index each tick via `FxHashMap<u64, usize>`; if the partner died,
     /// the bond is dangling and the pruning pass drops it.
     pub other_cell_id: u64,
-    /// Spring rest length in world units. Set at formation to
-    /// `current_distance × BOND_REST_LENGTH_SLACK`.
-    pub rest_length: f32,
     pub stiffness: f32,
     pub damping: f32,
     /// Ticks since formation. Diagnostic only — no physics impact.

@@ -339,8 +339,8 @@ fn metadata_sections(ui: &mut egui::Ui, cell: &Cell) {
         }
         for (i, b) in active {
             ui.label(format!(
-                "  bond[{}]  → cell {}   rest {:.2}   k={:.2}  d={:.2}   age {}t",
-                i, b.other_cell_id, b.rest_length, b.stiffness, b.damping, b.age_ticks
+                "  bond[{}]  → cell {}   k={:.2}  d={:.2}   age {}t",
+                i, b.other_cell_id, b.stiffness, b.damping, b.age_ticks
             ));
         }
     });

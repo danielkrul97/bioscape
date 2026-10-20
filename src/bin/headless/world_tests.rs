@@ -1023,7 +1023,6 @@ fn manually_attached_dangling_bond_breaks_when_target_dies() {
     a.energy = 200.0;
     a.bonds[0] = Some(bioscape::Bond {
         other_cell_id: 999,
-        rest_length: 10.0,
         stiffness: 1.0,
         damping: 0.1,
         age_ticks: 0,
@@ -1036,6 +1035,53 @@ fn manually_attached_dangling_bond_breaks_when_target_dies() {
         .iter()
         .any(|b| b.map(|bd| bd.other_cell_id == 999).unwrap_or(false));
     assert!(!still_dangling);
+}
+
+#[test]
+fn bond_tears_only_past_break_factor_of_touching_distance() {
+    let mut world = small_world(211, 0, 30);
+    let mut rng = StdRng::seed_from_u64(211);
+    // One tick moves a cell by at most ~3 units; contact is ~10, so 2× and 4×
+    // stay clearly on either side of the 3× tear distance.
+    for (k, &(y, factor)) in [(-200.0_f32, 2.0_f32), (200.0, 4.0)].iter().enumerate() {
+        let id = 2 * k as u64;
+        let mut a = bioscape::Cell::random(&mut rng, WORLD_HALF, id, 0, id);
+        let mut b = bioscape::Cell::random(&mut rng, WORLD_HALF, id, 0, id + 1);
+        let contact = bioscape::contact_distance(
+            [1.0, 0.0, 0.0],
+            a.heading,
+            &a.phenotype,
+            b.heading,
+            &b.phenotype,
+        );
+        a.position = [0.0, y, 0.0];
+        b.position = [factor * contact, y, 0.0];
+        for (c, other) in [(&mut a, id + 1), (&mut b, id)] {
+            c.energy = 200.0;
+            c.bonds[0] = Some(bioscape::Bond {
+                other_cell_id: other,
+                stiffness: bioscape::BOND_STIFFNESS,
+                damping: bioscape::BOND_DAMPING,
+                age_ticks: 0,
+            });
+        }
+        world.cells.push(a);
+        world.cells.push(b);
+    }
+    world.next_cell_id = 4;
+    world.tick(&mut rng);
+    let n_bonds = |id: u64| {
+        world
+            .cells
+            .iter()
+            .find(|c| c.cell_id == id)
+            .map(|c| c.n_bonds())
+            .expect("cell alive")
+    };
+    assert_eq!(n_bonds(0), 1, "bond at 2× the touching distance must hold");
+    assert_eq!(n_bonds(1), 1);
+    assert_eq!(n_bonds(2), 0, "bond at 4× the touching distance must tear");
+    assert_eq!(n_bonds(3), 0);
 }
 
 // ============================================================================

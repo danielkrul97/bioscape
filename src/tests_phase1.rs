@@ -420,14 +420,12 @@ fn pick_cluster_parent_match_a_beats_match_b() {
     let mut b = base_cell();
     a.bonds[0] = Some(Bond {
         other_cell_id: 1,
-        rest_length: 10.0,
         stiffness: BOND_STIFFNESS,
         damping: BOND_DAMPING,
         age_ticks: 0,
     });
     b.bonds[0] = Some(Bond {
         other_cell_id: 2,
-        rest_length: 10.0,
         stiffness: BOND_STIFFNESS,
         damping: BOND_DAMPING,
         age_ticks: 0,
@@ -445,7 +443,6 @@ fn pick_cluster_parent_b_match_when_a_unbonded() {
     let mut b = base_cell();
     b.bonds[0] = Some(Bond {
         other_cell_id: 99,
-        rest_length: 10.0,
         stiffness: BOND_STIFFNESS,
         damping: BOND_DAMPING,
         age_ticks: 0,
@@ -509,14 +506,12 @@ fn make_mating_child_starts_without_bonds() {
     let mut b = base_cell();
     a.bonds[0] = Some(Bond {
         other_cell_id: 99,
-        rest_length: 10.0,
         stiffness: BOND_STIFFNESS,
         damping: BOND_DAMPING,
         age_ticks: 100,
     });
     b.bonds[0] = Some(Bond {
         other_cell_id: 88,
-        rest_length: 10.0,
         stiffness: BOND_STIFFNESS,
         damping: BOND_DAMPING,
         age_ticks: 100,
@@ -549,38 +544,10 @@ fn adhesion_velocity_delta_falloff_strongest_near_contact() {
 }
 
 #[test]
-fn bond_velocity_delta_breaks_at_zero_dist() {
-    let bond = Bond {
-        other_cell_id: 1,
-        rest_length: 10.0,
-        stiffness: BOND_STIFFNESS,
-        damping: BOND_DAMPING,
-        age_ticks: 0,
-    };
-    let (delta, broken) = bond_velocity_delta(&bond, [0.0; 3], 0.0, [0.0; 3], [0.0; 3], 1.0 / 60.0);
-    assert!(broken);
-    assert_eq!(delta, [0.0; 3]);
-}
-
-#[test]
-fn bond_velocity_delta_zero_force_at_rest_with_zero_velocities() {
-    let bond = Bond {
-        other_cell_id: 1,
-        rest_length: 10.0,
-        stiffness: BOND_STIFFNESS,
-        damping: BOND_DAMPING,
-        age_ticks: 0,
-    };
-    let (delta, broken) = bond_velocity_delta(
-        &bond,
-        [10.0, 0.0, 0.0],
-        10.0,
-        [0.0; 3],
-        [0.0; 3],
-        1.0 / 60.0,
-    );
-    assert!(!broken);
-    assert!(delta[0].abs() < 1e-6);
+fn bond_impulse_zero_at_contact_without_motion() {
+    let w = bond_inv_mass(1, 1.0, 1, 1.0);
+    let impulse = bond_impulse(BOND_STIFFNESS, BOND_DAMPING, 0.0, 0.0, w, 1.0 / 60.0);
+    assert_eq!(impulse, 0.0);
 }
 
 // ─── food.rs ────────────────────────────────────────────────────────────────
@@ -1074,7 +1041,6 @@ fn pool_bonded_sensors_partner_with_smaller_signal_does_not_replace() {
     let mut cell = base_cell();
     cell.bonds[0] = Some(Bond {
         other_cell_id: 99,
-        rest_length: 10.0,
         stiffness: BOND_STIFFNESS,
         damping: BOND_DAMPING,
         age_ticks: 0,

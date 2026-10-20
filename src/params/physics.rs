@@ -143,17 +143,15 @@ pub const SA_V_UPTAKE_MAX: f32 = 1.0;
 pub const ENERGY_STORAGE_DENSITY: f32 = 30.0;
 pub const ENERGY_STORAGE_FLOOR: f32 = 600.0;
 
-/// Stability ceiling on `dt / mass` for the Hookean bond spring + damper in
-/// `collision.wgsl`. Semi-implicit Euler stays stable only while
-/// `k·dt·(dt/m)` and `c·(dt/m)` stay bounded; with `k_max = MAX_BOND_STIFFNESS`
-/// (960), `c_max = MAX_BOND_DAMPING` (120) and `dt = 1/60` the damping term is
-/// the binding constraint at `dt/m < 0.0125`. 0.008 keeps it non-oscillatory
-/// (damping factor 0.96, spring factor 0.13). Clamping the ratio caps the bond
-/// impulse only — `Phenotype::mass()` for motor/brownian keeps its full range.
-/// Without it S202's division by the 0.01 mass floor let small/stiff cells blow
-/// past the integrator stability limit: springs exploded, cells crossed
-/// `rest × BOND_BREAK_FACTOR`, and the bonds were pruned.
-pub const DT_OVER_M_BOND_MAX: f32 = 0.008;
+/// Ceiling on `dt / mass` for the bond-bending impulse, the regime its
+/// stiffness was tuned in. The bond spring/damper must not use it: at typical
+/// masses (~0.26) it made bonds ~8× softer than their genome stiffness.
+pub const DT_OVER_M_BEND_MAX: f32 = 0.008;
+
+/// Ceiling on `k·dt²·w` per bond (`w = n_i/m_i + n_j/m_j`, n = bond count).
+/// At 1.0 a cell's bonds can together close at most the whole stretch in one
+/// tick, so the explicit spring never overshoots; stiffer genomes are capped.
+pub const BOND_SPRING_STABILITY_LIMIT: f32 = 1.0;
 
 /// Sprint 202 — bulk-flow advection of diffusion fields (smell, pheromone,
 /// vibration, thermal perturbation). Curl-noise vector field generated at
