@@ -504,7 +504,10 @@ impl Genome {
             max_speed: rng.random_range(30.0..90.0),
             color_hue: rng.random_range(0.0..HUE_RANGE),
             vision_radius: rng.random_range(20.0..80.0),
-            turn_rate: rng.random_range(1.0..5.0),
+            // The motor applies turn_signal × turn_rate / mass as angular
+            // acceleration against a 1/s drag; with 1–5 the steady yaw rate of a
+            // random brain (3–4 rad/s) kept cells circling in place until they starved.
+            turn_rate: rng.random_range(0.1..1.0),
             body_length: body_size,
             body_width: body_size,
             body_height: body_size,
