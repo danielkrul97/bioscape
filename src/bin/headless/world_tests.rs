@@ -1026,6 +1026,7 @@ fn manually_attached_dangling_bond_breaks_when_target_dies() {
         stiffness: 1.0,
         damping: 0.1,
         age_ticks: 0,
+        apart_ticks: 0,
     });
     world.cells.push(a);
     world.next_cell_id = 1;
@@ -1063,6 +1064,7 @@ fn bond_tears_only_past_break_factor_of_touching_distance() {
                 stiffness: bioscape::BOND_STIFFNESS,
                 damping: bioscape::BOND_DAMPING,
                 age_ticks: 0,
+                apart_ticks: 0,
             });
         }
         world.cells.push(a);

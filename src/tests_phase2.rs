@@ -47,6 +47,7 @@ fn n_bonds_counts_all_full_slots() {
             stiffness: BOND_STIFFNESS,
             damping: BOND_DAMPING,
             age_ticks: 0,
+            apart_ticks: 0,
         });
     }
     assert_eq!(c.n_bonds() as usize, MAX_BONDS_PER_CELL);
@@ -86,6 +87,7 @@ fn cell_state_clamped_to_unit_range() {
             stiffness: BOND_STIFFNESS,
             damping: BOND_DAMPING,
             age_ticks: 0,
+            apart_ticks: 0,
         });
     }
     let cfg = no_drag_physics(0.0, 0.0);
@@ -111,6 +113,7 @@ fn cell_state_bond_bias_drives_altruist() {
             stiffness: BOND_STIFFNESS,
             damping: BOND_DAMPING,
             age_ticks: 0,
+            apart_ticks: 0,
         });
     }
     for _ in 0..120 {

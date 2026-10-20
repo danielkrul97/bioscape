@@ -279,6 +279,22 @@ pub fn adhesion_velocity_delta(
     [mag * nx, mag * ny, mag * nz]
 }
 
+/// Per-tick junction bookkeeping for a bond whose endpoints sit `dist` apart
+/// with touching distance `contact`: `None` once it tears (overstretch, or held
+/// apart beyond `BOND_DETACH_GAP` for over `BOND_DETACH_TICKS`), otherwise the
+/// updated count of consecutive ticks spent apart.
+pub fn bond_apart_ticks(dist: f32, contact: f32, apart_ticks: u16) -> Option<u16> {
+    if dist <= f32::EPSILON || dist > contact * BOND_BREAK_FACTOR {
+        return None;
+    }
+    let apart = if dist > contact * BOND_DETACH_GAP {
+        apart_ticks.saturating_add(1)
+    } else {
+        0
+    };
+    (apart <= BOND_DETACH_TICKS).then_some(apart)
+}
+
 /// Mass-split inverse mass of a bonded pair: each endpoint's mass is shared
 /// among its bonds, so the parallel per-bond impulses of one cell can't
 /// jointly overshoot. Mirrors `collision.wgsl`.

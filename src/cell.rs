@@ -22,6 +22,8 @@ pub struct Bond {
     pub damping: f32,
     /// Ticks since formation. Diagnostic only — no physics impact.
     pub age_ticks: u32,
+    /// Consecutive ticks the pair has spent beyond `BOND_DETACH_GAP`.
+    pub apart_ticks: u16,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

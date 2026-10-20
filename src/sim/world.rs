@@ -3163,7 +3163,8 @@ impl World {
         //  2. mutual-consent break: OBA endpointy musí emitnout
         //     output[9] < BREAK_THRESHOLD ve stejném ticku → drop. Jedna buňka
         //     se sama neodpojí; jediný unilaterální únik je fyzický overstretch.
-        //  3. distance > contact × BREAK_FACTOR → drop (overstretch).
+        //  3. distance > contact × BREAK_FACTOR → drop (overstretch), or held
+        //     beyond contact × DETACH_GAP for > DETACH_TICKS → drop (detached).
         //  4. jinak inkrement age + accumulate per-cell bond count pro maintenance.
         // Phase 3 / 4 bond lookups need this map (Phase 1 binds its own
         // shorter-lived copy inside the CPU branch above).
@@ -3201,24 +3202,27 @@ impl World {
                 let pos_j = positions_snapshot[j_idx];
                 let d_vec = crate::min_image_delta(pos_j, pos_i, WORLD_HALF);
                 let d = (d_vec[0] * d_vec[0] + d_vec[1] * d_vec[1] + d_vec[2] * d_vec[2]).sqrt();
-                let overstretched = d <= f32::EPSILON || {
-                    let contact = crate::contact_distance(
+                let contact = if d > f32::EPSILON {
+                    crate::contact_distance(
                         [d_vec[0] / d, d_vec[1] / d, d_vec[2] / d],
                         self.cells[i].heading,
                         &self.cells[i].phenotype,
                         self.cells[j_idx].heading,
                         &self.cells[j_idx].phenotype,
-                    );
-                    d > contact * crate::BOND_BREAK_FACTOR
+                    )
+                } else {
+                    0.0
                 };
-                if overstretched {
+                let Some(apart_ticks) = crate::bond_apart_ticks(d, contact, bond.apart_ticks)
+                else {
                     self.cells[i].bonds[slot] = None;
                     Self::clear_bond_rest_cos_slot(&mut self.cells[i], slot);
                     bonds_broken_this_tick += 1;
                     continue;
-                }
+                };
                 if let Some(b) = self.cells[i].bonds[slot].as_mut() {
                     b.age_ticks = b.age_ticks.saturating_add(1);
+                    b.apart_ticks = apart_ticks;
                 }
                 bond_count += 1;
             }
@@ -3353,12 +3357,14 @@ impl World {
                 stiffness,
                 damping,
                 age_ticks: 0,
+                apart_ticks: 0,
             });
             self.cells[i_b].bonds[sb] = Some(Bond {
                 other_cell_id: id_a,
                 stiffness,
                 damping,
                 age_ticks: 0,
+                apart_ticks: 0,
             });
             // Sprint 202: record rest cosines between the new bond and any
             // existing bonds on each endpoint, for the angle-spring bend
@@ -4370,12 +4376,14 @@ impl World {
             stiffness,
             damping,
             age_ticks: 0,
+            apart_ticks: 0,
         });
         self.cells[child_idx].bonds[cs] = Some(Bond {
             other_cell_id: parent_id,
             stiffness,
             damping,
             age_ticks: 0,
+            apart_ticks: 0,
         });
         // Bend rest-cos for the parent's new bond vs its existing bonds (the
         // daughter has only this one bond → no pairs on its side). Without this
@@ -4989,6 +4997,7 @@ mod birth_bond_tests {
                 stiffness: crate::BOND_STIFFNESS,
                 damping: crate::BOND_DAMPING,
                 age_ticks: 0,
+                apart_ticks: 0,
             });
         }
         let mut child = base_cell();

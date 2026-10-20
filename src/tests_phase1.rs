@@ -423,12 +423,14 @@ fn pick_cluster_parent_match_a_beats_match_b() {
         stiffness: BOND_STIFFNESS,
         damping: BOND_DAMPING,
         age_ticks: 0,
+        apart_ticks: 0,
     });
     b.bonds[0] = Some(Bond {
         other_cell_id: 2,
         stiffness: BOND_STIFFNESS,
         damping: BOND_DAMPING,
         age_ticks: 0,
+        apart_ticks: 0,
     });
     a.genome.adhesion_type = 1;
     b.genome.adhesion_type = 1;
@@ -446,6 +448,7 @@ fn pick_cluster_parent_b_match_when_a_unbonded() {
         stiffness: BOND_STIFFNESS,
         damping: BOND_DAMPING,
         age_ticks: 0,
+        apart_ticks: 0,
     });
     b.genome.adhesion_type = 3;
     let picked = pick_cluster_parent(&a, &b, 3).unwrap();
@@ -509,12 +512,14 @@ fn make_mating_child_starts_without_bonds() {
         stiffness: BOND_STIFFNESS,
         damping: BOND_DAMPING,
         age_ticks: 100,
+        apart_ticks: 0,
     });
     b.bonds[0] = Some(Bond {
         other_cell_id: 88,
         stiffness: BOND_STIFFNESS,
         damping: BOND_DAMPING,
         age_ticks: 100,
+        apart_ticks: 0,
     });
     let mut rng = StdRng::seed_from_u64(3);
     let child = make_mating_child(&a, &b, &mut rng, 0);
@@ -1044,6 +1049,7 @@ fn pool_bonded_sensors_partner_with_smaller_signal_does_not_replace() {
         stiffness: BOND_STIFFNESS,
         damping: BOND_DAMPING,
         age_ticks: 0,
+        apart_ticks: 0,
     });
     let mut own = [0.0_f32; BRAIN_INPUTS];
     own[0] = 0.8;

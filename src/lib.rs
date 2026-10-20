@@ -191,10 +191,15 @@ pub const BOND_DAMPING: f32 = 36.0;
 /// Sprint 192: rozsah scaled 60× (z [0, 2] na [0, 120]).
 pub const MIN_BOND_DAMPING: f32 = 0.0;
 pub const MAX_BOND_DAMPING: f32 = 120.0;
-/// A bond tears once the centre distance exceeds this multiple of the pair's
-/// current touching distance (200 % strain) — slack for collision impulses in
-/// dense clusters (Sprint 132+ bump from 2.5).
+/// A bond tears at once when the centre distance exceeds this multiple of the
+/// pair's current touching distance (200 % strain) — slack for collision
+/// impulses in dense clusters (Sprint 132+ bump from 2.5).
 pub const BOND_BREAK_FACTOR: f32 = 3.0;
+/// A junction needs membrane contact: a pair held beyond this multiple of its
+/// touching distance for over `BOND_DETACH_TICKS` (typically a cell that slid
+/// in between) lets go. The grace absorbs collision kicks.
+pub const BOND_DETACH_GAP: f32 = 1.3;
+pub const BOND_DETACH_TICKS: u16 = 30;
 /// Brain output[9] musí být ≥ tento threshold u OBOU buněk pro vznik bondu.
 /// Mirror MATING_PHEROMONE_THRESHOLD / ATTACK_THRESHOLD semantiku.
 pub const BOND_FORM_THRESHOLD: f32 = 0.0;

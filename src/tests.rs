@@ -569,6 +569,7 @@ fn pool_bonded_hidden_pair_averages() {
         stiffness: BOND_STIFFNESS,
         damping: BOND_DAMPING,
         age_ticks: 0,
+        apart_ticks: 0,
     });
     for k in 0..BRAIN_HIDDEN {
         cell.last_hidden[k] = 1.0;
@@ -606,6 +607,7 @@ fn pool_bonded_hidden_skips_dead_partners() {
         stiffness: BOND_STIFFNESS,
         damping: BOND_DAMPING,
         age_ticks: 0,
+        apart_ticks: 0,
     });
     for k in 0..BRAIN_HIDDEN {
         cell.last_hidden[k] = 5.0;
@@ -675,6 +677,7 @@ fn pool_bonded_sensors_takes_max_magnitude_from_partner() {
         stiffness: BOND_STIFFNESS,
         damping: BOND_DAMPING,
         age_ticks: 0,
+        apart_ticks: 0,
     });
     let mut own = [0.0; BRAIN_INPUTS];
     own[0] = 0.2;
@@ -699,6 +702,7 @@ fn pool_bonded_sensors_ignores_proprio_slots() {
         stiffness: BOND_STIFFNESS,
         damping: BOND_DAMPING,
         age_ticks: 0,
+        apart_ticks: 0,
     });
     let mut own = [0.0; BRAIN_INPUTS];
     own[4] = 0.1; // proprio
@@ -2580,6 +2584,37 @@ fn bond_damping_never_reverses_relative_velocity() {
 }
 
 #[test]
+fn bond_tears_at_once_past_break_factor() {
+    let contact = 10.0;
+    assert_eq!(
+        bond_apart_ticks(contact * BOND_BREAK_FACTOR * 0.99, contact, 0),
+        Some(1)
+    );
+    assert_eq!(
+        bond_apart_ticks(contact * BOND_BREAK_FACTOR * 1.01, contact, 0),
+        None
+    );
+    assert_eq!(bond_apart_ticks(0.0, contact, 0), None);
+}
+
+#[test]
+fn bond_detaches_only_after_sustained_separation() {
+    let contact = 10.0;
+    let apart = contact * (BOND_DETACH_GAP + 0.2);
+    let mut ticks = 0;
+    for _ in 0..BOND_DETACH_TICKS {
+        ticks = bond_apart_ticks(apart, contact, ticks).expect("grace period");
+    }
+    // A single touch resets the grace: a collision kick never accumulates.
+    assert_eq!(bond_apart_ticks(contact * 1.05, contact, ticks), Some(0));
+    assert_eq!(
+        bond_apart_ticks(apart, contact, ticks),
+        None,
+        "held apart past the grace"
+    );
+}
+
+#[test]
 fn bond_inv_mass_splits_mass_across_bonds() {
     let single = bond_inv_mass(1, 0.5, 1, 0.5);
     assert!((single - 4.0).abs() < 1e-6);
@@ -2617,12 +2652,14 @@ fn n_bonds_counts_only_populated_slots() {
     cell.bonds[0] = Some(Bond {
         other_cell_id: 99,
         age_ticks: 0,
+        apart_ticks: 0,
         stiffness: BOND_STIFFNESS,
         damping: 0.6,
     });
     cell.bonds[3] = Some(Bond {
         other_cell_id: 100,
         age_ticks: 0,
+        apart_ticks: 0,
         stiffness: BOND_STIFFNESS,
         damping: 0.6,
     });
@@ -2641,6 +2678,7 @@ fn pick_cluster_parent_prefers_bonded_matching_adhesion() {
         stiffness: BOND_STIFFNESS,
         damping: 0.6,
         age_ticks: 0,
+        apart_ticks: 0,
     });
     // Child adhesion=3 → match s parent_a, který má bond.
     let pick = pick_cluster_parent(&a, &b, 3);
@@ -2660,6 +2698,7 @@ fn pick_cluster_parent_falls_back_to_any_bonded() {
         stiffness: BOND_STIFFNESS,
         damping: 0.6,
         age_ticks: 0,
+        apart_ticks: 0,
     });
     // Child adhesion=7 — match neither — ale b má bondy → fallback.
     let pick = pick_cluster_parent(&a, &b, 7);
@@ -2689,6 +2728,7 @@ fn mating_child_spawns_near_bonded_parent() {
         stiffness: BOND_STIFFNESS,
         damping: 0.6,
         age_ticks: 0,
+        apart_ticks: 0,
     });
     // Force child adhesion=3 by making both parents have type 3 →
     // crossover deterministic na typu (pre-mutation), mutation sice může
