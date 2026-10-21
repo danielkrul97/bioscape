@@ -122,6 +122,7 @@ pub fn run() {
         // Darkfield background; must match the DistanceFog color in `setup`
         // so fogged cells dissolve into it without an edge.
         .insert_resource(ClearColor(Color::srgb(0.02, 0.031, 0.059)))
+        .init_resource::<VisualTheme>()
         .init_resource::<BridgePool>()
         .init_resource::<FoodPool>()
         .init_resource::<LysisPool>()
@@ -177,7 +178,7 @@ pub fn run() {
                 .run_if(sim_view_stale),
         )
         // Ambient motion runs every frame regardless of sim progress.
-        .add_systems(Update, animate_lysis)
+        .add_systems(Update, (animate_lysis, apply_theme))
         .add_systems(
             Update,
             (

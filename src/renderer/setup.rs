@@ -3,7 +3,6 @@ use bevy::image::Image;
 use bevy::pbr::DistanceFog;
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
-use bevy::render::view::Tonemapping;
 use bioscape::{
     Cell, EventCalendar, ShockScheduleConfig, WorldMap, CELL_RADIUS, INITIAL_CELLS, WORLD_HALF,
     WORLD_MAP_BASE_RES, WORLD_MAP_BASE_RES_Z, WORLD_MAP_RES, WORLD_MAP_RES_Z, WORLD_MAP_SEED,
@@ -24,6 +23,7 @@ use super::resources::{
 use super::sim_config::{SimConfig, CONFIG_FILENAME};
 use super::visual::meshes::bristle_mesh;
 use super::visual::tag::{VisualTag, KIND_FLOOR};
+use super::visual::theme::VisualTheme;
 use super::visual::{spawn_cell_visual, spawn_snow, CellVisualAssets};
 use super::world_map::world_map_image;
 
@@ -147,16 +147,20 @@ pub(super) fn setup(
     // The resource drives the transform every frame, so it must carry the
     // same initial view as the camera entity.
     commands.insert_resource(initial_orbit);
+    // `apply_theme` re-applies this on the first frame; the literals below
+    // only keep the camera consistent until then.
+    let theme = VisualTheme::from_config_and_env(config.theme.as_deref());
+    commands.insert_resource(theme);
     commands.spawn((
         Camera3d::default(),
         Hdr,
-        Tonemapping::TonyMcMapface,
+        theme.tonemapping(),
         Bloom {
-            intensity: 0.08,
+            intensity: theme.bloom_intensity(),
             ..Bloom::NATURAL
         },
         DistanceFog {
-            color: Color::srgb(0.02, 0.031, 0.059),
+            color: theme.background(),
             falloff: fog_falloff_for_distance(initial_orbit.distance()),
             ..default()
         },
@@ -211,7 +215,7 @@ pub(super) fn setup(
     // feeds the shader as `base_color_texture`; the shader tints it and adds
     // slow caustics.
     let overlay_image_handle = images.add(world_map_image(&world_map));
-    let bio = create_bio_materials(&mut bio_materials, overlay_image_handle);
+    let bio = create_bio_materials(&mut bio_materials, overlay_image_handle, theme);
     // Three worlds wide so the plane's own rim stays hidden behind the fog;
     // the shader fades richness past the world edge. The texture must still
     // map 1:1 onto the world, hence the UV scale on the plane.

@@ -49,6 +49,10 @@ pub(super) struct SimConfig {
     /// `"easy"`, `"medium"`, `"hard"`, or `None`/omitted for no maze.
     #[serde(default)]
     pub maze: Option<String>,
+    /// `"dark"` (darkfield, default) or `"light"` (brightfield). The
+    /// right-click menu switches at runtime; `BIOSCAPE_THEME` overrides.
+    #[serde(default)]
+    pub theme: Option<String>,
 }
 
 fn default_seed() -> u64 {
@@ -65,6 +69,7 @@ impl Default for SimConfig {
             max_population: None,
             initial_izhikevich_frac: 0.0,
             maze: None,
+            theme: None,
         }
     }
 }

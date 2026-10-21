@@ -302,6 +302,22 @@ fn shader_cell_radius_matches_sim_constant() {
 }
 
 #[test]
+fn shader_reads_theme_from_material_emissive() {
+    assert!(BIO_SHADER_SRC.contains("pbr_input.material.emissive.r"));
+}
+
+#[test]
+fn god_menu_offers_both_themes_with_unique_labels() {
+    let actions = super::godmode::GodAction::all();
+    let themes: Vec<_> = actions.iter().filter_map(|a| a.theme()).collect();
+    assert_eq!(themes, vec![VisualTheme::Dark, VisualTheme::Light]);
+    let mut labels: Vec<&str> = actions.iter().map(|a| a.label()).collect();
+    labels.sort_unstable();
+    labels.dedup();
+    assert_eq!(labels.len(), actions.len());
+}
+
+#[test]
 fn shader_world_half_matches_sim_constant() {
     let x: f32 = shader_const("WORLD_HALF_X").unwrap().parse().unwrap();
     let y: f32 = shader_const("WORLD_HALF_Y").unwrap().parse().unwrap();

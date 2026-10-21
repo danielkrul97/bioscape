@@ -8,6 +8,7 @@ use bevy::shader::ShaderRef;
 use bioscape::Phenotype;
 
 use super::config::BIO_SHADER_PATH;
+use super::visual::theme::{theme_emissive, VisualTheme};
 
 /// Empty extension: every per-instance input reaches the shader through
 /// `MeshTag`, so no custom uniforms (which would also hit the Bevy
@@ -28,6 +29,8 @@ pub(super) type BioMaterial = ExtendedMaterial<StandardMaterial, BioMaterialExt>
 
 /// The three material variants the sim scene needs. The shader decides the
 /// look from the tag; these only differ in blend state and the floor texture.
+/// They stay "lit" only because Bevy skips the emissive channel (our theme
+/// flag) for unlit materials; the shader never calls the PBR lighting.
 #[derive(Resource, Clone)]
 pub(super) struct BioMaterials {
     /// Membranes, bristles, bridges, food, snow, lysis ghosts.
@@ -41,14 +44,17 @@ pub(super) struct BioMaterials {
 pub(super) fn create_bio_materials(
     assets: &mut Assets<BioMaterial>,
     richness: Handle<Image>,
+    theme: VisualTheme,
 ) -> BioMaterials {
+    let emissive = theme_emissive(theme.shader_flag());
     let blend = assets.add(BioMaterial {
         base: StandardMaterial {
             base_color: Color::WHITE,
+            emissive,
             alpha_mode: AlphaMode::Blend,
             double_sided: true,
             cull_mode: None,
-            unlit: true,
+            unlit: false,
             ..default()
         },
         extension: BioMaterialExt {},
@@ -56,9 +62,10 @@ pub(super) fn create_bio_materials(
     let opaque = assets.add(BioMaterial {
         base: StandardMaterial {
             base_color: Color::WHITE,
+            emissive,
             alpha_mode: AlphaMode::Opaque,
             cull_mode: Some(Face::Back),
-            unlit: true,
+            unlit: false,
             ..default()
         },
         extension: BioMaterialExt {},
@@ -66,10 +73,11 @@ pub(super) fn create_bio_materials(
     let floor = assets.add(BioMaterial {
         base: StandardMaterial {
             base_color: Color::WHITE,
+            emissive,
             base_color_texture: Some(richness),
             alpha_mode: AlphaMode::Opaque,
             cull_mode: None,
-            unlit: true,
+            unlit: false,
             ..default()
         },
         extension: BioMaterialExt {},

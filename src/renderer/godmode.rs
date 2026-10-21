@@ -9,6 +9,7 @@ use bioscape::{Cell, CoopFood, Food, FoodKind, ShockEvent, ShockKind, WORLD_HALF
 use rand::Rng;
 
 use super::resources::{SimRng, SimWorld, WorldExtent};
+use super::visual::theme::VisualTheme;
 
 /// Click-vs-drag threshold in pixels. Below this, RMB release opens the menu;
 /// above it, the user is dragging the camera.
@@ -28,10 +29,12 @@ pub(super) enum GodAction {
     CoopFood,
     PheromoneBurst,
     HazardPulse,
+    DarkMode,
+    LightMode,
 }
 
 impl GodAction {
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             GodAction::BigFood => "Velky chunk jidla (50)",
             GodAction::FoodCluster => "Maly food cluster (8)",
@@ -40,10 +43,12 @@ impl GodAction {
             GodAction::CoopFood => "Coop food node",
             GodAction::PheromoneBurst => "Pheromone burst",
             GodAction::HazardPulse => "Lokalni hazard pulse",
+            GodAction::DarkMode => "Dark mode (temne pole)",
+            GodAction::LightMode => "Light mode (svetle pole)",
         }
     }
 
-    fn all() -> [GodAction; 7] {
+    pub(super) fn all() -> [GodAction; 9] {
         [
             GodAction::BigFood,
             GodAction::FoodCluster,
@@ -52,7 +57,18 @@ impl GodAction {
             GodAction::CoopFood,
             GodAction::PheromoneBurst,
             GodAction::HazardPulse,
+            GodAction::DarkMode,
+            GodAction::LightMode,
         ]
+    }
+
+    /// View-only actions never touch the simulation.
+    pub(super) fn theme(self) -> Option<VisualTheme> {
+        match self {
+            GodAction::DarkMode => Some(VisualTheme::Dark),
+            GodAction::LightMode => Some(VisualTheme::Light),
+            _ => None,
+        }
     }
 }
 
@@ -193,6 +209,7 @@ pub(super) fn god_mode_handle_action(
     mut god: ResMut<GodMode>,
     mut sim_world: ResMut<SimWorld>,
     mut sim_rng: ResMut<SimRng>,
+    mut theme: ResMut<VisualTheme>,
     mut commands: Commands,
 ) {
     let GodModeState::MenuOpen { world_pos } = god.state else {
@@ -208,6 +225,13 @@ pub(super) fn god_mode_handle_action(
     let Some(action) = chosen else {
         return;
     };
+
+    if let Some(next) = action.theme() {
+        theme.set_if_neq(next);
+        despawn_menu(&menu_roots, &mut commands);
+        god.state = GodModeState::Idle;
+        return;
+    }
 
     let half = extent.as_array();
     let mut rng = rand::rng();
@@ -302,6 +326,7 @@ pub(super) fn god_mode_handle_action(
             world.events.events.sort_by_key(|e| e.start_gen);
             world.first_live_event_idx = 0;
         }
+        GodAction::DarkMode | GodAction::LightMode => unreachable!("handled above"),
     }
 
     despawn_menu(&menu_roots, &mut commands);

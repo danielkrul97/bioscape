@@ -275,6 +275,175 @@ fn floor_shade(world_pos: vec3<f32>, richness_sample: f32, t: f32) -> vec3<f32> 
     return col;
 }
 
+// ---------------------------------------------------------------------------
+// Brightfield (light theme): pale paper background, stained translucent
+// bodies with an absorption outline instead of a scattering rim.
+const PAPER_DARK: vec3<f32> = vec3<f32>(0.78, 0.81, 0.84);
+const PAPER_LIGHT: vec3<f32> = vec3<f32>(0.87, 0.89, 0.91);
+const PAPER_CAUSTIC: vec3<f32> = vec3<f32>(0.035, 0.035, 0.025);
+const INK: vec3<f32> = vec3<f32>(0.10, 0.08, 0.12);
+const STIGMA_LIGHT: vec3<f32> = vec3<f32>(0.85, 0.20, 0.08);
+const PLANT_LIGHT: vec3<f32> = vec3<f32>(0.55, 0.72, 0.42);
+const CARRION_LIGHT: vec3<f32> = vec3<f32>(0.62, 0.60, 0.58);
+const SNOW_LIGHT: vec3<f32> = vec3<f32>(0.55, 0.60, 0.66);
+
+fn membrane_light(
+    N: vec3<f32>, V: vec3<f32>, u: vec3<f32>,
+    base: vec3<f32>, shell: f32, energy: f32, alpha_mul: f32,
+    is_front: bool, age: f32, dying: f32, seed: f32,
+) -> vec4<f32> {
+    let ndv = clamp(dot(N, V), 0.0, 1.0);
+    let fres = pow(1.0 - ndv, 1.8 + shell * 1.2);
+    let dk = clamp((dot(N, KEY_DIR) + 0.8) / 1.8, 0.0, 1.0);
+    let tint = mix(vec3<f32>(1.0), base, 0.55 + 0.25 * shell);
+    var col = tint * (0.86 + 0.14 * dk);
+    let v = voronoi(u * 5.0 + seed * 7.0);
+    let edge = smoothstep(0.0, 0.25, v.y - v.x);
+    col *= 0.96 + 0.04 * edge;
+    if age > 0.0 {
+        let g = voronoi(u * 9.0 + seed * 3.0).x;
+        let radius = 0.10 + 0.12 * age;
+        let dots = smoothstep(radius, radius - 0.06, g) * (1.0 - fres) * (0.3 + 0.7 * age);
+        col *= 1.0 - dots * 0.35;
+    }
+    // Light absorbed at grazing angles: the darkfield rim becomes an outline.
+    col = mix(col, INK, fres * (0.85 + 0.15 * shell));
+    let H = normalize(KEY_DIR + V);
+    col += vec3<f32>(pow(max(dot(N, H), 0.0), 60.0) * 0.22);
+    // Well-fed cells carry a touch more stain in the body.
+    col = mix(col, base, (1.0 - fres) * energy * 0.12);
+    var a = 0.42 + 0.3 * shell + fres * 0.55;
+    if !is_front {
+        a *= 0.5;
+    }
+    if dying > 0.0 {
+        let n = voronoi(u * 6.0 + seed * 5.0).x;
+        if n < dying * 1.1 {
+            discard;
+        }
+        col = mix(col, vec3<f32>(1.0), dying * 0.8);
+        a *= 1.0 - dying;
+    }
+    return vec4<f32>(col, clamp(a * alpha_mul, 0.0, 1.0));
+}
+
+fn interior_light(N: vec3<f32>, V: vec3<f32>, color: vec3<f32>, glow: f32) -> vec3<f32> {
+    let dk = clamp((dot(N, KEY_DIR) + 0.8) / 1.8, 0.0, 1.0);
+    let ndv = clamp(dot(N, V), 0.0, 1.0);
+    var col = color * (0.7 + 0.3 * dk);
+    col = mix(col, vec3<f32>(1.0), glow * 0.25);
+    col = mix(col, INK, pow(1.0 - ndv, 3.0) * 0.5);
+    let H = normalize(KEY_DIR + V);
+    col += vec3<f32>(pow(max(dot(N, H), 0.0), 50.0) * 0.18);
+    return col;
+}
+
+fn floor_light(world_pos: vec3<f32>, richness_sample: f32, t: f32) -> vec3<f32> {
+    let richness_raw = clamp((richness_sample - 0.26) / 0.57, 0.0, 1.0);
+    let edge = max(abs(world_pos.x) - WORLD_HALF_X, abs(world_pos.y) - WORLD_HALF_Y);
+    let inside = 1.0 - smoothstep(0.0, FLOOR_EDGE_FADE, edge);
+    let richness = richness_raw * inside;
+    // Nutrient-rich sediment reads as a faint darker film on the paper.
+    var col = mix(PAPER_LIGHT, PAPER_DARK, richness);
+    let c1 = voronoi(vec3<f32>(world_pos.xy * 0.012 + vec2<f32>(t * 0.02, -t * 0.013), t * 0.05)).x;
+    let caustic = pow(1.0 - clamp(c1, 0.0, 1.0), 5.0);
+    col += PAPER_CAUSTIC * caustic * inside;
+    let speck = hash31(floor(world_pos * 0.5));
+    col -= vec3<f32>(0.02) * step(0.985, speck) * inside;
+    return col;
+}
+
+fn shade_light(
+    kind: u32, pigment: u32, energy: f32, shell: f32, state: f32, age: f32, dying: f32,
+    N: vec3<f32>, V: vec3<f32>, local: vec3<f32>, world_pos: vec3<f32>,
+    richness: f32, seed: f32, t: f32, is_front: bool,
+) -> vec4<f32> {
+    if kind == KIND_MEMBRANE {
+        return membrane_light(N, V, local / CELL_RADIUS, pigment_base(pigment), shell, energy, 1.0, is_front, age, dying, seed);
+    } else if kind == KIND_NUCLEUS {
+        let stain = mix(pigment_nucleus(pigment), pigment_base(pigment), 0.3 * energy);
+        var col = interior_light(N, V, stain, 0.2 + 0.8 * energy);
+        let band = 1.0 - smoothstep(0.03, 0.08, abs(local.z) / CELL_RADIUS);
+        let ring = mix(RING_SELFISH, RING_ALTRUIST, state) * 0.7;
+        col = mix(col, ring, 0.22 * band);
+        return vec4<f32>(col, 1.0);
+    } else if kind == KIND_STIGMA {
+        return vec4<f32>(interior_light(N, V, STIGMA_LIGHT, 0.2), 1.0);
+    } else if kind == KIND_BRISTLE {
+        let carnivore = shell;
+        let base = mix(pigment_nucleus(pigment), CHITIN_BASE, 0.3 + 0.7 * carnivore);
+        return membrane_light(N, V, local, base, 0.6 + 0.4 * carnivore, 0.0, 1.3, is_front, 0.0, 0.0, seed);
+    } else if kind == KIND_BRIDGE {
+        return membrane_light(N, V, local * 0.3, pigment_base(pigment), 0.5, 0.0, 0.9, is_front, 0.0, 0.0, seed);
+    } else if kind == KIND_FOOD_PLANT {
+        let fresh = energy;
+        return membrane_light(N, V, local, PLANT_LIGHT, 0.5 + 0.3 * fresh, 0.0, 0.9, is_front, 0.0, 0.0, seed);
+    } else if kind == KIND_FOOD_CARRION {
+        return membrane_light(N, V, local, CARRION_LIGHT, 0.8, 0.0, 1.0, is_front, 0.0, 0.0, seed);
+    } else if kind == KIND_SNOW {
+        return vec4<f32>(SNOW_LIGHT, 0.12);
+    } else if kind == KIND_FLOOR {
+        return vec4<f32>(floor_light(world_pos, richness, t), 1.0);
+    }
+    return vec4<f32>(1.0);
+}
+
+fn shade_dark(
+    kind: u32, pigment: u32, energy: f32, shell: f32, state: f32, age: f32, dying: f32,
+    N: vec3<f32>, V: vec3<f32>, local: vec3<f32>, world_pos: vec3<f32>,
+    richness: f32, seed: f32, t: f32, is_front: bool,
+) -> vec4<f32> {
+    if kind == KIND_MEMBRANE {
+        return membrane_shade(
+            N, V, local / CELL_RADIUS,
+            pigment_base(pigment), pigment_rim(pigment),
+            shell, energy, 1.0, is_front, age, dying, seed,
+        );
+    } else if kind == KIND_NUCLEUS {
+        let nuc = mix(pigment_nucleus(pigment), vec3<f32>(1.0), 0.1 * energy);
+        let glow = 0.3 + 0.8 * energy;
+        var col = interior_shade(N, V, nuc, glow);
+        // cell_state ring: blue selfish, warm altruist, as a faint equator band.
+        let band = 1.0 - smoothstep(0.03, 0.08, abs(local.z) / CELL_RADIUS);
+        let ring = mix(RING_SELFISH, RING_ALTRUIST, state) * (0.35 + 0.35 * glow);
+        col = mix(col, ring, 0.22 * band);
+        return vec4<f32>(col, 1.0);
+    } else if kind == KIND_STIGMA {
+        return vec4<f32>(interior_shade(N, V, STIGMA_COLOR, 0.9), 1.0);
+    } else if kind == KIND_BRISTLE {
+        let carnivore = shell;
+        let base = mix(mix(pigment_base(pigment), pigment_nucleus(pigment), 0.5), CHITIN_BASE, carnivore);
+        let rim = mix(pigment_rim(pigment), CHITIN_RIM, carnivore * 0.8);
+        return membrane_shade(
+            N, V, local, base, rim,
+            0.55 + 0.45 * carnivore, 0.2, 1.25, is_front, 0.0, 0.0, seed,
+        );
+    } else if kind == KIND_BRIDGE {
+        return membrane_shade(
+            N, V, local * 0.3,
+            pigment_base(pigment), pigment_rim(pigment),
+            0.5, 0.3, 0.8, is_front, 0.0, 0.0, seed,
+        );
+    } else if kind == KIND_FOOD_PLANT {
+        let fresh = energy;
+        return membrane_shade(
+            N, V, local, PLANT_BASE * (0.45 + 0.45 * fresh), PLANT_RIM * 0.85,
+            0.55, 0.5 * fresh, 0.85, is_front, 0.0, 0.0, seed,
+        );
+    } else if kind == KIND_FOOD_CARRION {
+        return membrane_shade(
+            N, V, local, CARRION_BASE, CARRION_RIM,
+            0.85, 0.1, 1.2, is_front, 0.0, 0.0, seed,
+        );
+    } else if kind == KIND_SNOW {
+        let ndv = clamp(dot(N, V), 0.0, 1.0);
+        return vec4<f32>(SNOW_COLOR * (0.8 + 0.4 * ndv), 0.22);
+    } else if kind == KIND_FLOOR {
+        return vec4<f32>(floor_shade(world_pos, richness, t), 1.0);
+    }
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
+
 @fragment
 fn fragment(
     vertex_output: VertexOutput,
@@ -296,6 +465,9 @@ fn fragment(
     let state = unpack4(tag, 20u);
     let age = unpack4(tag, 24u);
     let dying = unpack4(tag, 28u);
+    // Theme flag travels in the material's unused emissive channel
+    // (`visual::theme`): 0 = darkfield, 1 = brightfield.
+    let theme = pbr_input.material.emissive.r;
 
     let N = pbr_input.N;
     let V = pbr_input.V;
@@ -303,57 +475,14 @@ fn fragment(
     let local = (mesh_functions::get_local_from_world(in.instance_index) * in.world_position).xyz;
     let seed = instance_seed(world_from_local);
     let t = globals.time;
+    let richness = pbr_input.material.base_color.r;
+    let world_pos = in.world_position.xyz;
 
-    var color = vec4<f32>(0.0, 0.0, 0.0, 1.0);
-    if kind == KIND_MEMBRANE {
-        color = membrane_shade(
-            N, V, local / CELL_RADIUS,
-            pigment_base(pigment), pigment_rim(pigment),
-            shell, energy, 1.0, is_front, age, dying, seed,
-        );
-    } else if kind == KIND_NUCLEUS {
-        let nuc = mix(pigment_nucleus(pigment), vec3<f32>(1.0), 0.1 * energy);
-        let glow = 0.3 + 0.8 * energy;
-        var col = interior_shade(N, V, nuc, glow);
-        // cell_state ring: blue selfish, warm altruist, as a faint equator band.
-        let band = 1.0 - smoothstep(0.03, 0.08, abs(local.z) / CELL_RADIUS);
-        let ring = mix(RING_SELFISH, RING_ALTRUIST, state) * (0.35 + 0.35 * glow);
-        col = mix(col, ring, 0.22 * band);
-        color = vec4<f32>(col, 1.0);
-    } else if kind == KIND_STIGMA {
-        color = vec4<f32>(interior_shade(N, V, STIGMA_COLOR, 0.9), 1.0);
-    } else if kind == KIND_BRISTLE {
-        let carnivore = shell;
-        let base = mix(mix(pigment_base(pigment), pigment_nucleus(pigment), 0.5), CHITIN_BASE, carnivore);
-        let rim = mix(pigment_rim(pigment), CHITIN_RIM, carnivore * 0.8);
-        color = membrane_shade(
-            N, V, local, base, rim,
-            0.55 + 0.45 * carnivore, 0.2, 1.25, is_front, 0.0, 0.0, seed,
-        );
-    } else if kind == KIND_BRIDGE {
-        color = membrane_shade(
-            N, V, local * 0.3,
-            pigment_base(pigment), pigment_rim(pigment),
-            0.5, 0.3, 0.8, is_front, 0.0, 0.0, seed,
-        );
-    } else if kind == KIND_FOOD_PLANT {
-        let fresh = energy;
-        color = membrane_shade(
-            N, V, local, PLANT_BASE * (0.45 + 0.45 * fresh), PLANT_RIM * 0.85,
-            0.55, 0.5 * fresh, 0.85, is_front, 0.0, 0.0, seed,
-        );
-    } else if kind == KIND_FOOD_CARRION {
-        color = membrane_shade(
-            N, V, local, CARRION_BASE, CARRION_RIM,
-            0.85, 0.1, 1.2, is_front, 0.0, 0.0, seed,
-        );
-    } else if kind == KIND_SNOW {
-        let ndv = clamp(dot(N, V), 0.0, 1.0);
-        color = vec4<f32>(SNOW_COLOR * (0.8 + 0.4 * ndv), 0.22);
-    } else if kind == KIND_FLOOR {
-        color = vec4<f32>(floor_shade(in.world_position.xyz, pbr_input.material.base_color.r, t), 1.0);
+    var color: vec4<f32>;
+    if theme > 0.5 {
+        color = shade_light(kind, pigment, energy, shell, state, age, dying, N, V, local, world_pos, richness, seed, t, is_front);
     } else {
-        color = pbr_input.material.base_color;
+        color = shade_dark(kind, pigment, energy, shell, state, age, dying, N, V, local, world_pos, richness, seed, t, is_front);
     }
 
     var out: FragmentOutput;
