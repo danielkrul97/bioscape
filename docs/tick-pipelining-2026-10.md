@@ -66,7 +66,8 @@ run-to-run. Legacy cesta je bit-identická s binárkou před změnou.
 | Fused 2× stejný seed, 8 gen | bit-identické CSV (liší se jen `ticks_per_sec`) |
 | Shoda per-tick fyziky legacy vs fused (200 buněk, 30 tiků) | pozice zakladatelů ±0,004 jednotky až do první diskrétní události; energie ±2 %; populace ±5 % |
 | Rychlost headless (8 gen, GPU sdílená s testy) | legacy 51 → fused 80 tiků/s (orientační; čisté měření doplnit) |
-| A/B 3 seedy × 30 gen (agregáty) | běží, doplnit |
+| A/B 3 seedy × 30 gen, průměr gen 10–30 (legacy / fused) | cells 1498 / 1499; food 5453 / 5433; predace 5053 / 4662 (rozptyl seedů 3377–6139); bonds_formed 3362 / 2761; energie 51,8 / 49,3; porody 833 / 800; flank 0,50 / 0,50 |
+| Kontrola `bonds_formed` z identického startu, 6 seedů × 3 gen (součet fused/legacy) | gen 1: 0,92; gen 2: 1,06; gen 3: 0,89 — po seedech oběma směry, tedy drift, ne systematický efekt |
 | Renderer tiků/s legacy vs fused | doplnit |
 
 ## Otevřené body
