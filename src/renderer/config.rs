@@ -64,4 +64,4 @@ pub(super) const ORBIT_SENSITIVITY: f32 = 0.005;
 
 /// Sprint 91: shader asset path pro `BioMaterialExt`. Loaded přes AssetServer
 /// při startu, hot-reload v dev mode.
-pub(super) const BIO_SHADER_PATH: &str = "shaders/bio_material.wgsl";
+pub(super) const BIO_SHADER_PATH: &str = "shaders/bio_material.wesl";

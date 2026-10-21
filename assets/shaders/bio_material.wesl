@@ -10,11 +10,11 @@
 //
 // Texture coord = world_normal × scale → texture rotates s mesh.
 
-#import bevy_pbr::{
+import bevy_pbr::render::{
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing, alpha_discard},
     forward_io::{VertexOutput, FragmentOutput},
-}
+};
 
 fn hash31(p: vec3<f32>) -> f32 {
     let h = dot(p, vec3<f32>(127.1, 311.7, 74.7));
@@ -63,8 +63,11 @@ fn fragment(
 ) -> FragmentOutput {
     var in = vertex_output;
     var pbr_input = pbr_input_from_standard_material(in, is_front);
-    pbr_input.material.base_color =
-        alpha_discard(pbr_input.material, pbr_input.material.base_color);
+    pbr_input.material.base_color = alpha_discard(
+        pbr_input.material.flags,
+        pbr_input.material.alpha_cutoff,
+        pbr_input.material.base_color
+    );
 
     // Detect hunter vs cell přes emissive intensity. Hunter má emissive.r >= 3.5,
     // cells max 1.0 (HSL lightness 0.5 = LinearRgba.r ≤ 1.0).

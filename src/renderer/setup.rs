@@ -1,9 +1,9 @@
-use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::camera::Hdr;
 use bevy::image::Image;
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
-use bevy::render::view::Hdr;
+use bevy::render::view::Tonemapping;
 use bioscape::{
     Cell, EventCalendar, ShockScheduleConfig, WorldMap, CELL_RADIUS, INITIAL_CELLS, SPIKE_SLOTS,
     WORLD_HALF, WORLD_MAP_BASE_RES, WORLD_MAP_BASE_RES_Z, WORLD_MAP_RES, WORLD_MAP_RES_Z,
@@ -174,7 +174,7 @@ pub(super) fn setup(
         DirectionalLight {
             color: Color::srgb(0.95, 0.97, 1.0),
             illuminance: 10000.0,
-            shadows_enabled: false,
+            shadow_maps_enabled: false,
             ..default()
         },
         Transform::from_rotation(Quat::from_euler(
@@ -312,7 +312,7 @@ pub(super) fn setup_stats_overlay(mut commands: Commands) {
             Text::new(""),
             TextColor(Color::srgb(0.9, 0.9, 0.9)),
             TextFont {
-                font_size: 13.0,
+                font_size: FontSize::Px(13.0),
                 ..default()
             },
         )],

@@ -149,8 +149,8 @@ impl SpatialHashGpu {
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("hash-pl"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
         });
 
         let make_pipe = |entry: &str, label: &str| {
@@ -425,11 +425,11 @@ impl SpatialHashGpu {
             .unwrap();
 
         let offsets: Vec<u32> = {
-            let data = off_slice.get_mapped_range();
+            let data = off_slice.get_mapped_range().unwrap();
             bytemuck::cast_slice::<u8, u32>(&data).to_vec()
         };
         let sorted: Vec<u32> = {
-            let data = sor_slice.get_mapped_range();
+            let data = sor_slice.get_mapped_range().unwrap();
             bytemuck::cast_slice::<u8, u32>(&data).to_vec()
         };
         self.offsets_readback.unmap();

@@ -160,8 +160,8 @@ impl SensorGatherGpu {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("sensor-pl"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("sensor-pipeline"),
@@ -734,7 +734,7 @@ impl SensorGatherGpu {
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
-        let data = s.get_mapped_range();
+        let data = s.get_mapped_range().unwrap();
         let f: &[f32] = bytemuck::cast_slice(&data);
         let mut out = Vec::with_capacity(n);
         for i in 0..n {

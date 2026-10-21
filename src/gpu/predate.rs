@@ -227,8 +227,8 @@ impl PredateGpu {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("predate-pl"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
         });
         let pipeline_bucket_min =
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -717,43 +717,46 @@ impl PredateGpu {
             .unwrap();
 
         let attacker_event_count: Vec<u32> =
-            bytemuck::cast_slice::<u8, u32>(&aec.get_mapped_range()).to_vec();
+            bytemuck::cast_slice::<u8, u32>(&aec.get_mapped_range().unwrap()).to_vec();
         let total_events: u32 = attacker_event_count.iter().sum();
         // GPU now writes only the per-attacker gain (`energy_gain`, fixed-point:
         // base gain stored by `attack`, flank bonus added by `pack_bonus`) and
         // per-victim drain (`damage_delta`). Net per-cell `energy_delta` is
         // derived host-side so the shader can skip its second CAS smyčka.
-        let energy_gain: Vec<f32> = bytemuck::cast_slice::<u8, u32>(&e.get_mapped_range())
+        let energy_gain: Vec<f32> = bytemuck::cast_slice::<u8, u32>(&e.get_mapped_range().unwrap())
             .iter()
             .map(|&fixed| fixed as f32 / DAMAGE_FIXED_SCALE)
             .collect();
-        let damage_delta: Vec<f32> = bytemuck::cast_slice::<u8, u32>(&d.get_mapped_range())
-            .iter()
-            .map(|&fixed| fixed as f32 / DAMAGE_FIXED_SCALE)
-            .collect();
+        let damage_delta: Vec<f32> =
+            bytemuck::cast_slice::<u8, u32>(&d.get_mapped_range().unwrap())
+                .iter()
+                .map(|&fixed| fixed as f32 / DAMAGE_FIXED_SCALE)
+                .collect();
         let energy_delta: Vec<f32> = energy_gain
             .iter()
             .zip(damage_delta.iter())
             .map(|(g, d)| g - d)
             .collect();
-        let attacker_gain_sum: Vec<f32> = bytemuck::cast_slice::<u8, u32>(&ags.get_mapped_range())
-            .iter()
-            .map(|&fixed| fixed as f32 / DAMAGE_FIXED_SCALE)
-            .collect();
+        let attacker_gain_sum: Vec<f32> =
+            bytemuck::cast_slice::<u8, u32>(&ags.get_mapped_range().unwrap())
+                .iter()
+                .map(|&fixed| fixed as f32 / DAMAGE_FIXED_SCALE)
+                .collect();
         // 2026-10: bit 31 of the per-victim attacker count = flank bonus fired.
         let raw_counts: Vec<u32> =
-            bytemuck::cast_slice::<u8, u32>(&vac.get_mapped_range()).to_vec();
+            bytemuck::cast_slice::<u8, u32>(&vac.get_mapped_range().unwrap()).to_vec();
         let victim_attacker_count: Vec<u32> = raw_counts.iter().map(|&v| v & 0x7fff_ffff).collect();
         let flank_victims: Vec<u32> = raw_counts.iter().map(|&v| v >> 31).collect();
         let res = PredateResult {
-            herd_counts: bytemuck::cast_slice::<u8, u32>(&h.get_mapped_range()).to_vec(),
+            herd_counts: bytemuck::cast_slice::<u8, u32>(&h.get_mapped_range().unwrap()).to_vec(),
             energy_delta,
             damage_delta,
             total_events,
             attacker_event_count,
             attacker_gain_sum,
             victim_attacker_count,
-            victim_attackers: bytemuck::cast_slice::<u8, u32>(&va.get_mapped_range()).to_vec(),
+            victim_attackers: bytemuck::cast_slice::<u8, u32>(&va.get_mapped_range().unwrap())
+                .to_vec(),
             flank_victims,
         };
         self.herd_rb.unmap();

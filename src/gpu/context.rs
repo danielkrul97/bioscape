@@ -20,6 +20,7 @@ impl GpuContext {
             power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,
             compatible_surface: None,
+            apply_limit_buckets: false,
         }))
         .map_err(|e| format!("no suitable wgpu adapter: {e:?}"))?;
         // Surface the selected adapter at init: a fallback to a software

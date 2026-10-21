@@ -182,8 +182,8 @@ impl StepGpu {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("step-pl"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("step-pipeline"),
@@ -493,8 +493,8 @@ impl StepGpu {
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
 
-        let pos_data = pos_s.get_mapped_range();
-        let vel_data = vel_s.get_mapped_range();
+        let pos_data = pos_s.get_mapped_range().unwrap();
+        let vel_data = vel_s.get_mapped_range().unwrap();
         let pos_f: &[f32] = bytemuck::cast_slice(&pos_data);
         let vel_f: &[f32] = bytemuck::cast_slice(&vel_data);
         let positions: Vec<[f32; 3]> = (0..n)
@@ -508,13 +508,15 @@ impl StepGpu {
         let result = StepResult {
             positions,
             velocities,
-            headings: bytemuck::cast_slice::<u8, f32>(&h_s.get_mapped_range()).to_vec(),
-            pitches: bytemuck::cast_slice::<u8, f32>(&p_s.get_mapped_range()).to_vec(),
-            angular_velocities: bytemuck::cast_slice::<u8, f32>(&av_s.get_mapped_range()).to_vec(),
-            pitch_velocities: bytemuck::cast_slice::<u8, f32>(&pv_s.get_mapped_range()).to_vec(),
-            ages: bytemuck::cast_slice::<u8, u32>(&age_s.get_mapped_range()).to_vec(),
-            cooldowns: bytemuck::cast_slice::<u8, u32>(&cd_s.get_mapped_range()).to_vec(),
-            energies: bytemuck::cast_slice::<u8, f32>(&en_s.get_mapped_range()).to_vec(),
+            headings: bytemuck::cast_slice::<u8, f32>(&h_s.get_mapped_range().unwrap()).to_vec(),
+            pitches: bytemuck::cast_slice::<u8, f32>(&p_s.get_mapped_range().unwrap()).to_vec(),
+            angular_velocities: bytemuck::cast_slice::<u8, f32>(&av_s.get_mapped_range().unwrap())
+                .to_vec(),
+            pitch_velocities: bytemuck::cast_slice::<u8, f32>(&pv_s.get_mapped_range().unwrap())
+                .to_vec(),
+            ages: bytemuck::cast_slice::<u8, u32>(&age_s.get_mapped_range().unwrap()).to_vec(),
+            cooldowns: bytemuck::cast_slice::<u8, u32>(&cd_s.get_mapped_range().unwrap()).to_vec(),
+            energies: bytemuck::cast_slice::<u8, f32>(&en_s.get_mapped_range().unwrap()).to_vec(),
         };
         self.pos_rb.unmap();
         self.vel_rb.unmap();

@@ -142,7 +142,7 @@ fn read_last_inputs(cells: &CellsGpu, n: usize) -> Vec<[f32; BRAIN_INPUTS]> {
         .device()
         .poll(wgpu::PollType::wait_indefinitely())
         .unwrap();
-    let data = slice.get_mapped_range();
+    let data = slice.get_mapped_range().unwrap();
     let flat: &[f32] = bytemuck::cast_slice(&data);
     let rows = (0..n)
         .map(|i| {

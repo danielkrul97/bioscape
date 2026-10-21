@@ -44,7 +44,7 @@ fn read_u32(ctx: &GpuContext, src: &wgpu::Buffer, bytes: u64) -> Vec<u32> {
         .poll(wgpu::PollType::wait_indefinitely())
         .unwrap();
     let out = {
-        let data = slice.get_mapped_range();
+        let data = slice.get_mapped_range().unwrap();
         bytemuck::cast_slice::<u8, u32>(&data).to_vec()
     };
     staging.unmap();

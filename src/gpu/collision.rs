@@ -243,8 +243,8 @@ impl CollisionGpu {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("collision-pl"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("collision-pipeline"),
@@ -293,8 +293,8 @@ impl CollisionGpu {
         let apply_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("collision-apply-pl"),
-                bind_group_layouts: &[&apply_bind_group_layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&apply_bind_group_layout)],
+                immediate_size: 0,
             });
         let apply_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("collision-apply-pipeline"),
@@ -969,10 +969,10 @@ impl CollisionGpu {
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
-        let pos_data = pos_slice.get_mapped_range();
-        let vel_data = vel_slice.get_mapped_range();
-        let count_data = count_slice.get_mapped_range();
-        let partners_data = partners_slice.get_mapped_range();
+        let pos_data = pos_slice.get_mapped_range().unwrap();
+        let vel_data = vel_slice.get_mapped_range().unwrap();
+        let count_data = count_slice.get_mapped_range().unwrap();
+        let partners_data = partners_slice.get_mapped_range().unwrap();
         let pf: &[f32] = bytemuck::cast_slice(&pos_data);
         let vf: &[f32] = bytemuck::cast_slice(&vel_data);
         let pos_out: Vec<[f32; 3]> = (0..n)

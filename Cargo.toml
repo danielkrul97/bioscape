@@ -16,7 +16,7 @@ path = "src/main.rs"
 # Trimmed Bevy feature set: skips `bevy_gilrs` (libudev) and `audio` (alsa)
 # so we don't need system packages for an evolution sim that uses neither.
 [dependencies]
-bevy = { version = "0.18", default-features = false, features = [
+bevy = { version = "0.20", default-features = false, features = [
     # `default_app` minus nothing
     "async_executor",
     "bevy_asset",
@@ -72,12 +72,12 @@ rustc-hash = "2"
 wide = "1"
 # Wave N: GPU compute is mandatory — wgpu / bytemuck / pollster no longer
 # gated by the `gpu` feature flag (removed). Pinned to 27 to share a single
-# wgpu copy with bevy_render 0.18 (which depends on wgpu 27).
-wgpu = "27"
+# wgpu copy with bevy_render 0.20 (which depends on wgpu 30).
+wgpu = "30"
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 clap = { version = "4", features = ["derive"] }
-bevy_egui = "0.39.1"
+bevy_egui = "0.43.1"
 rfd = "0.17"
 # Vibration sonification (renderer-only). `cpal` opens an OS audio stream
 # directly; `fundsp` builds the procedural DSP graph (noise → SVF → pan).

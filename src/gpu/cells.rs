@@ -793,24 +793,24 @@ impl CellsGpu {
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
         if with_inputs {
-            let i_data = i_s.get_mapped_range();
+            let i_data = i_s.get_mapped_range().unwrap();
             let i_f: &[f32] = bytemuck::cast_slice(&i_data);
             let inputs_chunks: &[[f32; BRAIN_INPUTS]] = bytemuck::cast_slice(i_f);
             inputs_out.extend_from_slice(&inputs_chunks[..n]);
             drop(i_data);
             self.last_inputs_rb.unmap();
         }
-        let h_data = h_s.get_mapped_range();
-        let o_data = o_s.get_mapped_range();
-        let v_data = v_s.get_mapped_range();
-        let a_data = a_s.get_mapped_range();
-        let p_data = p_s.get_mapped_range();
-        let hd_data = hd_s.get_mapped_range();
-        let pt_data = pt_s.get_mapped_range();
-        let pos_data = pos_s.get_mapped_range();
-        let age_data = age_s.get_mapped_range();
-        let cd_data = cd_s.get_mapped_range();
-        let e_data = e_s.get_mapped_range();
+        let h_data = h_s.get_mapped_range().unwrap();
+        let o_data = o_s.get_mapped_range().unwrap();
+        let v_data = v_s.get_mapped_range().unwrap();
+        let a_data = a_s.get_mapped_range().unwrap();
+        let p_data = p_s.get_mapped_range().unwrap();
+        let hd_data = hd_s.get_mapped_range().unwrap();
+        let pt_data = pt_s.get_mapped_range().unwrap();
+        let pos_data = pos_s.get_mapped_range().unwrap();
+        let age_data = age_s.get_mapped_range().unwrap();
+        let cd_data = cd_s.get_mapped_range().unwrap();
+        let e_data = e_s.get_mapped_range().unwrap();
         let h_f: &[f32] = bytemuck::cast_slice(&h_data);
         let o_f: &[f32] = bytemuck::cast_slice(&o_data);
         let v_f: &[f32] = bytemuck::cast_slice(&v_data);
@@ -885,7 +885,7 @@ impl CellsGpu {
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
         {
-            let i_data = i_s.get_mapped_range();
+            let i_data = i_s.get_mapped_range().unwrap();
             let i_f: &[f32] = bytemuck::cast_slice(&i_data);
             let chunks: &[[f32; BRAIN_INPUTS]] = bytemuck::cast_slice(i_f);
             inputs_out.extend_from_slice(&chunks[..n]);
@@ -963,9 +963,9 @@ impl CellsGpu {
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
-        let v_data = v_s.get_mapped_range();
-        let a_data = a_s.get_mapped_range();
-        let p_data = p_s.get_mapped_range();
+        let v_data = v_s.get_mapped_range().unwrap();
+        let a_data = a_s.get_mapped_range().unwrap();
+        let p_data = p_s.get_mapped_range().unwrap();
         let v_f: &[f32] = bytemuck::cast_slice(&v_data);
         let a_f: &[f32] = bytemuck::cast_slice(&a_data);
         let p_f: &[f32] = bytemuck::cast_slice(&p_data);
@@ -1041,11 +1041,11 @@ impl CellsGpu {
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
-        let h_data = h_s.get_mapped_range();
-        let o_data = o_s.get_mapped_range();
-        let v_data = v_s.get_mapped_range();
-        let a_data = a_s.get_mapped_range();
-        let p_data = p_s.get_mapped_range();
+        let h_data = h_s.get_mapped_range().unwrap();
+        let o_data = o_s.get_mapped_range().unwrap();
+        let v_data = v_s.get_mapped_range().unwrap();
+        let a_data = a_s.get_mapped_range().unwrap();
+        let p_data = p_s.get_mapped_range().unwrap();
         let h_f: &[f32] = bytemuck::cast_slice(&h_data);
         let o_f: &[f32] = bytemuck::cast_slice(&o_data);
         let v_f: &[f32] = bytemuck::cast_slice(&v_data);
@@ -1215,7 +1215,7 @@ impl CellsGpu {
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
         {
-            let data = s.get_mapped_range();
+            let data = s.get_mapped_range().unwrap();
             let all: &[f32] = bytemuck::cast_slice(&data);
             for i in 0..n {
                 let off = i * BRAIN_WEIGHTS_PER_CELL;
@@ -1245,7 +1245,7 @@ impl CellsGpu {
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
-        let data = s.get_mapped_range();
+        let data = s.get_mapped_range().unwrap();
         let f: &[f32] = bytemuck::cast_slice(&data);
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
@@ -1694,8 +1694,8 @@ impl CellsGpu {
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
-        let h_data = h_s.get_mapped_range();
-        let o_data = o_s.get_mapped_range();
+        let h_data = h_s.get_mapped_range().unwrap();
+        let o_data = o_s.get_mapped_range().unwrap();
         let h_f: &[f32] = bytemuck::cast_slice(&h_data);
         let o_f: &[f32] = bytemuck::cast_slice(&o_data);
         let hidden: Vec<[f32; BRAIN_HIDDEN]> = (0..n)
@@ -1743,7 +1743,7 @@ impl CellsGpu {
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
-        let data = s.get_mapped_range();
+        let data = s.get_mapped_range().unwrap();
         let f: &[f32] = bytemuck::cast_slice(&data);
         let mut b = Brain {
             hidden_n: BRAIN_HIDDEN_DEFAULT as u32,
@@ -1799,7 +1799,7 @@ impl CellsGpu {
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
-        let data = s.get_mapped_range();
+        let data = s.get_mapped_range().unwrap();
         let f: &[f32] = bytemuck::cast_slice(&data);
         let out: Vec<[f32; 3]> = (0..n)
             .map(|i| [f[i * 3], f[i * 3 + 1], f[i * 3 + 2]])

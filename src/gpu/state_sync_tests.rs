@@ -31,7 +31,7 @@ fn read_f32(ctx: &GpuContext, buf: &wgpu::Buffer, offset_floats: usize, count: u
     ctx.device
         .poll(wgpu::PollType::wait_indefinitely())
         .unwrap();
-    let out = bytemuck::cast_slice::<u8, f32>(&rb.slice(..).get_mapped_range()).to_vec();
+    let out = bytemuck::cast_slice::<u8, f32>(&rb.slice(..).get_mapped_range().unwrap()).to_vec();
     rb.unmap();
     out
 }

@@ -1597,7 +1597,7 @@ fn whisker_spring_damper_gpu_matches_cpu() {
         ctx.device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
-        let gpu_out: Vec<f32> = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
+        let gpu_out: Vec<f32> = bytemuck::cast_slice(&slice.get_mapped_range().unwrap()).to_vec();
         output_rb.unmap();
 
         for i in 0..n {
@@ -1627,7 +1627,7 @@ fn whisker_spring_damper_gpu_matches_cpu() {
     ctx.device
         .poll(wgpu::PollType::wait_indefinitely())
         .unwrap();
-    let gpu_state: Vec<f32> = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
+    let gpu_state: Vec<f32> = bytemuck::cast_slice(&slice.get_mapped_range().unwrap()).to_vec();
     whisker_state_rb.unmap();
 
     for i in 0..n {

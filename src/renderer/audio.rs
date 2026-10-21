@@ -83,7 +83,7 @@ fn init_audio_stream(world: &mut World) {
                 warn!("audio: stream.play() failed: {e}");
                 return;
             }
-            world.insert_non_send_resource(AudioStream(stream));
+            world.insert_non_send(AudioStream(stream));
             info!(
                 "audio: stream up — device={:?} sample_rate={} channels={} format={:?}",
                 info.device_name, info.sample_rate, info.channels, info.format

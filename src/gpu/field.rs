@@ -257,8 +257,8 @@ impl FieldGpu {
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("field-pl"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
         });
 
         let make_pipe = |module: &wgpu::ShaderModule, entry: &str, label: &str| {
@@ -683,7 +683,7 @@ impl FieldGpu {
         let n = self.resolution[0] * self.resolution[1] * self.resolution[2];
         let bytes = (n * 4) as u64;
         let slice = self.grid_readback.slice(0..bytes);
-        let data = slice.get_mapped_range();
+        let data = slice.get_mapped_range().unwrap();
         let result: Vec<f32> = bytemuck::cast_slice::<u8, f32>(&data).to_vec();
         drop(data);
         self.grid_readback.unmap();
@@ -742,7 +742,7 @@ impl FieldGpu {
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
-        let data = slice.get_mapped_range();
+        let data = slice.get_mapped_range().unwrap();
         let result: Vec<f32> = bytemuck::cast_slice::<u8, f32>(&data).to_vec();
         drop(data);
         self.grid_readback.unmap();

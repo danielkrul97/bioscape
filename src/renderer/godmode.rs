@@ -1,4 +1,10 @@
+// `Interaction` / `Button` are deprecated in Bevy 0.20; their replacements
+// (`Hovered`, `Pressed`) need the picking + ui_widgets plugins this crate
+// deliberately leaves out of its Bevy feature set.
+#![allow(deprecated)]
+
 use bevy::prelude::*;
+use bevy::ui::FocusPolicy;
 use bioscape::{Cell, CoopFood, Food, FoodKind, ShockEvent, ShockKind, WORLD_HALF};
 use rand::Rng;
 
@@ -370,7 +376,8 @@ fn spawn_menu(window_size: Vec2, screen_pos: Vec2, commands: &mut Commands) {
             for action in actions {
                 parent
                     .spawn((
-                        Button,
+                        Interaction::default(),
+                        FocusPolicy::Block,
                         GodMenuButton(action),
                         Node {
                             width: Val::Percent(100.0),
@@ -388,7 +395,7 @@ fn spawn_menu(window_size: Vec2, screen_pos: Vec2, commands: &mut Commands) {
                             Text::new(action.label()),
                             TextColor(Color::srgb(0.92, 0.92, 0.95)),
                             TextFont {
-                                font_size: 12.0,
+                                font_size: FontSize::Px(12.0),
                                 ..default()
                             },
                         ));

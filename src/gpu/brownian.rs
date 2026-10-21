@@ -83,8 +83,8 @@ impl BrownianGpu {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("brownian-pl"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("brownian-pipeline"),
@@ -223,8 +223,8 @@ impl BrownianGpu {
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
-        let v_data = v_s.get_mapped_range();
-        let s_data = s_s.get_mapped_range();
+        let v_data = v_s.get_mapped_range().unwrap();
+        let s_data = s_s.get_mapped_range().unwrap();
         let v_f: &[f32] = bytemuck::cast_slice(&v_data);
         let s_u: &[u32] = bytemuck::cast_slice(&s_data);
         let velocities: Vec<[f32; 3]> = (0..n)

@@ -120,8 +120,8 @@ impl HebbianGpu {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("hebbian-pl"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("hebbian-pipeline"),
@@ -164,8 +164,8 @@ impl HebbianGpu {
             });
         let pipeline_layout_step = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("hebbian-step-pl"),
-            bind_group_layouts: &[&bind_group_layout_step],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bind_group_layout_step)],
+            immediate_size: 0,
         });
         let pipeline_step = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("hebbian-step-pipeline"),
@@ -207,8 +207,8 @@ impl HebbianGpu {
         let pipeline_layout_apply =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("hebbian-apply-pl"),
-                bind_group_layouts: &[&bind_group_layout_apply],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&bind_group_layout_apply)],
+                immediate_size: 0,
             });
         let pipeline_apply = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("hebbian-apply-pipeline"),
@@ -518,7 +518,7 @@ impl HebbianGpu {
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
-        let data = s.get_mapped_range();
+        let data = s.get_mapped_range().unwrap();
         let f: &[f32] = bytemuck::cast_slice(&data);
         let mut out: Vec<Brain> = Vec::with_capacity(n);
         for i in 0..n {

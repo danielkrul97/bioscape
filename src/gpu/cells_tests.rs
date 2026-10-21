@@ -856,7 +856,7 @@ fn cells_gpu_swap_to_moves_persistent_state_with_the_cell() {
         .poll(wgpu::PollType::wait_indefinitely())
         .unwrap();
     let moved_models: Vec<u32> =
-        bytemuck::cast_slice::<u8, u32>(&models_rb.slice(..).get_mapped_range()).to_vec();
+        bytemuck::cast_slice::<u8, u32>(&models_rb.slice(..).get_mapped_range().unwrap()).to_vec();
     assert_eq!(moved_models[1], 1, "neuron model must move with the cell");
     assert_eq!(moved_models[0], 0);
 }

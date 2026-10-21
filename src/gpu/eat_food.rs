@@ -138,8 +138,8 @@ impl EatFoodGpu {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("eat-food-pl"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("eat-food-pipeline"),
@@ -506,8 +506,8 @@ impl EatFoodGpu {
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
-        let idx_data = idx_slice.get_mapped_range();
-        let val_data = val_slice.get_mapped_range();
+        let idx_data = idx_slice.get_mapped_range().unwrap();
+        let val_data = val_slice.get_mapped_range().unwrap();
         let food_idx: Vec<u32> = bytemuck::cast_slice::<u8, u32>(&idx_data).to_vec();
         let value: Vec<f32> = bytemuck::cast_slice::<u8, f32>(&val_data).to_vec();
         drop(idx_data);

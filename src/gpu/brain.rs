@@ -130,8 +130,8 @@ impl BrainGpu {
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("brain-pl"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
         });
 
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -445,7 +445,7 @@ impl BrainGpu {
             .unwrap();
 
         {
-            let h_data = hidden_slice.get_mapped_range();
+            let h_data = hidden_slice.get_mapped_range().unwrap();
             let h_slice: &[f32] = bytemuck::cast_slice(&h_data);
             for (i, dst) in hiddens_out.iter_mut().enumerate() {
                 let off = i * BRAIN_HIDDEN;
@@ -453,7 +453,7 @@ impl BrainGpu {
             }
         }
         {
-            let o_data = outputs_slice.get_mapped_range();
+            let o_data = outputs_slice.get_mapped_range().unwrap();
             let o_slice: &[f32] = bytemuck::cast_slice(&o_data);
             for (i, dst) in outputs_out.iter_mut().enumerate() {
                 let off = i * BRAIN_OUTPUTS;
