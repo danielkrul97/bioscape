@@ -223,9 +223,7 @@ impl StepGpu {
         let age_buf = mk("step-age", n * f, stor_dst_src);
         let cooldown_buf = mk("step-cooldown", n * f, stor_dst_src);
         let energy_buf = mk("step-energy", n * f, stor_dst_src);
-        // body_dims uses 16B-per-cell layout (vec4 with trailing pad) so the
-        // shader can read all three axes in one storage load.
-        let body_dims_buf = mk("step-body-dims", n * 4 * f, stor_dst);
+        let body_dims_buf = mk("step-body-dims", n * 3 * f, stor_dst);
         let aux_buf = mk("step-aux", n * 4 * f, stor_dst);
         // Wave 4: maze mask buffer. MAZE_MASK_CAPACITY u32s holds the
         // largest expected ObstacleField (Hard mode 65×37 = 2405 voxels at
@@ -440,16 +438,8 @@ impl StepGpu {
             .write_buffer(&self.cooldown_buf, 0, bytemuck::cast_slice(cooldowns));
         self.queue
             .write_buffer(&self.energy_buf, 0, bytemuck::cast_slice(energies));
-        // Pad [f32; 3] → [f32; 4] so the shader can use `array<vec4<f32>>`
-        // (WGSL storage stride for vec3 is 16B too — explicit pad keeps the
-        // host data structure unchanged while letting the shader do one load).
-        let body_dims_padded: Vec<[f32; 4]> =
-            body_dims.iter().map(|d| [d[0], d[1], d[2], 0.0]).collect();
-        self.queue.write_buffer(
-            &self.body_dims_buf,
-            0,
-            bytemuck::cast_slice(&body_dims_padded),
-        );
+        self.queue
+            .write_buffer(&self.body_dims_buf, 0, bytemuck::cast_slice(body_dims));
         self.queue
             .write_buffer(&self.aux_buf, 0, bytemuck::cast_slice(aux));
 

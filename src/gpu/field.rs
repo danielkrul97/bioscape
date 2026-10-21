@@ -522,6 +522,10 @@ impl FieldGpu {
     }
 
     /// Wave 4: deactivate the obstacle mask (homogeneous diffusion path).
+    pub fn mask_active(&self) -> bool {
+        self.mask_is_active
+    }
+
     pub fn clear_obstacle_mask(&mut self) {
         self.mask_is_active = false;
     }
@@ -685,6 +689,32 @@ impl FieldGpu {
         self.grid_readback.unmap();
         self.readback_inflight = false;
         Some(result)
+    }
+
+    /// Blocking download that is safe to call while a `download_kick`
+    /// readback may still be in flight: drains the pending map first so the
+    /// shared readback buffer is never mapped twice, then copies the live
+    /// grid. Returns the state as of the latest completed step.
+    pub fn download_blocking(&mut self) -> Vec<f32> {
+        if self.readback_inflight {
+            self.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+            if self.try_take_grid().is_none() {
+                self.readback_inflight = false;
+            }
+        }
+        self.download()
+    }
+
+    /// Overwrite the live grid with `grid` (checkpoint restore). Length must
+    /// match the field resolution; the other ping-pong buffer is left as is
+    /// because the next step reads only the current one.
+    pub fn upload_grid(&self, grid: &[f32]) {
+        let n = self.resolution[0] * self.resolution[1] * self.resolution[2];
+        assert_eq!(grid.len(), n, "field grid length mismatch");
+        self.queue
+            .write_buffer(self.current_grid_buffer(), 0, bytemuck::cast_slice(grid));
     }
 
     /// Download the current grid (post-diffuse output) as a `Vec<f32>`.

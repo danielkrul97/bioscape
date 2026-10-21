@@ -6,10 +6,14 @@
 // Sprint 190: Oja's rule — the additive Hebbian term gets a multiplicative
 // regularisation that pulls each weight toward `trace / post²`:
 //
-//   w1[h][in] += lr · reward · (trace_w1[h][in] − last_hidden[h]² · w1[h][in]);
-//   b1[h]     += lr · reward · last_hidden[h]    // biases unchanged (no Oja term)
-//   w2[o][h]  += lr · reward · (trace_w2[o][h]  − last_outputs[o]² · w2[o][h]);
-//   b2[o]     += lr · reward · last_outputs[o]
+//   lr = learning_rate · reward
+//   w1[h][in] += lr · trace_w1[h][in] − |lr| · last_hidden[h]² · w1[h][in];
+//   b1[h]     += lr · last_hidden[h]    // biases unchanged (no Oja term)
+//   w2[o][h]  += lr · trace_w2[o][h]  − |lr| · last_outputs[o]² · w2[o][h];
+//   b2[o]     += lr · last_outputs[o]
+//
+// The regulariser uses |lr| so a negative reward still decays weights toward
+// `trace / post²`; with a signed coefficient it would inflate saturated rows.
 //
 // Mathematical effect: Δw = 0 at `w = trace / post²`, so weights converge
 // to a finite equilibrium even without the L2 cap / scaling pair. Side
@@ -28,12 +32,12 @@
 
 const BRAIN_INPUTS: u32 = 85u;
 const BRAIN_HIDDEN: u32 = 45u;
-const BRAIN_OUTPUTS: u32 = 15u;
+const BRAIN_OUTPUTS: u32 = 17u;
 const W1_OFFSET: u32 = 0u;
 const B1_OFFSET: u32 = 3825u;
 const W2_OFFSET: u32 = 3870u;
-const B2_OFFSET: u32 = 4545u;
-const WEIGHTS_PER_CELL: u32 = 4560u;
+const B2_OFFSET: u32 = 4635u;
+const WEIGHTS_PER_CELL: u32 = 4652u;
 
 struct ApplyParams {
     num_cells: u32,
@@ -79,6 +83,7 @@ fn hebbian_apply_reward(
     let tid = lid.x;
     let tid2 = tid + WG_SIZE;
     let lr = learning_rates[i] * reward;
+    let lr_abs = abs(lr);
     let w_off = i * WEIGHTS_PER_CELL;
     let t_off = i * WEIGHTS_PER_CELL;
     let hid_off = i * BRAIN_HIDDEN;
@@ -97,13 +102,13 @@ fn hebbian_apply_reward(
             let w_idx = row_base + tid;
             let w_old = brain_weights[w_idx];
             brain_weights[w_idx] =
-                w_old + lr * (brain_traces[trow_base + tid] - oja_coef * w_old);
+                w_old + lr * brain_traces[trow_base + tid] - lr_abs * oja_coef * w_old;
         }
         if (tid2 < BRAIN_INPUTS) {
             let w_idx = row_base + tid2;
             let w_old = brain_weights[w_idx];
             brain_weights[w_idx] =
-                w_old + lr * (brain_traces[trow_base + tid2] - oja_coef * w_old);
+                w_old + lr * brain_traces[trow_base + tid2] - lr_abs * oja_coef * w_old;
         }
     }
     // L1 biases ride on the activation directly (no trace, no Oja term).
@@ -125,7 +130,7 @@ fn hebbian_apply_reward(
             let w_idx = row_base + tid;
             let w_old = brain_weights[w_idx];
             brain_weights[w_idx] =
-                w_old + lr * (brain_traces[trow_base + tid] - oja_coef * w_old);
+                w_old + lr * brain_traces[trow_base + tid] - lr_abs * oja_coef * w_old;
         }
     }
     if (tid < BRAIN_OUTPUTS) {

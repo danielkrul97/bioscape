@@ -37,7 +37,24 @@ mod step;
 mod synaptic_scale;
 
 #[cfg(test)]
+mod field_tests;
+#[cfg(test)]
+mod plasticity_tests;
+#[cfg(test)]
+mod populate_tests;
+#[cfg(test)]
+mod predate_tests;
+#[cfg(test)]
+mod state_sync_tests;
+#[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod pipeline_collision_tests;
+#[cfg(test)]
+mod pipeline_trophic_tests;
+#[cfg(test)]
+mod seam_tests;
 
 pub use bind_cache::*;
 pub use brain::*;

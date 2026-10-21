@@ -315,6 +315,19 @@ policy a cena ticku ano.
   `cells.rs:1089-1150`); `update_elite_archive` eager `or_insert((c.genome, age))`
   = 66 MB kopií/gen (`world.rs:1116`) → `or_insert_with`.
 
+### M9 — dodatek 2026-10-21: per-gen špička byla reálně 6 s, ne 2 ms
+- Odhad „5–15 druhů" neplatí: headless CSV ukazují 600–800 druhů od ~30. generace,
+  v rendereru při 2000 buňkách trvalo `classify_species` ~6 s na hraničním ticku
+  (jedno vlákno Compute Task Pool na 100 %, GPU 18–25 %, hlavní vlákno čeká) —
+  každých ~26 s výpadek 6 s.
+- Oprava: `compatibility_distance` je merge-join nad linky seřazenými podle
+  innovation (`link_keys_sorted`, žádná alokace, stejná sémantika včetně
+  „poslední link s danou innovation vyhrává"); `classify_species` indexuje
+  populaci jednou (`CppnPopulationIndex`), identické genomy řeší hash zkratkou,
+  dolní mez vynechá beznadějné dvojice a první shodu hledá paralelně
+  (`position_first`, greedy pořadí zachováno). Výsledné `species_id` jsou totožné;
+  liší se jen pořadí sčítání f32 u váhového členu metriky.
+
 ## 5. LOW / prověřeno a odloženo
 
 - **CPU per-tick fáze celkem ≈ 0,7 ms (3 %)** — AoS `Vec<Cell>` s 46 KB stride,

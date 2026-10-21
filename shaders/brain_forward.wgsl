@@ -20,10 +20,11 @@
 //   4 outputs   N × BRAIN_OUTPUTS (write-back)
 //   5 hidden_n  N × u32 — per-cell active neuron count
 //
-// The shader iterates the full BRAIN_HIDDEN range regardless of `hidden_n`:
-// dead-zone weights are zero (enforced CPU-side), so inactive neurons
-// contribute nothing. `hidden_n` only gates which tanh path the activation
-// takes — see `tanh_fast` below.
+// The shader iterates the full BRAIN_HIDDEN range but gates by `hidden_n`:
+// hidden slots `h ≥ h_n` are forced to 0 after pass 1, so their w2 columns
+// and their recurrent input columns (`BRAIN_INPUTS_SENSORY + h`) multiply
+// zeros, and their w1 rows' pre-activations are discarded. Dead-zone weights
+// may hold non-zero CPPN-decoded values; they are ignored, not zeroed.
 //
 // Sprint 189: LayerNorm before tanh. Pre-activations (`w·x + b`) are
 // normalized to mean=0 / std=1 over the active range (L1: [0, h_n),
@@ -46,12 +47,12 @@
 
 const BRAIN_INPUTS: u32 = 85u;
 const BRAIN_HIDDEN: u32 = 45u;
-const BRAIN_OUTPUTS: u32 = 15u;
+const BRAIN_OUTPUTS: u32 = 17u;
 const W1_OFFSET: u32 = 0u;
 const B1_OFFSET: u32 = 3825u;
 const W2_OFFSET: u32 = 3870u;
-const B2_OFFSET: u32 = 4545u;
-const WEIGHTS_PER_CELL: u32 = 4560u;
+const B2_OFFSET: u32 = 4635u;
+const WEIGHTS_PER_CELL: u32 = 4652u;
 const WG_SIZE: u32 = 64u;
 
 struct Params {

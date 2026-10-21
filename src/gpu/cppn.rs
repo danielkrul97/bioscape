@@ -68,6 +68,7 @@ pub struct CppnGpu {
     pipeline: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     capacity: usize,
+    max_workgroups_per_dim: u32,
     params_buf: wgpu::Buffer,
     meta_buf: wgpu::Buffer,
     nodes_buf: wgpu::Buffer,
@@ -165,6 +166,7 @@ impl CppnGpu {
         let links_buf = mk("cppn-links", links_size);
         let link_offsets_buf = mk("cppn-link-offsets", link_offsets_size);
         let slots_buf = mk("cppn-slots", slots_size);
+        let max_workgroups_per_dim = device.limits().max_compute_workgroups_per_dimension;
 
         Self {
             device,
@@ -172,6 +174,7 @@ impl CppnGpu {
             pipeline,
             bind_group_layout,
             capacity,
+            max_workgroups_per_dim,
             params_buf,
             meta_buf,
             nodes_buf,
@@ -204,11 +207,9 @@ impl CppnGpu {
             // Precompute max_layer once per child so the shader doesn't
             // rescan `cppn_nodes` on every one of the 4469 per-child queries.
             let mut max_layer = 0u32;
-            for slot_node in cppn.nodes.iter() {
-                if let Some(n) = slot_node {
-                    if n.layer > max_layer {
-                        max_layer = n.layer;
-                    }
+            for n in cppn.nodes.iter().flatten() {
+                if n.layer > max_layer {
+                    max_layer = n.layer;
                 }
             }
             self.meta_scratch
@@ -232,17 +233,15 @@ impl CppnGpu {
             // sorted run + per-target offsets so the shader walks only the
             // incoming-edge slice for each node instead of all 256 slots.
             self.sort_scratch.clear();
-            for slot_link in cppn.links.iter().take(cppn.num_links as usize) {
-                if let Some(l) = slot_link {
-                    self.sort_scratch.push(CppnLinkPacked {
-                        from_id: l.from,
-                        to_id: l.to,
-                        weight: l.weight,
-                        // `enabled = 0` makes the shader skip the link, so
-                        // disabled links don't need pre-filtering.
-                        enabled: if l.enabled { 1 } else { 0 },
-                    });
-                }
+            for l in cppn.links.iter().take(cppn.num_links as usize).flatten() {
+                self.sort_scratch.push(CppnLinkPacked {
+                    from_id: l.from,
+                    to_id: l.to,
+                    weight: l.weight,
+                    // `enabled = 0` makes the shader skip the link, so
+                    // disabled links don't need pre-filtering.
+                    enabled: if l.enabled { 1 } else { 0 },
+                });
             }
             self.sort_scratch.sort_by_key(|l| l.to_id);
             let link_start = self.links_scratch.len();
@@ -355,15 +354,18 @@ impl CppnGpu {
 
         self.ensure_bind_group(cells);
         let bg = self.cached_bg.as_ref().unwrap();
-        let total_threads = n * CPPN_QUERIES_PER_CHILD;
-        let workgroups = (total_threads + 63) / 64;
+        // One thread per query; rows of `wx` workgroups stacked on y because
+        // the total exceeds the per-dimension limit above ~919 children.
+        let total_workgroups = (n * CPPN_QUERIES_PER_CHILD).div_ceil(64);
+        let wx = total_workgroups.min(self.max_workgroups_per_dim);
+        let wy = total_workgroups.div_ceil(wx);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("cppn-from-cppn-pass"),
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, bg, &[]);
-        pass.dispatch_workgroups(workgroups, 1, 1);
+        pass.dispatch_workgroups(wx, wy, 1);
     }
 
     /// Convenience wrapper: build encoder, dispatch, submit.

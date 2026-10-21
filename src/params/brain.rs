@@ -40,11 +40,20 @@ pub const INITIAL_ENERGY: f32 = 100.0;
 // Sprint 126 (multi-channel pheromones): 21 → 27 — sloty 21,22,23 = ch1
 // pheromone gradient xyz, 24,25,26 = ch2 pheromone gradient xyz. Nové kanály
 // umožňují diskriminovanou komunikaci (cells emitují mixturu, sensors rozliší).
-/// Bond-mediated communication channels. Cell.brain output[BRAIN_OUTPUTS-2..]
-/// se zapisuje jako message. Sensor pass agreguje partner zprávy (mean přes
-/// bonded peers' last_outputs[12..14]) → inputs slots [27..29]. Selekce může
-/// využít k inter-cell signalizaci nad rámec broadcast pheromone fields.
+/// Coop-food handshake role signals (S213): `last_outputs[HANDSHAKE_A_OUTPUT]`
+/// = role A, `[HANDSHAKE_B_OUTPUT]` = role B. Rectified, thresholded at coop
+/// nodes, taxed per tick (`HANDSHAKE_SIGNAL_COST`). Until 2026-10 these two
+/// slots doubled as the bond-message channels, so any pack message cost
+/// energy and triggered coop roles; the message channels now live on their
+/// own outputs (`BOND_MSG_OUTPUT_BASE`).
+pub const HANDSHAKE_A_OUTPUT: usize = 12;
+pub const HANDSHAKE_B_OUTPUT: usize = 13;
+/// Bond-mediated communication channels (pack messages). Dedicated outputs
+/// `[BOND_MSG_OUTPUT_BASE..BOND_MSG_OUTPUT_BASE + N_BOND_MSG_CHANNELS)`: no
+/// energy tax, no other reader. The pre-brain pass mean-pools each bonded
+/// partner's channels into `cell.bonded_inbox` → brain inputs [27..29].
 pub const N_BOND_MSG_CHANNELS: usize = 2;
+pub const BOND_MSG_OUTPUT_BASE: usize = 15;
 // Vibration / mechanosensory inputs (slots [29..33]): grad_x, grad_y, grad_z,
 // amplitude. Field is `SmellField`-style 3D scalar with diffusion + decay;
 // emission is a byproduct of cell motion, not an explicit brain output. See
@@ -126,13 +135,20 @@ pub const BRAIN_INPUTS: usize = BRAIN_INPUTS_SENSORY + BRAIN_RECURRENT;
 // Sprint 126 (multi-channel pheromones): 10=ch1 emit, 11=ch2 emit. Trojice
 // kanálů s různým decay (ch0 slow, ch1 medium, ch2 fast) → temporal patterning
 // + diskriminace.
-// Sloty 12..14 = bond message emit (N_BOND_MSG_CHANNELS). Brain forward
-// generuje raw signal v [-1, 1] (tanh); recipient sensor čte tyto hodnoty
-// z partnerova last_outputs.
+// Sloty 12, 13 = coop-food handshake A / B (`HANDSHAKE_A_OUTPUT`,
+// `HANDSHAKE_B_OUTPUT`); innate biases + per-tick signalling tax apply here.
 // Slot 14 = active vibration emit (rectified, added to passive motion emit).
 // See `params/vibration.rs::{VIBRATION_EMIT_OUTPUT, MAX_ACTIVE_EMIT,
 // VIBRATION_EMIT_COST}` and `vibration_emit_for_cell`.
-pub const BRAIN_OUTPUTS: usize = 12 + N_BOND_MSG_CHANNELS + 1;
+// Sloty 15, 16 = bond message emit (`BOND_MSG_OUTPUT_BASE`,
+// N_BOND_MSG_CHANNELS). Brain forward generuje raw signal v [-1, 1] (tanh);
+// recipient čte mean přes partnery z `bonded_inbox` (inputs 27, 28).
+// 2026-10: 15 → 17 outputs. GPU shader constants (BRAIN_OUTPUTS, B2_OFFSET,
+// WEIGHTS_PER_CELL, NUM_W2/NUM_B2) updated in lockstep; CHECKPOINT_VERSION
+// bumped (w2 shape change → pre-V15 brains re-init from CPPN).
+pub const BRAIN_OUTPUTS: usize = 12 + 2 + 1 + N_BOND_MSG_CHANNELS;
+const _: () = assert!(BOND_MSG_OUTPUT_BASE + N_BOND_MSG_CHANNELS == BRAIN_OUTPUTS);
+const _: () = assert!(HANDSHAKE_B_OUTPUT + 1 == 14 && BOND_MSG_OUTPUT_BASE == 15);
 /// Inicializační bias na thrust output bin v `Brain::random`. Bez něj má ~½
 /// random brainů thrust output blízko nuly (cell se sotva hýbe), což vytvářelo
 /// hluboké bottlenecky v ranných generacích. Po prvním selekčním tlaku evoluce

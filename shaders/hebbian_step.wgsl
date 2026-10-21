@@ -18,15 +18,15 @@
 
 const BRAIN_INPUTS: u32 = 85u;       // 27 + 2 bond inbox + 4 vibration + 6 whisker + 45 recurrent
 const BRAIN_HIDDEN: u32 = 45u;
-const BRAIN_OUTPUTS: u32 = 15u;      // 12 motor/morph + 2 bond message + 1 vibration emit
+const BRAIN_OUTPUTS: u32 = 17u;      // 12 motor/morph + 2 handshake + 1 vibration emit + 2 bond message
 // Trace buffer layout mirrors brain_weights: w1 first (rows × inputs), then
 // w2 (rows × hidden). Bias slots are present (so the same WEIGHTS_PER_CELL
 // stride works) but always zero — caller MUST NOT rely on traces for biases.
 const W1_OFFSET: u32 = 0u;
 const B1_OFFSET: u32 = 3825u;        // BRAIN_HIDDEN * BRAIN_INPUTS
 const W2_OFFSET: u32 = 3870u;        // B1_OFFSET + BRAIN_HIDDEN
-const B2_OFFSET: u32 = 4545u;        // W2_OFFSET + BRAIN_OUTPUTS * BRAIN_HIDDEN
-const WEIGHTS_PER_CELL: u32 = 4560u; // B2_OFFSET + BRAIN_OUTPUTS
+const B2_OFFSET: u32 = 4635u;        // W2_OFFSET + BRAIN_OUTPUTS * BRAIN_HIDDEN
+const WEIGHTS_PER_CELL: u32 = 4652u; // B2_OFFSET + BRAIN_OUTPUTS
 
 const WG_SIZE: u32 = 64u;
 

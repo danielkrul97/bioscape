@@ -6,9 +6,10 @@ use wgpu::util::DeviceExt;
 use super::*;
 
 // GPU spatial hash via counting sort. Layout pinned to
-// `shaders/spatial_hash.wgsl`; the bucket grid is fixed at
-// 64 × 32 × 4 = 8192 buckets covering ±2048 / ±512 / ±128 world units at
-// `GRID_CELL_SIZE = 64`.
+// `shaders/spatial_hash.wgsl`: bucket storage is fixed at 64 × 32 × 4 = 8192
+// buckets, while the populated xy extent is `toroidal_bucket_count` per axis
+// (30 × 16 for the ±960 / ±540 world at `GRID_CELL_SIZE = 64`) so that xy
+// index wrap coincides with the world seam. z covers ±128 world units.
 
 pub const GPU_HASH_GRID_NX: i32 = 64;
 pub const GPU_HASH_GRID_NY: i32 = 32;
@@ -76,6 +77,13 @@ impl SpatialHashGpu {
         cell_size: f32,
         world_half_xy: [f32; 2],
     ) -> Result<Self, String> {
+        let nx = crate::toroidal_bucket_count(world_half_xy[0], cell_size);
+        let ny = crate::toroidal_bucket_count(world_half_xy[1], cell_size);
+        assert!(
+            nx <= GPU_HASH_GRID_NX && ny <= GPU_HASH_GRID_NY,
+            "world half {world_half_xy:?} at cell_size {cell_size} needs {nx} × {ny} xy buckets, \
+             the hash grid has {GPU_HASH_GRID_NX} × {GPU_HASH_GRID_NY}"
+        );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("spatial_hash"),
             source: wgpu::ShaderSource::Wgsl(
@@ -358,7 +366,7 @@ impl SpatialHashGpu {
                 label: Some("hash-encoder"),
             });
         encoder.clear_buffer(&self.counts_buf, 0, None);
-        let workgroups = ((n as u32) + 63) / 64;
+        let workgroups = (n as u32).div_ceil(64);
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("hash-count-pass"),
@@ -393,7 +401,7 @@ impl SpatialHashGpu {
             });
             pass.set_pipeline(&self.pipeline_sort);
             pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.dispatch_workgroups((GPU_HASH_NUM_BUCKETS as u32 + 63) / 64, 1, 1);
+            pass.dispatch_workgroups((GPU_HASH_NUM_BUCKETS as u32).div_ceil(64), 1, 1);
         }
 
         let offsets_bytes = ((GPU_HASH_NUM_BUCKETS + 1) * 4) as u64;
@@ -468,8 +476,41 @@ impl SpatialHashGpu {
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
         self.queue
             .write_buffer(&self.positions_buf, 0, bytemuck::cast_slice(positions));
+        self.encode_build_passes(encoder, n);
+    }
 
-        let workgroups = ((n as u32) + 63) / 64;
+    /// [`dispatch_into`] variant whose positions already live on the device
+    /// (e.g. `CellsGpu::position_buffer()` after step / collision apply).
+    /// `src_positions` needs `COPY_SRC` and at least `n * 12` bytes. The
+    /// copy into the hash's own buffer is recorded in `encoder`, so it is
+    /// ordered after any earlier pass in the same submission that wrote
+    /// `src_positions` — a `queue.write_buffer` upload could not be.
+    pub fn dispatch_from_buffer_into(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        src_positions: &wgpu::Buffer,
+        n: usize,
+    ) {
+        if n == 0 {
+            return;
+        }
+        self.ensure_capacity(n);
+        let pos_bytes = (n * 3 * std::mem::size_of::<f32>()) as u64;
+        encoder.copy_buffer_to_buffer(src_positions, 0, &self.positions_buf, 0, pos_bytes);
+        encoder.clear_buffer(&self.counts_buf, 0, None);
+        let params = HashParams {
+            num_cells: n as u32,
+            cell_size: self.cell_size,
+            world_half_x: self.world_half_xy[0],
+            world_half_y: self.world_half_xy[1],
+        };
+        self.queue
+            .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
+        self.encode_build_passes(encoder, n);
+    }
+
+    fn encode_build_passes(&self, encoder: &mut wgpu::CommandEncoder, n: usize) {
+        let workgroups = (n as u32).div_ceil(64);
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("hash-count-pass"),
@@ -504,7 +545,7 @@ impl SpatialHashGpu {
             });
             pass.set_pipeline(&self.pipeline_sort);
             pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.dispatch_workgroups((GPU_HASH_NUM_BUCKETS as u32 + 63) / 64, 1, 1);
+            pass.dispatch_workgroups((GPU_HASH_NUM_BUCKETS as u32).div_ceil(64), 1, 1);
         }
     }
 
@@ -521,13 +562,13 @@ impl SpatialHashGpu {
 
     /// CPU mirror of the shader's `bucket_id_of`. Useful for tests and for
     /// CPU code that needs to match the GPU bucket layout.
-    pub fn bucket_id_of(pos: [f32; 3], cell_size: f32) -> u32 {
-        let bx = (pos[0] / cell_size).floor() as i32 + GPU_HASH_GRID_NX / 2;
-        let by = (pos[1] / cell_size).floor() as i32 + GPU_HASH_GRID_NY / 2;
-        let bz = (pos[2] / cell_size).floor() as i32 + GPU_HASH_GRID_NZ / 2;
-        let bx_c = bx.clamp(0, GPU_HASH_GRID_NX - 1);
-        let by_c = by.clamp(0, GPU_HASH_GRID_NY - 1);
-        let bz_c = bz.clamp(0, GPU_HASH_GRID_NZ - 1);
-        (bx_c + by_c * GPU_HASH_GRID_NX + bz_c * GPU_HASH_GRID_NX * GPU_HASH_GRID_NY) as u32
+    pub fn bucket_id_of(pos: [f32; 3], cell_size: f32, world_half_xy: [f32; 2]) -> u32 {
+        let nx = crate::toroidal_bucket_count(world_half_xy[0], cell_size);
+        let ny = crate::toroidal_bucket_count(world_half_xy[1], cell_size);
+        let bx = crate::toroidal_axis_bucket(pos[0], world_half_xy[0], nx);
+        let by = crate::toroidal_axis_bucket(pos[1], world_half_xy[1], ny);
+        let bz = ((pos[2] / cell_size).floor() as i32 + GPU_HASH_GRID_NZ / 2)
+            .clamp(0, GPU_HASH_GRID_NZ - 1);
+        (bx + by * GPU_HASH_GRID_NX + bz * GPU_HASH_GRID_NX * GPU_HASH_GRID_NY) as u32
     }
 }

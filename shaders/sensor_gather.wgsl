@@ -23,8 +23,6 @@
 const GRID_NX: i32 = 64;
 const GRID_NY: i32 = 32;
 const GRID_NZ: i32 = 4;
-const HALF_NX: i32 = 32;
-const HALF_NY: i32 = 16;
 const HALF_NZ: i32 = 2;
 
 struct SensorParams {
@@ -50,7 +48,9 @@ struct SensorParams {
     // Sprint 195: current sim tick — seeds the whisker transduction noise.
     // _pad rounds the uniform struct to 80 bytes (mirrors SensorParamsGpu).
     tick: u32,
-    _pad0: u32,
+    // 2026-10: row stride of `bond_partner_idx` (MAX_BONDS_PER_CELL). 0 turns
+    // the bonded-partner exclusion off (legacy / test paths without bonds).
+    bonds_per_cell: u32,
     _pad1: u32,
     _pad2: u32,
 }
@@ -86,6 +86,20 @@ struct SensorParams {
 // layout [deflection0..6, velocity0..6]. Persistent across ticks (owned
 // by CellsGpu::whisker_state_buf), mutated in place below.
 @group(0) @binding(18) var<storage, read_write> whisker_state: array<f32>;
+// 2026-10 pack perception: resolved bond partner indices (n × bonds_per_cell,
+// -1 = empty slot). The nearest-cell target skips bonded partners: a cell held
+// in contact with its tissue would otherwise never "see" anything but them.
+@group(0) @binding(19) var<storage, read> bond_partner_idx: array<i32>;
+
+fn is_bond_partner(i: u32, j: u32) -> bool {
+    let base = i * params.bonds_per_cell;
+    for (var s: u32 = 0u; s < params.bonds_per_cell; s = s + 1u) {
+        if (bond_partner_idx[base + s] == i32(j)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 // Toroidal minimum-image displacement (used for both x and y).
 fn min_image_xy(d: f32, half: f32) -> f32 {
@@ -222,21 +236,43 @@ fn raycast_blocked(origin: vec3<f32>, tgt: vec3<f32>) -> bool {
     return false;
 }
 
+// Toroidal bucket axis. The bucket count is derived from the world extent so
+// that index wrap coincides with the world seam: n = floor(2·half / cell_size)
+// equal-width buckets of 2·half / n (≥ cell_size), so a walk radius of
+// ceil(R / cell_size) buckets still covers R. Only the first n ≤ GRID_N slots
+// per axis are populated.
+fn axis_bucket_count(half: f32, cell_size: f32) -> i32 {
+    return max(i32(floor(2.0 * half / cell_size + 1e-3)), 1);
+}
+
+fn wrap_axis(pos: f32, half: f32) -> f32 {
+    let w = 2.0 * half;
+    return pos - floor((pos + half) / w) * w;
+}
+
+fn axis_bucket_of(pos_w: f32, half: f32, n: i32) -> i32 {
+    let cs_eff = 2.0 * half / f32(n);
+    return clamp(i32(floor((pos_w + half) / cs_eff)), 0, n - 1);
+}
+
+// Bucket visited at step k of a toroidal walk spanning min(2·r_cells + 1, n)
+// buckets around `center` — every bucket is hit at most once for any radius.
+// The dividend is biased by a multiple of n so `%` never sees a negative lhs:
+// signed `%` with a negative dividend wraps as unsigned on some GPU stacks.
+fn walk_bucket(center: i32, r_cells: i32, k: i32, n: i32) -> i32 {
+    let bias = n * (r_cells / n + 1);
+    return (center - r_cells + k + bias) % n;
+}
+
 // Bucket coordinates for a position. xy is wrapped to [-half, half) before
 // bucketing (toroidal); z is clamped (not toroidal).
 fn bucket_coords_of(pos: vec3<f32>) -> vec3<i32> {
-    let wx = 2.0 * params.world_half_x;
-    let wy = 2.0 * params.world_half_y;
-    let pos_wx = pos.x - floor((pos.x + params.world_half_x) / wx) * wx;
-    let pos_wy = pos.y - floor((pos.y + params.world_half_y) / wy) * wy;
-    let bx = i32(floor(pos_wx / params.hash_cell_size)) + HALF_NX;
-    let by = i32(floor(pos_wy / params.hash_cell_size)) + HALF_NY;
-    let bz = i32(floor(pos.z / params.hash_cell_size)) + HALF_NZ;
-    return vec3<i32>(
-        clamp(bx, 0, GRID_NX - 1),
-        clamp(by, 0, GRID_NY - 1),
-        clamp(bz, 0, GRID_NZ - 1),
-    );
+    let nx = axis_bucket_count(params.world_half_x, params.hash_cell_size);
+    let ny = axis_bucket_count(params.world_half_y, params.hash_cell_size);
+    let bx = axis_bucket_of(wrap_axis(pos.x, params.world_half_x), params.world_half_x, nx);
+    let by = axis_bucket_of(wrap_axis(pos.y, params.world_half_y), params.world_half_y, ny);
+    let bz = clamp(i32(floor(pos.z / params.hash_cell_size)) + HALF_NZ, 0, GRID_NZ - 1);
+    return vec3<i32>(bx, by, bz);
 }
 
 // Field grid constants — computed once and reused across all gradient samples.
@@ -258,7 +294,17 @@ struct FieldSample {
     vibration: f32,
 };
 
-// Single-position sample of all five grids. xy is toroidal (modulo wrap); z
+// Wrap a world coordinate into [0, 2·half) before bucketing: signed `%` with a
+// negative dividend is not portable across GPU stacks, so the index is made
+// non-negative in float space and only clamped afterwards.
+fn wrapped_axis_index(pos_axis: f32, half: f32, inv_cell: f32, n: i32) -> i32 {
+    let w = 2.0 * half;
+    let shifted = pos_axis + half;
+    let wrapped = shifted - floor(shifted / w) * w;
+    return clamp(i32(floor(wrapped * inv_cell)), 0, n - 1);
+}
+
+// Single-position sample of all five grids. xy is toroidal (wrapped); z
 // out of range yields a zero triple (matches CPU SmellField sample-on-bounds).
 // All fields share the same resolution + world_half (renderer/headless both
 // allocate them on the same FieldGpu shape), so one addressing pass serves
@@ -268,10 +314,8 @@ fn sample_all_at(pos: vec3<f32>, fc: FieldConsts) -> FieldSample {
     if (zi < 0 || zi >= fc.nz) {
         return FieldSample(0.0, 0.0, 0.0, 0.0, 0.0);
     }
-    let xi_raw = i32(floor((pos.x + params.field_world_half_x) * fc.inv_cell_x));
-    let yi_raw = i32(floor((pos.y + params.field_world_half_y) * fc.inv_cell_y));
-    let xi = ((xi_raw % fc.nx) + fc.nx) % fc.nx;
-    let yi = ((yi_raw % fc.ny) + fc.ny) % fc.ny;
+    let xi = wrapped_axis_index(pos.x, params.field_world_half_x, fc.inv_cell_x, fc.nx);
+    let yi = wrapped_axis_index(pos.y, params.field_world_half_y, fc.inv_cell_y, fc.ny);
     let idx = u32(zi * fc.nx * fc.ny + yi * fc.nx + xi);
     return FieldSample(
         bitcast<f32>(smell_grid[idx]),
@@ -296,16 +340,16 @@ fn sensor_gather(@builtin(global_invocation_id) gid: vec3<u32>) {
     let vr = vision_radii[i];
     let vr2 = vr * vr;
 
-    // Resolve center bucket once and walk neighbors via integer ±wrap on xy
-    // (z clamped). Replaces the per-iteration bucket_id_wrapped() chain.
-    // Assumes r_cells < GRID_N/2 (vision radius < world half-extent).
+    // Resolve the center bucket once; the xy walk wraps at the world seam. The
+    // span is capped at the populated bucket count per axis so a vision radius
+    // beyond half the world never revisits a bucket (which would double-count
+    // neighbors and inflate `neighbors_count`).
     let center = bucket_coords_of(pos_i);
-    // Cap the swept half-window at ⌊(GRID_NY-1)/2⌋ so the toroidal xy wrap below
-    // can never land on the same bucket twice (which would double-count
-    // neighbors and inflate `neighbors_count`). GRID_NY is the tighter wrapped
-    // axis. The world's reachable extent sits well inside this bound, so normal
-    // vision is unaffected — only a pathologically large vision_radius clamps.
-    let r_cells = min(i32(ceil(vr / params.hash_cell_size)), (GRID_NY - 1) / 2);
+    let r_cells = i32(ceil(vr / params.hash_cell_size));
+    let nx = axis_bucket_count(params.world_half_x, params.hash_cell_size);
+    let ny = axis_bucket_count(params.world_half_y, params.hash_cell_size);
+    let span_x = min(2 * r_cells + 1, nx);
+    let span_y = min(2 * r_cells + 1, ny);
 
     // Cell scan accumulators.
     var best_cell_d2 = vr2 + 1.0;
@@ -335,33 +379,31 @@ fn sensor_gather(@builtin(global_invocation_id) gid: vec3<u32>) {
     let bz_hi = min(center.z + r_cells, GRID_NZ - 1);
     // Corner-bucket cull: the (2·r_cells+1)³ cube circumscribes the vision
     // sphere, so ~⅓ of its buckets lie entirely beyond `vr`. A bucket at
-    // offset (dx,dy,dz) is at least `max(|·|-1,0)` buckets away on each
-    // axis from any point in the centre bucket — if that lower bound
-    // exceeds `vr` the bucket cannot hold an in-vision cell or food, so it
-    // is skipped. Conservative: never culls a reachable bucket → no
-    // behaviour change.
+    // circular offset c on an axis is at least `max(c-1,0)` buckets (each
+    // ≥ hash_cell_size wide) away from any point in the centre bucket — if
+    // that lower bound exceeds `vr` the bucket cannot hold an in-vision cell
+    // or food, so it is skipped. Conservative: never culls a reachable
+    // bucket → no behaviour change.
     let vr_cells = vr / params.hash_cell_size;
     let vr_cells_2 = vr_cells * vr_cells;
     for (var bz = bz_lo; bz <= bz_hi; bz = bz + 1) {
         let z_term = f32(max(abs(bz - center.z) - 1, 0));
         let z_contrib = z_term * z_term;
-        for (var dy = -r_cells; dy <= r_cells; dy = dy + 1) {
-            let y_term = f32(max(abs(dy) - 1, 0));
+        for (var ky = 0; ky < span_y; ky = ky + 1) {
+            let ady = abs(ky - r_cells) % ny;
+            let y_term = f32(max(min(ady, ny - ady) - 1, 0));
             let zy_contrib = z_contrib + y_term * y_term;
             if (zy_contrib > vr_cells_2) {
                 continue;
             }
-            var by = center.y + dy;
-            if (by < 0) { by = by + GRID_NY; }
-            else if (by >= GRID_NY) { by = by - GRID_NY; }
-            for (var dx = -r_cells; dx <= r_cells; dx = dx + 1) {
-                let x_term = f32(max(abs(dx) - 1, 0));
+            let by = walk_bucket(center.y, r_cells, ky, ny);
+            for (var kx = 0; kx < span_x; kx = kx + 1) {
+                let adx = abs(kx - r_cells) % nx;
+                let x_term = f32(max(min(adx, nx - adx) - 1, 0));
                 if (zy_contrib + x_term * x_term > vr_cells_2) {
                     continue;
                 }
-                var bx = center.x + dx;
-                if (bx < 0) { bx = bx + GRID_NX; }
-                else if (bx >= GRID_NX) { bx = bx - GRID_NX; }
+                let bx = walk_bucket(center.x, r_cells, kx, nx);
                 let b = u32(bx + by * GRID_NX + bz * GRID_NX * GRID_NY);
 
                 // Cell scan: nearest neighbor + count.
@@ -390,6 +432,11 @@ fn sensor_gather(@builtin(global_invocation_id) gid: vec3<u32>) {
                             continue;
                         }
                         neighbors_count = neighbors_count + 1u;
+                        // Bonded partners still crowd the cell (density) but
+                        // are not a target: skip them for the nearest-cell slot.
+                        if (is_bond_partner(i, j)) {
+                            continue;
+                        }
                         if (d2 < best_cell_d2) {
                             best_cell_d2 = d2;
                             best_cell_dx = dxf;

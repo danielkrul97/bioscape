@@ -17,7 +17,17 @@ use super::super::resources::{
 
 pub(crate) fn sim_tick(mut sim_world: ResMut<SimWorld>, mut sim_rng: ResMut<SimRng>) {
     let rng = &mut sim_rng.0;
-    let gen_ended = sim_world.0.tick(rng);
+    // Split-phase fused tick: finish the chain submitted last FixedUpdate,
+    // then submit this tick's chain and return, so the GPU computes it while
+    // Bevy extracts and renders the frame. The visual mirror always shows the
+    // last finished tick either way.
+    let gen_ended = if sim_world.0.fused_tick_enabled() {
+        let finished = sim_world.0.finish_pending_tick(rng);
+        sim_world.0.tick_begin(rng);
+        finished
+    } else {
+        sim_world.0.tick(rng)
+    };
     // The CPU vibration shadow is refreshed lazily by `update_stats_overlay`
     // (its only consumer) — a per-tick GPU grid readback here meant a full
     // `Wait` barrier spent feeding a throttled debug HUD.
@@ -41,6 +51,7 @@ pub(crate) fn sim_tick(mut sim_world: ResMut<SimWorld>, mut sim_rng: ResMut<SimR
         world.solo_attack_gain_sum_gen = 0.0;
         world.swarm_attacks_gen = 0;
         world.pack_attacks_gen = 0;
+        world.flank_attacks_gen = 0;
         world.attack_victims_gen = 0;
         world.coop_food_solved_gen = 0;
         world.coop_food_failed_gen = 0;

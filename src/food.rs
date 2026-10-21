@@ -36,8 +36,8 @@ pub const CARRION_FOOD_VALUE: f32 = 30.0;
 
 // Cooperative food node — a high-value spawn that yields nothing until a
 // complementary-signal *handshake* happens between co-present cells. The node
-// reads each present cell's two bond-message emissions (out[12] = signal A,
-// out[13] = signal B); it unlocks only when at least one cell signals role A and
+// reads each present cell's two handshake emissions (out[HANDSHAKE_A_OUTPUT] =
+// signal A, out[HANDSHAKE_B_OUTPUT] = signal B — slots 12/13); it unlocks only when at least one cell signals role A and
 // a *distinct* cell signals role B at the same time, and rewards only the
 // role-players (co-present non-signalers — free-riders — get nothing). This is
 // the social-coevolution loop: a cell's payoff is contingent on another cell
@@ -170,7 +170,7 @@ pub fn try_trigger_coop(coop: &mut CoopFood, cells: &mut [Cell]) -> bool {
 
 /// Evaluate the complementary-signal handshake among the cells currently present
 /// at a coop node. `present` is `(idx, a, b)` per cell, where `a`/`b` are the raw
-/// signal-A (`out[12]`) and signal-B (`out[13]`) emissions (rectified here). A
+/// signal-A (`out[HANDSHAKE_A_OUTPUT]`) and signal-B (`out[HANDSHAKE_B_OUTPUT]`) emissions (rectified here). A
 /// cell *provides* role A when `a ≥ T` and role B when `b ≥ T` (non-exclusive —
 /// a cell may provide both). The handshake unlocks only when both roles are
 /// covered by at least two *distinct* present cells; it then returns every

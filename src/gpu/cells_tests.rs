@@ -860,3 +860,106 @@ fn cells_gpu_swap_to_moves_persistent_state_with_the_cell() {
     assert_eq!(moved_models[1], 1, "neuron model must move with the cell");
     assert_eq!(moved_models[0], 0);
 }
+
+#[test]
+fn cells_gpu_step_reads_own_body_dims_per_cell() {
+    use crate::{AGE_DECAY_PER_SEC, BODY_COST_EXPONENT, BODY_COST_FACTOR, FIXED_TIMESTEP_HZ};
+    let ctx = match try_ctx() {
+        Some(c) => c,
+        None => return,
+    };
+    let n = 8;
+    let cells = CellsGpu::with_context(&ctx, n);
+    let mut step = StepGpu::with_context(&ctx, n).expect("step init");
+    let zeros = vec![0.0_f32; n];
+    let energies = vec![100.0_f32; n];
+    let body_dims: Vec<[f32; 3]> = (0..n)
+        .map(|i| {
+            let k = (n - i) as f32;
+            [1.0 + 0.5 * k, 2.0 + 0.25 * k, 0.5 + 0.75 * k]
+        })
+        .collect();
+    cells.upload_positions(&vec![[0.0_f32; 3]; n]);
+    cells.upload_velocities(&vec![[0.0_f32; 3]; n]);
+    let ones = vec![1.0_f32; n];
+    cells.upload_metadata(&energies, &zeros, &zeros, &ones, &ones);
+    cells.upload_angular_pitch(&zeros, &zeros);
+    cells.upload_age_cooldown(&vec![0_u32; n], &vec![0_u32; n]);
+    cells.upload_body_dims(&body_dims);
+    cells.upload_aux(&vec![[0.0_f32; 4]; n]);
+
+    let dt = 1.0_f32 / FIXED_TIMESTEP_HZ;
+    let params = StepParamsGpu {
+        dt,
+        world_half_x: 500.0,
+        world_half_y: 500.0,
+        world_half_z: 0.0,
+        body_cost_factor: BODY_COST_FACTOR,
+        age_decay_per_sec: AGE_DECAY_PER_SEC,
+        fixed_timestep_hz: FIXED_TIMESTEP_HZ,
+        pitch_clamp: core::f32::consts::FRAC_PI_6 * 0.5,
+        ..StepParamsGpu::default()
+    };
+    let thermal_grid = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test-thermal-grid"),
+        size: 16,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    step.dispatch_with_cells(&cells, n, params, &thermal_grid);
+
+    let mut inputs = Vec::new();
+    let mut hidden = Vec::new();
+    let mut outputs = Vec::new();
+    let mut velocities = Vec::new();
+    let mut angular = Vec::new();
+    let mut pitch = Vec::new();
+    let mut headings = Vec::new();
+    let mut pitches = Vec::new();
+    let mut positions = Vec::new();
+    let mut ages = Vec::new();
+    let mut cooldowns = Vec::new();
+    let mut energies_out = Vec::new();
+    cells.download_full_batch_into(
+        n,
+        true,
+        &mut inputs,
+        &mut hidden,
+        &mut outputs,
+        &mut velocities,
+        &mut angular,
+        &mut pitch,
+        &mut headings,
+        &mut pitches,
+        &mut positions,
+        &mut ages,
+        &mut cooldowns,
+        &mut energies_out,
+    );
+
+    // Mirror of CPU `Cell::apply_energy_costs` with every drain except the
+    // Kleiber body maintenance zeroed (zero velocity / vision / spikes / shell).
+    let aging_factor = 1.0 + AGE_DECAY_PER_SEC * (1.0 / FIXED_TIMESTEP_HZ);
+    let expected_drop: Vec<f32> = body_dims
+        .iter()
+        .map(|d| {
+            (d[0] * d[1] * d[2]).powf(BODY_COST_EXPONENT) * BODY_COST_FACTOR * aging_factor * dt
+        })
+        .collect();
+    for i in 0..n {
+        let drop = energies[i] - energies_out[i];
+        assert!(
+            (drop - expected_drop[i]).abs() < 1e-4,
+            "cell {i}: energy drop gpu={drop} expected={} (dims {:?})",
+            expected_drop[i],
+            body_dims[i]
+        );
+    }
+    for i in 1..n {
+        assert!(
+            energies_out[i - 1] < energies_out[i],
+            "cell {} (larger volume) must drain more than cell {i}",
+            i - 1
+        );
+    }
+}

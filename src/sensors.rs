@@ -102,7 +102,7 @@ pub fn populate_brain_inputs(
     inputs[24] = tanh_fast_scalar(sensors.pheromone_grads[2][0] * PHEROMONE_NORMALIZATION_GAIN);
     inputs[25] = tanh_fast_scalar(sensors.pheromone_grads[2][1] * PHEROMONE_NORMALIZATION_GAIN);
     inputs[26] = tanh_fast_scalar(sensors.pheromone_grads[2][2] * PHEROMONE_NORMALIZATION_GAIN);
-    // Bond-mediated communication inbox (mean of partners' last_outputs[12..14]).
+    // Bond-mediated communication inbox (mean of partners' message outputs 15/16).
     // Computed pre-brain_act by `pool_bond_messages`. Solo cells: 0.
     for k in 0..N_BOND_MSG_CHANNELS {
         inputs[27 + k] = cell.bonded_inbox[k];
@@ -284,10 +284,14 @@ where
     acc
 }
 
-/// Bond-mediated message inbox. Mean over bonded peers' last_outputs[12..14]
-/// (= partner brain message channels). Solo cell vrátí [0; N]. Used jako
+/// Bond-mediated message inbox. Mean over bonded peers'
+/// `last_outputs[BOND_MSG_OUTPUT_BASE..+N_BOND_MSG_CHANNELS]` (= partner brain
+/// message channels, outputs 15/16). Solo cell vrátí [0; N]. Used jako
 /// pre-brain_act pass: caller assigns výsledek do `cell.bonded_inbox`,
 /// `populate_brain_inputs` ho čte do slots [27..29].
+///
+/// 2026-10 fix: the old `BRAIN_OUTPUTS - N + k` indexing silently read the
+/// handshake-B and vibration-emit outputs once slot 14 was appended.
 pub fn pool_bond_messages<F>(cell: &Cell, lookup_partner_outputs: F) -> [f32; N_BOND_MSG_CHANNELS]
 where
     F: Fn(u64) -> Option<[f32; BRAIN_OUTPUTS]>,
@@ -297,7 +301,7 @@ where
     for slot in cell.bonds.iter().flatten() {
         if let Some(partner_outputs) = lookup_partner_outputs(slot.other_cell_id) {
             for k in 0..N_BOND_MSG_CHANNELS {
-                acc[k] += partner_outputs[BRAIN_OUTPUTS - N_BOND_MSG_CHANNELS + k];
+                acc[k] += partner_outputs[BOND_MSG_OUTPUT_BASE + k];
             }
             count += 1.0;
         }

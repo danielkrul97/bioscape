@@ -1,6 +1,9 @@
-// Sprint 138: homeostatic synaptic scaling. Per cell we walk every w1 row
-// (size BRAIN_INPUTS) and every w2 row (size BRAIN_HIDDEN). Rows whose L2
-// norm exceeds `cap` get scaled down to `cap`.
+// Sprint 138: homeostatic synaptic scaling. Per cell we walk the active w1
+// rows `[0, hidden_n)` over columns `[0, BRAIN_INPUTS_SENSORY + hidden_n)`
+// and every w2 row over columns `[0, hidden_n)`. Rows whose L2 norm exceeds
+// `cap` get scaled down to `cap`. Dead-zone rows / columns hold inert
+// CPPN-decoded values the forward pass never reads; they must not enter the
+// norms nor be rescaled.
 //
 // Sprint 188: combined with per-tick multiplicative weight decay (`decay`).
 // The fused scale `(1 - decay) × min(1, cap × rsqrt(sum_sq))` runs every
@@ -17,12 +20,12 @@
 const BRAIN_INPUTS: u32 = 85u;
 const BRAIN_INPUTS_SENSORY: u32 = 40u;
 const BRAIN_HIDDEN: u32 = 45u;
-const BRAIN_OUTPUTS: u32 = 15u;
+const BRAIN_OUTPUTS: u32 = 17u;
 const W1_OFFSET: u32 = 0u;
 const B1_OFFSET: u32 = 3825u;        // BRAIN_HIDDEN * BRAIN_INPUTS
 const W2_OFFSET: u32 = 3870u;        // B1_OFFSET + BRAIN_HIDDEN
-const B2_OFFSET: u32 = 4545u;        // W2_OFFSET + BRAIN_OUTPUTS * BRAIN_HIDDEN
-const WEIGHTS_PER_CELL: u32 = 4560u; // B2_OFFSET + BRAIN_OUTPUTS
+const B2_OFFSET: u32 = 4635u;        // W2_OFFSET + BRAIN_OUTPUTS * BRAIN_HIDDEN
+const WEIGHTS_PER_CELL: u32 = 4652u; // B2_OFFSET + BRAIN_OUTPUTS
 
 struct Params {
     num_cells: u32,
@@ -40,7 +43,7 @@ struct Params {
 @group(0) @binding(2) var<storage, read> hidden_n: array<u32>;
 
 const W1_LEN: u32 = 3825u;           // BRAIN_HIDDEN * BRAIN_INPUTS
-const W2_LEN: u32 = 675u;            // BRAIN_OUTPUTS * BRAIN_HIDDEN
+const W2_LEN: u32 = 765u;            // BRAIN_OUTPUTS * BRAIN_HIDDEN
 const WG_SIZE: u32 = 64u;
 
 // Two entry points sharing one bind group:
@@ -88,14 +91,16 @@ fn synaptic_scale(
     let b1_base = w_off + B1_OFFSET;
     let w2_base = w_off + W2_OFFSET;
     let b2_base = w_off + B2_OFFSET;
+    let h_n = min(hidden_n[i], BRAIN_HIDDEN);
+    let active_inputs = BRAIN_INPUTS_SENSORY + h_n;
 
     // ---- L1 ----
     for (var e: u32 = tid; e < W1_LEN; e = e + WG_SIZE) {
         stage[e] = brain_weights[w1_base + e];
     }
     workgroupBarrier();
-    if (tid < BRAIN_HIDDEN) {
-        scale_row(tid * BRAIN_INPUTS, BRAIN_INPUTS, cap, decay_keep, floor);
+    if (tid < h_n) {
+        scale_row(tid * BRAIN_INPUTS, active_inputs, cap, decay_keep, floor);
     }
     workgroupBarrier();
     for (var e: u32 = tid; e < W1_LEN; e = e + WG_SIZE) {
@@ -109,7 +114,7 @@ fn synaptic_scale(
     }
     workgroupBarrier();
     if (tid < BRAIN_OUTPUTS) {
-        scale_row(tid * BRAIN_HIDDEN, BRAIN_HIDDEN, cap, decay_keep, floor);
+        scale_row(tid * BRAIN_HIDDEN, h_n, cap, decay_keep, floor);
     }
     workgroupBarrier();
     for (var e: u32 = tid; e < W2_LEN; e = e + WG_SIZE) {
@@ -152,8 +157,8 @@ fn gram_schmidt(@builtin(global_invocation_id) gid: vec3<u32>) {
     // own earlier writes (program-order coherent within a single invocation).
     let gs = params.gs_strength;
     let h_n = min(hidden_n[i], BRAIN_HIDDEN);
+    let active_inputs = BRAIN_INPUTS_SENSORY + h_n;
     if (gs > 0.0 && h_n > 1u) {
-        let active_inputs = BRAIN_INPUTS_SENSORY + h_n;
         // L1: w1 rows [1, h_n) against rows [0, h), columns [0, active_inputs).
         for (var h: u32 = 1u; h < h_n; h = h + 1u) {
             let row_base = w1_base + h * BRAIN_INPUTS;

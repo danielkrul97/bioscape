@@ -6,15 +6,14 @@
 //   scatter     — atomicAdd(counts[bucket]) yields write_pos relative to
 //                 offsets[bucket]; sorted_cells[write_pos] = cell_idx.
 //
-// Bucket grid: 64×32×4 = 8192 buckets covering ±2048 / ±512 / ±128 world
-// units at GRID_CELL_SIZE = 64. World half is ±960 / ±540 / ±2, so the
-// boundary clamps in `bucket_id_of` are a safety net rather than a hot path.
+// Bucket storage is fixed at 64×32×4 = 8192 buckets. The populated xy extent
+// is derived from the world (`axis_bucket_count`): ±960 / ±540 at cell_size 64
+// fills 30 × 16 of the 64 × 32 xy slots, so index wrap lands on the world
+// seam. z covers ±128 world units and is clamped, not wrapped.
 
 const GRID_NX: i32 = 64;
 const GRID_NY: i32 = 32;
 const GRID_NZ: i32 = 4;
-const HALF_NX: i32 = 32;
-const HALF_NY: i32 = 16;
 const HALF_NZ: i32 = 2;
 const NUM_BUCKETS: u32 = 8192u; // GRID_NX * GRID_NY * GRID_NZ
 
@@ -36,20 +35,43 @@ struct Params {
 @group(0) @binding(3) var<storage, read_write> offsets: array<u32>;
 @group(0) @binding(4) var<storage, read_write> sorted_cells: array<u32>;
 
+// Toroidal bucket axis. The bucket count is derived from the world extent so
+// that index wrap coincides with the world seam: n = floor(2·half / cell_size)
+// equal-width buckets of 2·half / n (≥ cell_size), so a walk radius of
+// ceil(R / cell_size) buckets still covers R. Only the first n ≤ GRID_N slots
+// per axis are populated.
+fn axis_bucket_count(half: f32, cell_size: f32) -> i32 {
+    return max(i32(floor(2.0 * half / cell_size + 1e-3)), 1);
+}
+
+fn wrap_axis(pos: f32, half: f32) -> f32 {
+    let w = 2.0 * half;
+    return pos - floor((pos + half) / w) * w;
+}
+
+fn axis_bucket_of(pos_w: f32, half: f32, n: i32) -> i32 {
+    let cs_eff = 2.0 * half / f32(n);
+    return clamp(i32(floor((pos_w + half) / cs_eff)), 0, n - 1);
+}
+
+// Bucket visited at step k of a toroidal walk spanning min(2·r_cells + 1, n)
+// buckets around `center` — every bucket is hit at most once for any radius.
+// The dividend is biased by a multiple of n so `%` never sees a negative lhs:
+// signed `%` with a negative dividend wraps as unsigned on some GPU stacks.
+fn walk_bucket(center: i32, r_cells: i32, k: i32, n: i32) -> i32 {
+    let bias = n * (r_cells / n + 1);
+    return (center - r_cells + k + bias) % n;
+}
+
 // XY uses toroidal wrap (cylinder topology); Z is bounded by the floor/ceiling
 // clamp below.
 fn bucket_id_of(pos: vec3<f32>) -> u32 {
-    let wx = 2.0 * params.world_half_x;
-    let wy = 2.0 * params.world_half_y;
-    let pos_wx = pos.x - floor((pos.x + params.world_half_x) / wx) * wx;
-    let pos_wy = pos.y - floor((pos.y + params.world_half_y) / wy) * wy;
-    let bx = i32(floor(pos_wx / params.cell_size)) + HALF_NX;
-    let by = i32(floor(pos_wy / params.cell_size)) + HALF_NY;
-    let bz = i32(floor(pos.z / params.cell_size)) + HALF_NZ;
-    let bx_c = clamp(bx, 0, GRID_NX - 1);
-    let by_c = clamp(by, 0, GRID_NY - 1);
-    let bz_c = clamp(bz, 0, GRID_NZ - 1);
-    return u32(bx_c + by_c * GRID_NX + bz_c * GRID_NX * GRID_NY);
+    let nx = axis_bucket_count(params.world_half_x, params.cell_size);
+    let ny = axis_bucket_count(params.world_half_y, params.cell_size);
+    let bx = axis_bucket_of(wrap_axis(pos.x, params.world_half_x), params.world_half_x, nx);
+    let by = axis_bucket_of(wrap_axis(pos.y, params.world_half_y), params.world_half_y, ny);
+    let bz = clamp(i32(floor(pos.z / params.cell_size)) + HALF_NZ, 0, GRID_NZ - 1);
+    return u32(bx + by * GRID_NX + bz * GRID_NX * GRID_NY);
 }
 
 @compute @workgroup_size(64)

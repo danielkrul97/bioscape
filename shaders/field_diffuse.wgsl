@@ -7,8 +7,7 @@
 // treats `obstacle_mask[idx] != 0` voxels as zero-flux walls.
 //
 // Deposit lives in `field_deposit.wgsl` and shares the same bind group
-// layout — grid_in must stay `atomic` there for the CAS-based atomic float
-// add. Memory ordering between deposit and diffuse is enforced by the
+// layout. Memory ordering between deposit and diffuse is enforced by the
 // dispatch boundary (separate compute pass on the host).
 
 struct Params {
@@ -43,9 +42,10 @@ struct Params {
 @group(0) @binding(2) var<storage, read_write> grid_in: array<u32>;
 @group(0) @binding(3) var<storage, read_write> grid_out: array<u32>;
 @group(0) @binding(4) var<storage, read> obstacle_mask: array<u32>;
-// Fixed-point deposit accumulator written by field_deposit.wgsl. Decoded and
-// folded into the f32 grid here — keeps the deposit add associative (host
-// zeroes it each step) while diffuse stays the single writer per voxel.
+// Signed fixed-point deposit accumulator written by field_deposit.wgsl (i32
+// bit pattern in a u32 buffer). Decoded and folded into the f32 grid here —
+// keeps the deposit add associative (host zeroes it each step) while diffuse
+// stays the single writer per voxel.
 @group(0) @binding(5) var<storage, read_write> deposit_accum: array<u32>;
 // Sprint 202: per-voxel flow vector (world-units / sec). `flow_active = 0`
 // skips advection and leaves diffuse running like pre-S202.
@@ -55,7 +55,7 @@ const DEPOSIT_FIXED_INV: f32 = 1.0 / 1048576.0;
 
 // Effective field value = persistent f32 grid + this step's decoded deposit.
 fn grid_val(idx: u32) -> f32 {
-    return bitcast<f32>(grid_in[idx]) + f32(deposit_accum[idx]) * DEPOSIT_FIXED_INV;
+    return bitcast<f32>(grid_in[idx]) + f32(bitcast<i32>(deposit_accum[idx])) * DEPOSIT_FIXED_INV;
 }
 
 // Workgroup = one 64-voxel run along x, so a warp's loads of `grid_in` /

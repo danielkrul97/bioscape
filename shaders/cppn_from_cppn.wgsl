@@ -36,20 +36,73 @@ const CPPN_LINK_EXISTS_THRESHOLD: f32 = 0.0;
 const BRAIN_INPUTS_SENSORY: u32 = 40u;
 const BRAIN_INPUTS: u32 = 85u;          // + 45 recurrent
 const BRAIN_HIDDEN: u32 = 45u;
-const BRAIN_OUTPUTS: u32 = 15u;         // 12 motor/morph + 2 bond message + 1 vibration emit
+const BRAIN_OUTPUTS: u32 = 17u;         // 12 motor/morph + 2 handshake + 1 vibration emit + 2 bond message
 const W1_OFFSET: u32 = 0u;
 const B1_OFFSET: u32 = 3825u;
 const W2_OFFSET: u32 = 3870u;
-const B2_OFFSET: u32 = 4545u;
-const WEIGHTS_PER_CELL: u32 = 4560u;
+const B2_OFFSET: u32 = 4635u;
+const WEIGHTS_PER_CELL: u32 = 4652u;
+
+// Gen-0 output biases — same values as `params/brain.rs`, applied by the
+// CPU `apply_innate_biases`.
+const INNATE_THRUST_BIAS: f32 = 2.0;           // b2[1]
+const INNATE_PHEROMONE_BIAS: f32 = 1.0;        // b2[2]
+const INNATE_ATTACK_BIAS: f32 = 0.4;           // b2[6]
+const INNATE_BOND_BIAS: f32 = 2.5;             // b2[9]
+const INNATE_PHEROMONE_AUX_BIAS: f32 = 0.5;    // b2[10], b2[11]
+const INNATE_HANDSHAKE_A_BIAS: f32 = 1.0;      // b2[12]
+const INNATE_HANDSHAKE_B_BIAS: f32 = -1.0;     // b2[13]
+const INNATE_VIBRATION_EMIT_BIAS: f32 = -2.0;  // b2[VIBRATION_EMIT_OUTPUT]
 const VIBRATION_EMIT_OUTPUT: u32 = 14u;
-const INNATE_VIBRATION_EMIT_BIAS: f32 = -2.0;
+
+// Symmetry-breaking init jitter — mirror of `init_jitter` in neural/brain.rs.
+const INIT_JITTER_SIGMA: f32 = 0.05;
+const INIT_JITTER_SEED: u32 = 0xb13ca591u;
+const TAU: f32 = 6.283185307179586;
+
+fn lowbias32(v: u32) -> u32 {
+    var x = v;
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+// Uniform in (0, 1]; numerator and divisor are exact in f32 so the CPU side
+// gets the same value before the transcendental step.
+fn jitter_uniform(x: u32) -> f32 {
+    let h = lowbias32(lowbias32(x ^ INIT_JITTER_SEED));
+    return f32((h >> 8u) + 1u) / 16777216.0;
+}
+
+fn init_jitter(idx: u32) -> f32 {
+    let u1 = jitter_uniform(idx);
+    let u2 = jitter_uniform(idx + 0x9e3779b9u);
+    return sqrt(-2.0 * log(u1)) * cos(TAU * u2) * INIT_JITTER_SIGMA;
+}
+
+fn innate_bias(o: u32) -> f32 {
+    switch o {
+        case 1u: { return INNATE_THRUST_BIAS; }
+        case 2u: { return INNATE_PHEROMONE_BIAS; }
+        case 6u: { return INNATE_ATTACK_BIAS; }
+        case 9u: { return INNATE_BOND_BIAS; }
+        case 10u, 11u: { return INNATE_PHEROMONE_AUX_BIAS; }
+        case 12u: { return INNATE_HANDSHAKE_A_BIAS; }
+        case 13u: { return INNATE_HANDSHAKE_B_BIAS; }
+        case 14u: { return INNATE_VIBRATION_EMIT_BIAS; }
+        // 15u, 16u = bond-message channels: no innate bias (silent start).
+        default: { return 0.0; }
+    }
+}
 
 const NUM_W1: u32 = 3825u;     // BRAIN_HIDDEN × BRAIN_INPUTS
 const NUM_B1: u32 = 45u;       // BRAIN_HIDDEN
-const NUM_W2: u32 = 675u;      // BRAIN_OUTPUTS × BRAIN_HIDDEN
-const NUM_B2: u32 = 15u;       // BRAIN_OUTPUTS
-const QUERIES_PER_CHILD: u32 = 4560u; // NUM_W1 + NUM_B1 + NUM_W2 + NUM_B2
+const NUM_W2: u32 = 765u;      // BRAIN_OUTPUTS × BRAIN_HIDDEN
+const NUM_B2: u32 = 17u;       // BRAIN_OUTPUTS
+const QUERIES_PER_CHILD: u32 = 4652u; // NUM_W1 + NUM_B1 + NUM_W2 + NUM_B2
 
 struct Params {
     num_children: u32,
@@ -179,8 +232,13 @@ fn cppn_forward(cell_idx: u32, inputs: array<f32, 7>) -> vec2<f32> {
 }
 
 @compute @workgroup_size(64)
-fn cppn_from_cppn(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let tid = gid.x;
+fn cppn_from_cppn(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    // 2D grid: a 1D dispatch hits the 65535 workgroups-per-dimension limit
+    // above ~919 children, so the host stacks rows of `nwg.x` workgroups on y.
+    let tid = gid.x + gid.y * (nwg.x * 64u);
     let cell_idx = tid / QUERIES_PER_CHILD;
     if (cell_idx >= params.num_children) {
         return;
@@ -241,14 +299,14 @@ fn cppn_from_cppn(@builtin(global_invocation_id) gid: vec3<u32>) {
     var value: f32 = 0.0;
     if (is_bias) {
         value = out.x * 0.5;
-        // Vibration emit: default silent — bias the b2[14] slot strongly
-        // negative so rectified output starts at 0. Mirrors CPU
-        // `Brain::from_cppn`'s post-jitter bias addition.
-        if (write_offset == B2_OFFSET + VIBRATION_EMIT_OUTPUT) {
-            value = value + INNATE_VIBRATION_EMIT_BIAS;
-        }
     } else if (out.y >= CPPN_LINK_EXISTS_THRESHOLD) {
         value = out.x;
+    }
+    // Same order as the CPU decoder: jitter on every slot, then the innate
+    // output biases on top so they dominate the noise.
+    value = value + init_jitter(write_offset);
+    if (write_offset >= B2_OFFSET) {
+        value = value + innate_bias(write_offset - B2_OFFSET);
     }
 
     brain_weights[weight_base + write_offset] = value;

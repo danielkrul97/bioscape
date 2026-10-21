@@ -38,16 +38,42 @@ pub struct PredateParamsGpu {
     pub bonds_per_cell: u32,
     pub world_half_x: f32,
     pub world_half_y: f32,
-    pub _pad1: u32,
-    pub _pad2: u32,
+    /// 2026-10 flank bonus multiplier (`PACK_FLANK_BONUS`); 0 makes the
+    /// `pack_bonus` pass a no-op.
+    pub flank_bonus: f32,
+    /// Max pairwise cosine between attacker directions that counts as a flank
+    /// (`PACK_FLANK_MIN_COS`).
+    pub flank_min_cos: f32,
+    /// Attack signal of cell `k` lives at `attack_signals[k * attack_stride +
+    /// attack_offset]`: `1 / 0` for the dense per-cell upload, `BRAIN_OUTPUTS /
+    /// ATTACK_OUTPUT` when bound straight to `CellsGpu::last_outputs_buffer`.
+    /// Both are set by the dispatch methods, not the caller.
+    pub attack_stride: u32,
+    pub attack_offset: u32,
+    /// Keeps the uniform block a multiple of 16 B (80 B).
+    pub _pad_tail0: u32,
+    pub _pad_tail1: u32,
 }
+
+// Uniform blocks are laid out in 16 B units; the WGSL `PredateParams` mirror
+// must stay in lockstep.
+const _: () = assert!(std::mem::size_of::<PredateParamsGpu>() == 80);
+
+/// Brain output slot the attack gate reads (`last_outputs[6]`, see the output
+/// map in `params/brain.rs`).
+pub const ATTACK_OUTPUT: usize = 6;
 
 /// Per-victim attacker tracking depth — must match `predate.wgsl::MAX_ATTACKERS_PER_VICTIM`.
 /// Pack metric requires a bonded pair among the attackers; K = 8 is enough to
 /// catch one when a victim is mobbed without blowing up storage.
 pub const MAX_ATTACKERS_PER_VICTIM: usize = 8;
 
-#[derive(Debug, Clone)]
+/// Decode one `PredateResult::victim_attackers` slot into an attacker index.
+pub fn attacker_index(raw: u32) -> Option<u32> {
+    (raw != 0).then_some(!raw)
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct PredateResult {
     pub herd_counts: Vec<u32>,
     pub energy_delta: Vec<f32>,
@@ -65,10 +91,15 @@ pub struct PredateResult {
     /// Sprint 186: per-victim count of distinct attackers this dispatch.
     /// `>= 2` → swarm victim; `>= 1` contributes to `attack_victims_gen`.
     pub victim_attacker_count: Vec<u32>,
-    /// Sprint 186: per-victim, the first `MAX_ATTACKERS_PER_VICTIM` attacker
-    /// indices that hit. Stored as `idx + 1`; `0` = empty slot. Flat layout
+    /// Sprint 186: per-victim, the `MAX_ATTACKERS_PER_VICTIM` smallest attacker
+    /// indices that hit, ascending. Stored as the complement key `!idx`; `0` =
+    /// empty slot — decode with [`attacker_index`]. Flat layout
     /// `victim_attackers[j * K + k]`.
     pub victim_attackers: Vec<u32>,
+    /// 2026-10: per-victim 1 when the victim was hit from ≥2 sides this tick
+    /// (flank bonus fired; already folded into `energy_delta` /
+    /// `attacker_gain_sum`).
+    pub flank_victims: Vec<u32>,
 }
 
 pub struct PredateGpu {
@@ -77,6 +108,8 @@ pub struct PredateGpu {
     pipeline_bucket_min: wgpu::ComputePipeline,
     pipeline_herd: wgpu::ComputePipeline,
     pipeline_attack: wgpu::ComputePipeline,
+    /// 2026-10: per-victim flank bonus pass (after `attack`).
+    pipeline_pack: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     capacity: usize,
     params_buf: wgpu::Buffer,
@@ -130,6 +163,9 @@ pub struct PredateGpu {
     attack_gates_m: RowMirror,
     predation_size_ratios_m: RowMirror,
     lineage_ids_m: RowMirror,
+    /// Cell count of the dispatch recorded by the last `record` and not yet
+    /// read back by `await_result`.
+    pending_cells: Option<usize>,
     bg: BindGroupCache,
 }
 
@@ -153,10 +189,13 @@ impl PredateGpu {
             label: Some("predate"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../../shaders/predate.wgsl").into()),
         });
-        // 23 bindings: 1 uniform + 22 storage. Read-only: 1..=7, 11..=12,
-        // 18..=20 (per-cell aggression), 21 (bond_partner_idx), 22 (lineage_ids).
-        // Read_write: 8 (herd_counts), 9..=10 (energy/damage atomic), 13..=16
-        // (Sprint 186 diagnostics), 17 (bucket min radius).
+        // 23 bindings: 1 uniform + 22 storage (= the device limit; the 2026-10
+        // flank pass therefore reuses `energy_gain` / `attacker_gain_sum` as
+        // fixed-point accumulators and bit 31 of `victim_attacker_count`).
+        // Read-only: 1..=7, 11..=12, 18..=20 (per-cell aggression), 21
+        // (bond_partner_idx), 22 (lineage_ids). Read_write: 8 (herd_counts),
+        // 9..=10 (energy/damage atomic), 13..=16 (Sprint 186 diagnostics),
+        // 17 (bucket min radius).
         let entries: Vec<wgpu::BindGroupLayoutEntry> = (0..23)
             .map(|i| {
                 let ty = if i == 0 {
@@ -213,6 +252,14 @@ impl PredateGpu {
             layout: Some(&pipeline_layout),
             module: &shader,
             entry_point: Some("attack"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let pipeline_pack = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("predate-pack-bonus-pipeline"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("pack_bonus"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
@@ -282,6 +329,7 @@ impl PredateGpu {
             pipeline_bucket_min,
             pipeline_herd,
             pipeline_attack,
+            pipeline_pack,
             bind_group_layout,
             capacity,
             params_buf,
@@ -318,6 +366,7 @@ impl PredateGpu {
             attack_gates_m: RowMirror::new(),
             predation_size_ratios_m: RowMirror::new(),
             lineage_ids_m: RowMirror::new(),
+            pending_cells: None,
             bg: BindGroupCache::new(),
         })
     }
@@ -349,55 +398,145 @@ impl PredateGpu {
         params: PredateParamsGpu,
     ) -> PredateResult {
         let n = positions.len();
-        assert!(n <= self.capacity, "predate capacity overflow");
+        assert_eq!(headings.len(), n);
         assert_eq!(pitches.len(), n);
-        assert_eq!(spike_counts.len(), n);
-        assert_eq!(spikes_packed.len(), n * SPIKE_SLOTS);
-        assert_eq!(attack_gates.len(), n);
-        assert_eq!(predation_size_ratios.len(), n);
-        assert_eq!(defense_pool.len(), n);
-        assert_eq!(lineage_ids.len(), n);
-        if n == 0 {
-            return PredateResult {
-                herd_counts: Vec::new(),
-                energy_delta: Vec::new(),
-                damage_delta: Vec::new(),
-                total_events: 0,
-                attacker_event_count: Vec::new(),
-                attacker_gain_sum: Vec::new(),
-                victim_attacker_count: Vec::new(),
-                victim_attackers: Vec::new(),
-            };
-        }
+        assert_eq!(attack_signals.len(), n);
         let mut params = params;
-        params.num_cells = n as u32;
+        params.attack_stride = 1;
+        params.attack_offset = 0;
+        if !self.prepare(
+            n,
+            eff_radii,
+            spikes_packed,
+            spike_counts,
+            attack_gates,
+            predation_size_ratios,
+            defense_pool,
+            lineage_ids,
+            params,
+        ) {
+            return PredateResult::default();
+        }
 
         self.pos_packed.clear();
         self.pos_packed.reserve(n * 3);
         for p in positions {
             self.pos_packed.extend_from_slice(p);
         }
+        self.queue
+            .write_buffer(&self.pos_buf, 0, bytemuck::cast_slice(&self.pos_packed));
+        self.queue
+            .write_buffer(&self.headings_buf, 0, bytemuck::cast_slice(headings));
+        self.queue
+            .write_buffer(&self.attack_buf, 0, bytemuck::cast_slice(attack_signals));
+        self.queue
+            .write_buffer(&self.pitches_buf, 0, bytemuck::cast_slice(pitches));
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("predate-encoder"),
+            });
+        self.record(&mut encoder, n, None, cell_hash, bond_partner_idx_buf);
+        self.queue.submit(Some(encoder.finish()));
+        self.await_result()
+    }
+
+    /// Fused-tick variant of `compute`: positions / headings / pitches are
+    /// copied on-device from `cells_gpu` (so they can be the output of
+    /// earlier passes in the same encoder) and the attack strength is read
+    /// straight out of `cells_gpu.last_outputs_buffer()`. Records into the
+    /// caller's encoder without submitting; pair with `await_result` after
+    /// the caller's submit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_from_cells(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        cells_gpu: &CellsGpu,
+        n: usize,
+        eff_radii: &[f32],
+        spikes_packed: &[[f32; 4]],
+        spike_counts: &[u32],
+        attack_gates: &[f32],
+        predation_size_ratios: &[f32],
+        defense_pool: &[f32],
+        lineage_ids: &[u32],
+        cell_hash: &SpatialHashGpu,
+        bond_partner_idx_buf: &wgpu::Buffer,
+        params: PredateParamsGpu,
+    ) {
+        let mut params = params;
+        params.attack_stride = BRAIN_OUTPUTS as u32;
+        params.attack_offset = ATTACK_OUTPUT as u32;
+        if !self.prepare(
+            n,
+            eff_radii,
+            spikes_packed,
+            spike_counts,
+            attack_gates,
+            predation_size_ratios,
+            defense_pool,
+            lineage_ids,
+            params,
+        ) {
+            return;
+        }
+        let bytes = (n as u64) * 4;
+        encoder.copy_buffer_to_buffer(cells_gpu.position_buffer(), 0, &self.pos_buf, 0, bytes * 3);
+        encoder.copy_buffer_to_buffer(cells_gpu.heading_buffer(), 0, &self.headings_buf, 0, bytes);
+        encoder.copy_buffer_to_buffer(cells_gpu.pitch_buffer(), 0, &self.pitches_buf, 0, bytes);
+        self.record(
+            encoder,
+            n,
+            Some(cells_gpu.last_outputs_buffer()),
+            cell_hash,
+            bond_partner_idx_buf,
+        );
+    }
+
+    /// Validates, writes params and uploads the per-cell arrays common to
+    /// both dispatch paths. Returns `false` for an empty population (nothing
+    /// to dispatch).
+    #[allow(clippy::too_many_arguments)]
+    fn prepare(
+        &mut self,
+        n: usize,
+        eff_radii: &[f32],
+        spikes_packed: &[[f32; 4]],
+        spike_counts: &[u32],
+        attack_gates: &[f32],
+        predation_size_ratios: &[f32],
+        defense_pool: &[f32],
+        lineage_ids: &[u32],
+        params: PredateParamsGpu,
+    ) -> bool {
+        assert!(n <= self.capacity, "predate capacity overflow");
+        assert_eq!(eff_radii.len(), n);
+        assert_eq!(spike_counts.len(), n);
+        assert_eq!(spikes_packed.len(), n * SPIKE_SLOTS);
+        assert_eq!(attack_gates.len(), n);
+        assert_eq!(predation_size_ratios.len(), n);
+        assert_eq!(defense_pool.len(), n);
+        assert_eq!(lineage_ids.len(), n);
+        self.pending_cells = None;
+        if n == 0 {
+            return false;
+        }
+        let mut params = params;
+        params.num_cells = n as u32;
 
         self.queue
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
-        self.queue
-            .write_buffer(&self.pos_buf, 0, bytemuck::cast_slice(&self.pos_packed));
         self.eff_radii_m
             .upload(&self.queue, &self.eff_radii_buf, eff_radii, 1);
-        self.queue
-            .write_buffer(&self.headings_buf, 0, bytemuck::cast_slice(headings));
         self.spikes_packed_m.upload(
             &self.queue,
             &self.spikes_packed_buf,
             spikes_packed,
             SPIKE_SLOTS,
         );
-        self.queue
-            .write_buffer(&self.attack_buf, 0, bytemuck::cast_slice(attack_signals));
         self.spike_counts_m
             .upload(&self.queue, &self.spike_counts_buf, spike_counts, 1);
-        self.queue
-            .write_buffer(&self.pitches_buf, 0, bytemuck::cast_slice(pitches));
         self.attack_gates_m
             .upload(&self.queue, &self.attack_gates_buf, attack_gates, 1);
         self.predation_size_ratios_m.upload(
@@ -413,7 +552,21 @@ impl PredateGpu {
         );
         self.lineage_ids_m
             .upload(&self.queue, &self.lineage_ids_buf, lineage_ids, 1);
+        true
+    }
 
+    /// Records the clears, the four passes and the readback copies for `n`
+    /// cells. `attack_src` overrides the dense `attack_buf` (the bind-group
+    /// cache keys on buffer identity, so both sources coexist).
+    fn record(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        n: usize,
+        attack_src: Option<&wgpu::Buffer>,
+        cell_hash: &SpatialHashGpu,
+        bond_partner_idx_buf: &wgpu::Buffer,
+    ) {
+        let attack_buf = attack_src.unwrap_or(&self.attack_buf);
         let bind_group = self.bg.get(
             &self.device,
             &self.bind_group_layout,
@@ -424,7 +577,7 @@ impl PredateGpu {
                 &self.eff_radii_buf,
                 &self.headings_buf,
                 &self.spikes_packed_buf,
-                &self.attack_buf,
+                attack_buf,
                 cell_hash.offsets_buffer(),
                 cell_hash.sorted_buffer(),
                 &self.herd_buf,
@@ -445,11 +598,6 @@ impl PredateGpu {
             ],
         );
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("predate-encoder"),
-            });
         // Atomic accumulators and diagnostics start from zero each dispatch.
         let zero_len = Some((n * 4) as u64);
         encoder.clear_buffer(&self.herd_buf, 0, zero_len);
@@ -463,7 +611,8 @@ impl PredateGpu {
             0,
             Some((n * MAX_ATTACKERS_PER_VICTIM * 4) as u64),
         );
-        let workgroups = ((n as u32) + 63) / 64;
+
+        let workgroups = (n as u32).div_ceil(64);
         // NUM_BUCKETS = 8192 → 128 workgroups of 64 threads each.
         const NUM_BUCKETS_WG: u32 = 8192 / 64;
         {
@@ -490,6 +639,17 @@ impl PredateGpu {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline_attack);
+            pass.set_bind_group(0, bind_group, &[]);
+            pass.dispatch_workgroups(workgroups, 1, 1);
+        }
+        {
+            // 2026-10: flank bonus — reads the attacker slots the attack pass
+            // just filled, so it must be its own pass.
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("predate-pack-bonus-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline_pack);
             pass.set_bind_group(0, bind_group, &[]);
             pass.dispatch_workgroups(workgroups, 1, 1);
         }
@@ -526,7 +686,17 @@ impl PredateGpu {
             0,
             victim_attackers_bytes,
         );
-        self.queue.submit(Some(encoder.finish()));
+        self.pending_cells = Some(n);
+    }
+
+    /// Map and decode the readback of the last recorded dispatch (blocks
+    /// until the GPU finished it). Empty when nothing was recorded.
+    pub fn await_result(&mut self) -> PredateResult {
+        let Some(n) = self.pending_cells.take() else {
+            return PredateResult::default();
+        };
+        let bytes = (n as u64) * 4;
+        let victim_attackers_bytes = bytes * MAX_ATTACKERS_PER_VICTIM as u64;
 
         let h = self.herd_rb.slice(0..bytes);
         let e = self.energy_gain_rb.slice(0..bytes);
@@ -549,10 +719,14 @@ impl PredateGpu {
         let attacker_event_count: Vec<u32> =
             bytemuck::cast_slice::<u8, u32>(&aec.get_mapped_range()).to_vec();
         let total_events: u32 = attacker_event_count.iter().sum();
-        // GPU now writes only the per-attacker self_gain (`energy_gain`) and
+        // GPU now writes only the per-attacker gain (`energy_gain`, fixed-point:
+        // base gain stored by `attack`, flank bonus added by `pack_bonus`) and
         // per-victim drain (`damage_delta`). Net per-cell `energy_delta` is
         // derived host-side so the shader can skip its second CAS smyčka.
-        let energy_gain: Vec<f32> = bytemuck::cast_slice::<u8, f32>(&e.get_mapped_range()).to_vec();
+        let energy_gain: Vec<f32> = bytemuck::cast_slice::<u8, u32>(&e.get_mapped_range())
+            .iter()
+            .map(|&fixed| fixed as f32 / DAMAGE_FIXED_SCALE)
+            .collect();
         let damage_delta: Vec<f32> = bytemuck::cast_slice::<u8, u32>(&d.get_mapped_range())
             .iter()
             .map(|&fixed| fixed as f32 / DAMAGE_FIXED_SCALE)
@@ -562,16 +736,25 @@ impl PredateGpu {
             .zip(damage_delta.iter())
             .map(|(g, d)| g - d)
             .collect();
+        let attacker_gain_sum: Vec<f32> = bytemuck::cast_slice::<u8, u32>(&ags.get_mapped_range())
+            .iter()
+            .map(|&fixed| fixed as f32 / DAMAGE_FIXED_SCALE)
+            .collect();
+        // 2026-10: bit 31 of the per-victim attacker count = flank bonus fired.
+        let raw_counts: Vec<u32> =
+            bytemuck::cast_slice::<u8, u32>(&vac.get_mapped_range()).to_vec();
+        let victim_attacker_count: Vec<u32> = raw_counts.iter().map(|&v| v & 0x7fff_ffff).collect();
+        let flank_victims: Vec<u32> = raw_counts.iter().map(|&v| v >> 31).collect();
         let res = PredateResult {
             herd_counts: bytemuck::cast_slice::<u8, u32>(&h.get_mapped_range()).to_vec(),
             energy_delta,
             damage_delta,
             total_events,
             attacker_event_count,
-            attacker_gain_sum: bytemuck::cast_slice::<u8, f32>(&ags.get_mapped_range()).to_vec(),
-            victim_attacker_count: bytemuck::cast_slice::<u8, u32>(&vac.get_mapped_range())
-                .to_vec(),
+            attacker_gain_sum,
+            victim_attacker_count,
             victim_attackers: bytemuck::cast_slice::<u8, u32>(&va.get_mapped_range()).to_vec(),
+            flank_victims,
         };
         self.herd_rb.unmap();
         self.energy_gain_rb.unmap();

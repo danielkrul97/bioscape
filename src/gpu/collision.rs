@@ -42,6 +42,15 @@ struct CollisionParams {
     _pad2: u32,
 }
 
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, Pod, Zeroable)]
+struct ApplyDeltasParams {
+    num_cells: u32,
+    velocity_cap_factor: f32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct AdhesionParams {
     pub strength: f32,
@@ -123,6 +132,10 @@ pub struct CollisionGpu {
     bond_damping_m: RowMirror,
     bond_rest_cos_m: RowMirror,
     cells_bg: BindGroupCache,
+    apply_pipeline: wgpu::ComputePipeline,
+    apply_bind_group_layout: wgpu::BindGroupLayout,
+    apply_params_buf: wgpu::Buffer,
+    apply_bg: BindGroupCache,
 }
 
 impl CollisionGpu {
@@ -246,6 +259,57 @@ impl CollisionGpu {
             contents: bytemuck::bytes_of(&CollisionParams::default()),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+
+        let apply_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("collision-apply"),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("../../shaders/collision_apply.wgsl").into(),
+            ),
+        });
+        let apply_entries: Vec<wgpu::BindGroupLayoutEntry> = (0..6)
+            .map(|i| {
+                let ty = match i {
+                    0 => wgpu::BufferBindingType::Uniform,
+                    1 | 2 => wgpu::BufferBindingType::Storage { read_only: false },
+                    _ => wgpu::BufferBindingType::Storage { read_only: true },
+                };
+                wgpu::BindGroupLayoutEntry {
+                    binding: i,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }
+            })
+            .collect();
+        let apply_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("collision-apply-bgl"),
+                entries: &apply_entries,
+            });
+        let apply_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("collision-apply-pl"),
+                bind_group_layouts: &[&apply_bind_group_layout],
+                push_constant_ranges: &[],
+            });
+        let apply_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("collision-apply-pipeline"),
+            layout: Some(&apply_pipeline_layout),
+            module: &apply_shader,
+            entry_point: Some("apply_deltas"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let apply_params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("collision-apply-params"),
+            contents: bytemuck::bytes_of(&ApplyDeltasParams::default()),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
         let f = std::mem::size_of::<f32>() as u64;
         let n = capacity as u64;
         let mk = |label: &str, size: u64, usage: wgpu::BufferUsages| {
@@ -340,6 +404,10 @@ impl CollisionGpu {
             bond_damping_m: RowMirror::new(),
             bond_rest_cos_m: RowMirror::new(),
             cells_bg: BindGroupCache::new(),
+            apply_pipeline,
+            apply_bind_group_layout,
+            apply_params_buf,
+            apply_bg: BindGroupCache::new(),
         })
     }
 
@@ -628,7 +696,7 @@ impl CollisionGpu {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(((n as u32) + 63) / 64, 1, 1);
+            pass.dispatch_workgroups((n as u32).div_ceil(64), 1, 1);
         }
         let bytes = (n as u64) * 3 * 4;
         let count_bytes = (n as u64) * 4;
@@ -806,7 +874,7 @@ impl CollisionGpu {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, bind_group, &[]);
-            pass.dispatch_workgroups(((n as u32) + 63) / 64, 1, 1);
+            pass.dispatch_workgroups((n as u32).div_ceil(64), 1, 1);
         }
         let bytes = (n as u64) * 3 * 4;
         let count_bytes = (n as u64) * 4;
@@ -827,6 +895,53 @@ impl CollisionGpu {
             0,
             partners_bytes,
         );
+    }
+
+    /// On-device Phase 2: `position += delta`, `velocity += vel_delta`, then
+    /// cap `|v|` at `max_speed × velocity_cap_factor`, written in place into
+    /// `cells_gpu`'s position / velocity buffers. Record after
+    /// [`dispatch_into_cells`] (same or later submission); the delta readback
+    /// copies it recorded are unaffected because they snapshot the deltas,
+    /// not the positions.
+    pub fn apply_deltas_into(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        cells_gpu: &CellsGpu,
+        n: usize,
+        velocity_cap_factor: f32,
+    ) {
+        assert!(n <= self.capacity, "collision capacity overflow");
+        if n == 0 {
+            return;
+        }
+        let params = ApplyDeltasParams {
+            num_cells: n as u32,
+            velocity_cap_factor,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        self.queue
+            .write_buffer(&self.apply_params_buf, 0, bytemuck::bytes_of(&params));
+        let bind_group = self.apply_bg.get(
+            &self.device,
+            &self.apply_bind_group_layout,
+            "collision-apply-bg",
+            &[
+                &self.apply_params_buf,
+                cells_gpu.position_buffer(),
+                cells_gpu.velocities_buffer(),
+                &self.deltas_buf,
+                &self.vel_deltas_buf,
+                cells_gpu.max_speed_buffer(),
+            ],
+        );
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("collision-apply-pass"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.apply_pipeline);
+        pass.set_bind_group(0, bind_group, &[]);
+        pass.dispatch_workgroups((n as u32).div_ceil(64), 1, 1);
     }
 
     /// Phase 2 — poll + map + extract. Caller must have submitted the

@@ -13,7 +13,7 @@
 const BRAIN_HIDDEN: u32 = 45u;
 const W1_OFFSET: u32 = 0u;
 const B1_OFFSET: u32 = 3825u;        // BRAIN_HIDDEN * BRAIN_INPUTS
-const WEIGHTS_PER_CELL: u32 = 4560u;
+const WEIGHTS_PER_CELL: u32 = 4652u;
 
 struct Params {
     num_cells: u32,

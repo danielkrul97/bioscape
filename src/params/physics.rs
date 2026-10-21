@@ -51,6 +51,11 @@ pub const BODY_COST_EXPONENT: f32 = 0.75;
 
 pub const FOOD_VALUE: f32 = 20.0;
 pub const FOOD_SPAWN_RATE: usize = 5;
+/// 2026-10 perf: plant food spawns in bursts every `FOOD_SPAWN_PERIOD_TICKS`
+/// ticks with a budget of `FOOD_SPAWN_RATE × FOOD_SPAWN_PERIOD_TICKS`. The mean
+/// influx is unchanged; the GPU rejection-sampling dispatch + readback (~2 ms,
+/// ≈ 9 % of a 1500-cell tick) runs once per period instead of every tick.
+pub const FOOD_SPAWN_PERIOD_TICKS: u64 = 4;
 /// Plant food density. Pre-Hunter: 2600 (rich). Post-Hunter rebalance: 6500
 /// (40 % of pre baseline) — scarcer plants činí intra-cell predaci výnosnou
 /// strategií, jinak by herbivore + outrun zůstal dominantní attractor.

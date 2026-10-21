@@ -81,6 +81,16 @@ pub const HERD_RADIUS: f32 = 50.0;
 /// predátora. Drain z prey zůstává plný — utrpení obětí se nemění, mění se jen
 /// payoff útočníka.
 pub const DILUTION_K: f32 = 0.5;
+/// 2026-10 pack hunting: flank bonus. When ≥2 attackers hit the same victim in
+/// one tick from directions whose pairwise cosine is ≤ `PACK_FLANK_MIN_COS`
+/// (0 ⇒ at least 90° apart), every recorded attacker gains an extra
+/// `PREDATION_GAIN × PACK_FLANK_BONUS × f` and the victim drains
+/// `PREDATION_DRAIN × PACK_FLANK_BONUS × f`, with f = (1 − min cos)/2 ∈ [0.5, 1]
+/// (0.5 at 90°, 1.0 for opposite sides). Prey cannot defend two sides at once:
+/// this is the superlinear payoff that makes coordinated attacks worth evolving
+/// (solo hunting dominated before: herd dilution counted the pack itself).
+pub const PACK_FLANK_BONUS: f32 = 1.0;
+pub const PACK_FLANK_MIN_COS: f32 = 0.0;
 
 pub const CYCLE_GEN_PERIOD: u64 = 50;
 pub const CYCLE_AMPLITUDE: f32 = 0.15;

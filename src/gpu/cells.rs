@@ -1148,6 +1148,30 @@ impl CellsGpu {
             .write_buffer(&self.brain_weights_buf, 0, bytemuck::cast_slice(&packed));
     }
 
+    /// Upload the recurrent state the brain reads on its first tick
+    /// (`last_hidden`) and the bond-message channels partners read
+    /// (`last_outputs`) for the first `n` slots. Checkpoint restore only —
+    /// in steady state the GPU owns these arrays.
+    pub fn upload_recurrent_state<'a, I>(&self, cells: I)
+    where
+        I: IntoIterator<Item = &'a Cell>,
+    {
+        let mut hidden: Vec<f32> = Vec::new();
+        let mut outputs: Vec<f32> = Vec::new();
+        for c in cells {
+            hidden.extend_from_slice(&c.last_hidden);
+            outputs.extend_from_slice(&c.last_outputs);
+        }
+        if hidden.is_empty() {
+            return;
+        }
+        assert!(hidden.len() <= self.capacity * BRAIN_HIDDEN);
+        self.queue
+            .write_buffer(&self.last_hidden_buf, 0, bytemuck::cast_slice(&hidden));
+        self.queue
+            .write_buffer(&self.last_outputs_buf, 0, bytemuck::cast_slice(&outputs));
+    }
+
     /// Uploaduje brain weights pro jeden slot (idx). Použito po reproduce —
     /// nová cell se zapíše na konec Vec, její brain na slot idx = old_len.
     pub fn upload_brain_at(&self, idx: usize, brain: &Brain) {
@@ -1525,6 +1549,16 @@ impl CellsGpu {
         // Sprint 195: clear the whisker spring-damper state so a recycled
         // slot doesn't inherit the previous occupant's ringing whiskers.
         clear(&self.whisker_state_buf, 12 * f);
+        clear(&self.recovery_buf, BRAIN_HIDDEN as u64 * f);
+    }
+
+    /// Membrane potential rests at `IZH_V_REST`, not 0, so a recycled slot
+    /// needs an explicit fill rather than `clear_buffer`.
+    fn write_membrane_rest(&self, start: usize, count: usize) {
+        let fill = vec![IZH_V_REST; count * BRAIN_HIDDEN];
+        let offset = (start * BRAIN_HIDDEN * std::mem::size_of::<f32>()) as u64;
+        self.queue
+            .write_buffer(&self.membrane_buf, offset, bytemuck::cast_slice(&fill));
     }
 
     /// Seed the xoshiro state for a single slot. Used after reproduction so
@@ -1558,8 +1592,15 @@ impl CellsGpu {
     /// Per-slot genome constants + RNG seed + zeroed persistent brain state for
     /// the newborn cells occupying the contiguous slot range starting at
     /// `start`. One `write_buffer` per field for the whole range and one submit
-    /// for the resets, instead of ~15 writes per child.
-    pub fn upload_child_slots(&self, start: usize, children: &[Cell]) {
+    /// for the resets, instead of ~15 writes per child. `extra_clear` lists
+    /// per-slot buffers owned by other pipelines (`(buffer, bytes_per_slot)`)
+    /// that must also be zeroed for the newborn range.
+    pub fn upload_child_slots(
+        &self,
+        start: usize,
+        children: &[Cell],
+        extra_clear: &[(&wgpu::Buffer, u64)],
+    ) {
         let count = children.len();
         if count == 0 {
             return;
@@ -1613,12 +1654,16 @@ impl CellsGpu {
         );
         self.queue
             .write_buffer(&self.neuron_models_buf, off, bytemuck::cast_slice(&models));
+        self.write_membrane_rest(start, count);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("cells-child-reset"),
             });
         self.encode_reset_slots(&mut encoder, start, count);
+        for &(buf, per_slot) in extra_clear {
+            encoder.clear_buffer(buf, start as u64 * per_slot, Some(count as u64 * per_slot));
+        }
         self.queue.submit(Some(encoder.finish()));
     }
 

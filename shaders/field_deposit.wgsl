@@ -7,8 +7,10 @@
 // grid (and every sensory gradient derived from it) non-deterministic.
 // `field_diffuse` decodes this buffer and folds it into the f32 grid.
 
-// Fixed-point scale: `amount * SCALE` truncated to u32. 2^20 keeps ~6
-// decimal digits of precision with headroom against per-voxel overflow.
+// Fixed-point scale: `amount * SCALE` truncated to i32 and added through its
+// u32 bit pattern — two's-complement wrap makes u32 `atomicAdd` a signed add,
+// so negative sources (cooling thermal patches) accumulate instead of being
+// dropped. 2^20 keeps ~6 decimal digits with headroom against overflow.
 const DEPOSIT_FIXED_SCALE: f32 = 1048576.0;
 
 struct Params {
@@ -44,6 +46,16 @@ struct Params {
 // not read here. Naga prunes unused storage buffers.
 @group(0) @binding(6) var<storage, read> flow_field_unused: array<vec4<f32>>;
 
+// Wrap a world coordinate into [0, 2·half) before bucketing: signed `%` with a
+// negative dividend is not portable across GPU stacks, so the index is made
+// non-negative in float space and only clamped afterwards.
+fn wrapped_axis_index(pos_axis: f32, half: f32, inv_cell: f32, n: i32) -> i32 {
+    let w = 2.0 * half;
+    let shifted = pos_axis + half;
+    let wrapped = shifted - floor(shifted / w) * w;
+    return clamp(i32(floor(wrapped * inv_cell)), 0, n - 1);
+}
+
 @compute @workgroup_size(64)
 fn deposit(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
@@ -61,14 +73,11 @@ fn deposit(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (zi < 0 || zi >= nz) {
         return;
     }
-    let xi_raw = i32(floor((pos.x + params.world_half_x) / params.cell_size_x));
-    let yi_raw = i32(floor((pos.y + params.world_half_y) / params.cell_size_y));
-    // Normalize for negative modulo (WGSL i32 % follows truncated division).
-    let xi = ((xi_raw % nx) + nx) % nx;
-    let yi = ((yi_raw % ny) + ny) % ny;
+    let xi = wrapped_axis_index(pos.x, params.world_half_x, 1.0 / params.cell_size_x, nx);
+    let yi = wrapped_axis_index(pos.y, params.world_half_y, 1.0 / params.cell_size_y, ny);
     let idx = u32(zi * nx * ny + yi * nx + xi);
 
     // Deterministic accumulation: integer atomicAdd is associative, so the
     // per-voxel sum does not depend on thread race order.
-    atomicAdd(&deposit_accum[idx], u32(max(amount, 0.0) * DEPOSIT_FIXED_SCALE));
+    atomicAdd(&deposit_accum[idx], bitcast<u32>(i32(amount * DEPOSIT_FIXED_SCALE)));
 }

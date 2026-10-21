@@ -90,5 +90,5 @@ const _: () = assert!(B1_OFFSET == 3825);
 const _: () = assert!(W2_OFFSET == 3870);
 // Active vibration emit: BRAIN_OUTPUTS 14→15 adds one row to w2 (45 floats)
 // and one extra b2 entry. Downstream offsets shift accordingly.
-const _: () = assert!(B2_OFFSET == 4545);
-const _: () = assert!(BRAIN_WEIGHTS_PER_CELL == 4560);
+const _: () = assert!(B2_OFFSET == 4635);
+const _: () = assert!(BRAIN_WEIGHTS_PER_CELL == 4652);

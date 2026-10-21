@@ -69,10 +69,10 @@ struct StepParams {
 @group(0) @binding(7) var<storage, read_write> ages: array<u32>;
 @group(0) @binding(8) var<storage, read_write> cooldowns: array<u32>;
 @group(0) @binding(9) var<storage, read_write> energies: array<f32>;
-// body_dims is `array<vec4<f32>>` (length / width / height + 4-byte pad)
-// instead of three scalar slots — one 16B load replaces 3 separate scalar
-// loads per cell. aux is naturally `vec4` (spike / shell / vision / attack).
-@group(0) @binding(10) var<storage, read> body_dims: array<vec4<f32>>;
+// body_dims is a flat `array<f32>` (length / width / height, stride 3) so the
+// shared `CellsGpu::body_dims_buf` binds directly, as in collision / eat_food.
+// aux is naturally `vec4` (spike / shell / vision / attack).
+@group(0) @binding(10) var<storage, read> body_dims: array<f32>;
 @group(0) @binding(11) var<storage, read> aux: array<vec4<f32>>;
 // Wave 4: maze occupancy mask. One u32 per voxel, row-major
 // `vy * maze_res_x + vx`. Value 0 = passable, non-zero = wall. Allocated
@@ -86,6 +86,16 @@ struct StepParams {
 // Sprint 203 — Kleiber's-law exponent for body maintenance. Mirror of
 // `params::physics::BODY_COST_EXPONENT`; keep in sync for CPU/GPU parity.
 const BODY_COST_EXPONENT: f32 = 0.75;
+
+// Wrap a world coordinate into [0, 2·half) before bucketing: signed `%` with a
+// negative dividend is not portable across GPU stacks, so the index is made
+// non-negative in float space and only clamped afterwards.
+fn wrapped_axis_index(pos_axis: f32, half: f32, inv_cell: f32, n: i32) -> i32 {
+    let w = 2.0 * half;
+    let shifted = pos_axis + half;
+    let wrapped = shifted - floor(shifted / w) * w;
+    return clamp(i32(floor(wrapped * inv_cell)), 0, n - 1);
+}
 
 @compute @workgroup_size(64)
 fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -116,10 +126,9 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
     var ang_vel = angular_velocities[i];
     var pitch_vel = pitch_velocities[i];
     var energy = energies[i];
-    let body = body_dims[i];
-    let body_l = body.x;
-    let body_w = body.y;
-    let body_h = body.z;
+    let body_l = body_dims[i * 3u + 0u];
+    let body_w = body_dims[i * 3u + 1u];
+    let body_h = body_dims[i * 3u + 2u];
     let aux_i = aux[i];
     let spike = aux_i.x;
     let shell = aux_i.y;
@@ -168,11 +177,9 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
             let cs_x = (2.0 * params.world_half_x) / f32(nx);
             let cs_y = (2.0 * params.world_half_y) / f32(ny);
             let cs_z = (2.0 * params.world_half_z) / f32(nz);
-            let xi = i32(floor((pos.x + params.world_half_x) / cs_x));
-            let yi = i32(floor((pos.y + params.world_half_y) / cs_y));
+            let xim = wrapped_axis_index(pos.x, params.world_half_x, 1.0 / cs_x, i32(nx));
+            let yim = wrapped_axis_index(pos.y, params.world_half_y, 1.0 / cs_y, i32(ny));
             let zi = i32(floor((pos.z + params.world_half_z) / cs_z));
-            let xim = ((xi % i32(nx)) + i32(nx)) % i32(nx);
-            let yim = ((yi % i32(ny)) + i32(ny)) % i32(ny);
             let zim = clamp(zi, 0, i32(nz) - 1);
             let idx = u32(zim) * nx * ny + u32(yim) * nx + u32(xim);
             temp = temp + bitcast<f32>(thermal_pert_grid[idx]);

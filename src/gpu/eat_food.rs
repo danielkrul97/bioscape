@@ -3,7 +3,7 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
-use super::{BindGroupCache, GpuContext, RowMirror, SpatialHashGpu};
+use super::{BindGroupCache, CellsGpu, GpuContext, RowMirror, SpatialHashGpu};
 
 // GPU eat_food candidate selection. Mirror of headless `eat_food` Pass 1:
 // per cell, walk `food_hash` buckets within `EAT_RADIUS × max_axis` and
@@ -282,32 +282,20 @@ impl EatFoodGpu {
         params: EatFoodParamsGpu,
     ) {
         let n_cells = cell_positions.len();
-        let n_foods = food_positions.len();
         assert_eq!(cell_headings.len(), n_cells);
         assert_eq!(cell_pitches.len(), n_cells);
-        assert_eq!(cell_body_dims.len(), n_cells);
-        assert_eq!(cell_carnivore.len(), n_cells);
-        assert_eq!(cell_max_axes.len(), n_cells);
-        assert_eq!(food_kinds.len(), n_foods);
-        assert_eq!(food_age_ticks.len(), n_foods);
-        assert!(n_cells <= self.cell_capacity, "eat_food cell overflow");
-        assert!(n_foods <= self.food_capacity, "eat_food food overflow");
-        self.pending_cells = None;
-        if n_cells == 0 {
+        if !self.prepare(
+            n_cells,
+            cell_body_dims,
+            cell_carnivore,
+            cell_max_axes,
+            food_positions,
+            food_kinds,
+            food_age_ticks,
+            params,
+        ) {
             return;
         }
-
-        // Sentinel "no match" output for every cell when there are no foods.
-        // The shader will write the sentinel regardless, but skipping the
-        // dispatch lets us avoid uploading empty food buffers (and matches
-        // the n_cells == 0 fast path above).
-        let mut params = params;
-        params.num_cells = n_cells as u32;
-        params.num_foods = n_foods as u32;
-        self.queue
-            .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
-
-        // Per-tick uploads.
         self.queue.write_buffer(
             &self.cell_positions_buf,
             0,
@@ -323,6 +311,110 @@ impl EatFoodGpu {
             0,
             bytemuck::cast_slice(cell_pitches),
         );
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("eat-food-encoder"),
+            });
+        self.record(&mut encoder, n_cells, food_hash);
+        self.queue.submit(Some(encoder.finish()));
+    }
+
+    /// Fused-tick variant of `encode`: cell positions / headings / pitches
+    /// are copied on-device from `cells_gpu` and the pass + readback copies
+    /// are recorded into the caller's encoder without submitting. Foods stay
+    /// CPU-owned and are uploaded from the slices. Pair with `await_result`
+    /// after the caller's submit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_from_cells(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        cells_gpu: &CellsGpu,
+        n: usize,
+        cell_body_dims: &[[f32; 3]],
+        cell_carnivore: &[f32],
+        cell_max_axes: &[f32],
+        food_positions: &[[f32; 3]],
+        food_kinds: &[u32],
+        food_age_ticks: &[u32],
+        food_hash: &SpatialHashGpu,
+        params: EatFoodParamsGpu,
+    ) {
+        if !self.prepare(
+            n,
+            cell_body_dims,
+            cell_carnivore,
+            cell_max_axes,
+            food_positions,
+            food_kinds,
+            food_age_ticks,
+            params,
+        ) {
+            return;
+        }
+        let bytes = (n as u64) * 4;
+        encoder.copy_buffer_to_buffer(
+            cells_gpu.position_buffer(),
+            0,
+            &self.cell_positions_buf,
+            0,
+            bytes * 3,
+        );
+        encoder.copy_buffer_to_buffer(
+            cells_gpu.heading_buffer(),
+            0,
+            &self.cell_headings_buf,
+            0,
+            bytes,
+        );
+        encoder.copy_buffer_to_buffer(
+            cells_gpu.pitch_buffer(),
+            0,
+            &self.cell_pitches_buf,
+            0,
+            bytes,
+        );
+        self.record(encoder, n, food_hash);
+    }
+
+    /// Validates, writes params and uploads the phenotype + food arrays
+    /// common to both dispatch paths. Returns `false` for an empty
+    /// population (nothing to dispatch).
+    #[allow(clippy::too_many_arguments)]
+    fn prepare(
+        &mut self,
+        n_cells: usize,
+        cell_body_dims: &[[f32; 3]],
+        cell_carnivore: &[f32],
+        cell_max_axes: &[f32],
+        food_positions: &[[f32; 3]],
+        food_kinds: &[u32],
+        food_age_ticks: &[u32],
+        params: EatFoodParamsGpu,
+    ) -> bool {
+        let n_foods = food_positions.len();
+        assert_eq!(cell_body_dims.len(), n_cells);
+        assert_eq!(cell_carnivore.len(), n_cells);
+        assert_eq!(cell_max_axes.len(), n_cells);
+        assert_eq!(food_kinds.len(), n_foods);
+        assert_eq!(food_age_ticks.len(), n_foods);
+        assert!(n_cells <= self.cell_capacity, "eat_food cell overflow");
+        assert!(n_foods <= self.food_capacity, "eat_food food overflow");
+        self.pending_cells = None;
+        if n_cells == 0 {
+            return false;
+        }
+
+        // Sentinel "no match" output for every cell when there are no foods.
+        // The shader will write the sentinel regardless, but skipping the
+        // dispatch lets us avoid uploading empty food buffers (and matches
+        // the n_cells == 0 fast path above).
+        let mut params = params;
+        params.num_cells = n_cells as u32;
+        params.num_foods = n_foods as u32;
+        self.queue
+            .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
         self.body_dims_m
             .upload(&self.queue, &self.cell_body_dims_buf, cell_body_dims, 1);
         self.carnivore_m
@@ -343,7 +435,16 @@ impl EatFoodGpu {
                 bytemuck::cast_slice(food_age_ticks),
             );
         }
+        true
+    }
 
+    /// Records the pass and the readback copies for `n_cells` cells.
+    fn record(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        n_cells: usize,
+        food_hash: &SpatialHashGpu,
+    ) {
         let bind_group = self.bg.get(
             &self.device,
             &self.bind_group_layout,
@@ -366,12 +467,6 @@ impl EatFoodGpu {
                 &self.out_value_buf,
             ],
         );
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("eat-food-encoder"),
-            });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("eat-food-pass"),
@@ -379,7 +474,7 @@ impl EatFoodGpu {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, bind_group, &[]);
-            let workgroups = ((n_cells as u32) + 63) / 64;
+            let workgroups = (n_cells as u32).div_ceil(64);
             pass.dispatch_workgroups(workgroups, 1, 1);
         }
         let idx_bytes = (n_cells as u64) * 4;
@@ -392,7 +487,6 @@ impl EatFoodGpu {
             idx_bytes,
         );
         encoder.copy_buffer_to_buffer(&self.out_value_buf, 0, &self.out_value_rb, 0, val_bytes);
-        self.queue.submit(Some(encoder.finish()));
         self.pending_cells = Some(n_cells);
     }
 

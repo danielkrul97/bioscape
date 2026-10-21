@@ -19,8 +19,6 @@ const DAMAGE_FIXED_SCALE: f32 = 1048576.0;
 const GRID_NX: i32 = 64;
 const GRID_NY: i32 = 32;
 const GRID_NZ: i32 = 4;
-const HALF_NX: i32 = 32;
-const HALF_NY: i32 = 16;
 const HALF_NZ: i32 = 2;
 
 const SPIKE_SLOTS: u32 = 5u;
@@ -53,8 +51,17 @@ struct PredateParams {
     bonds_per_cell: u32,
     world_half_x: f32,
     world_half_y: f32,
-    _pad1: u32,
-    _pad2: u32,
+    // 2026-10 pack hunting (see `pack_bonus`): bonus multiplier and the max
+    // pairwise cosine between attacker directions that still counts as a flank.
+    flank_bonus: f32,
+    flank_min_cos: f32,
+    // Attack signal of cell `k` is `attack_signals[k * attack_stride +
+    // attack_offset]`: the dense upload binds stride 1 / offset 0, the fused
+    // tick binds `CellsGpu::last_outputs` directly (BRAIN_OUTPUTS / 6).
+    attack_stride: u32,
+    attack_offset: u32,
+    _pad_tail0: u32,
+    _pad_tail1: u32,
 }
 
 fn min_image_xy(d: f32, half: f32) -> f32 {
@@ -64,19 +71,41 @@ fn min_image_xy(d: f32, half: f32) -> f32 {
     return d;
 }
 
+// Toroidal bucket axis. The bucket count is derived from the world extent so
+// that index wrap coincides with the world seam: n = floor(2·half / cell_size)
+// equal-width buckets of 2·half / n (≥ cell_size), so a walk radius of
+// ceil(R / cell_size) buckets still covers R. Only the first n ≤ GRID_N slots
+// per axis are populated.
+fn axis_bucket_count(half: f32, cell_size: f32) -> i32 {
+    return max(i32(floor(2.0 * half / cell_size + 1e-3)), 1);
+}
+
+fn wrap_axis(pos: f32, half: f32) -> f32 {
+    let w = 2.0 * half;
+    return pos - floor((pos + half) / w) * w;
+}
+
+fn axis_bucket_of(pos_w: f32, half: f32, n: i32) -> i32 {
+    let cs_eff = 2.0 * half / f32(n);
+    return clamp(i32(floor((pos_w + half) / cs_eff)), 0, n - 1);
+}
+
+// Bucket visited at step k of a toroidal walk spanning min(2·r_cells + 1, n)
+// buckets around `center` — every bucket is hit at most once for any radius.
+// The dividend is biased by a multiple of n so `%` never sees a negative lhs:
+// signed `%` with a negative dividend wraps as unsigned on some GPU stacks.
+fn walk_bucket(center: i32, r_cells: i32, k: i32, n: i32) -> i32 {
+    let bias = n * (r_cells / n + 1);
+    return (center - r_cells + k + bias) % n;
+}
+
 fn bucket_coords_of(pos: vec3<f32>) -> vec3<i32> {
-    let wx = 2.0 * params.world_half_x;
-    let wy = 2.0 * params.world_half_y;
-    let pos_wx = pos.x - floor((pos.x + params.world_half_x) / wx) * wx;
-    let pos_wy = pos.y - floor((pos.y + params.world_half_y) / wy) * wy;
-    let bx = i32(floor(pos_wx / params.cell_size)) + HALF_NX;
-    let by = i32(floor(pos_wy / params.cell_size)) + HALF_NY;
-    let bz = i32(floor(pos.z / params.cell_size)) + HALF_NZ;
-    return vec3<i32>(
-        clamp(bx, 0, GRID_NX - 1),
-        clamp(by, 0, GRID_NY - 1),
-        clamp(bz, 0, GRID_NZ - 1),
-    );
+    let nx = axis_bucket_count(params.world_half_x, params.cell_size);
+    let ny = axis_bucket_count(params.world_half_y, params.cell_size);
+    let bx = axis_bucket_of(wrap_axis(pos.x, params.world_half_x), params.world_half_x, nx);
+    let by = axis_bucket_of(wrap_axis(pos.y, params.world_half_y), params.world_half_y, ny);
+    let bz = clamp(i32(floor(pos.z / params.cell_size)) + HALF_NZ, 0, GRID_NZ - 1);
+    return vec3<i32>(bx, by, bz);
 }
 
 @group(0) @binding(0) var<uniform> params: PredateParams;
@@ -108,7 +137,8 @@ fn bucket_coords_of(pos: vec3<f32>) -> vec3<i32> {
 @group(0) @binding(13) var<storage, read_write> attacker_event_count: array<atomic<u32>>;
 @group(0) @binding(14) var<storage, read_write> attacker_gain_sum: array<atomic<u32>>;
 @group(0) @binding(15) var<storage, read_write> victim_attacker_count: array<atomic<u32>>;
-// Layout: K slots per victim, IDs stored as `attacker_idx + 1` so 0 = empty.
+// Layout: K slots per victim holding the K smallest attacker indices as the
+// complement key `~idx` (0 = empty), descending key = ascending index.
 @group(0) @binding(16) var<storage, read_write> victim_attackers: array<atomic<u32>>;
 // Per-bucket minimum eff_radius. Populated by `bucket_min_radius`, consumed
 // by `attack` for the size-ratio whole-bucket prefilter. Empty buckets get
@@ -130,6 +160,51 @@ fn bucket_coords_of(pos: vec3<f32>) -> vec3<i32> {
 // contact, so this protects co-located clusters without over-protecting a
 // lineage that has spread across the world.
 @group(0) @binding(22) var<storage, read> lineage_ids: array<u32>;
+// 2026-10 pack hunting: the device caps storage buffers at 22 per stage, so
+// the flank pass adds no bindings. `energy_gain` / `attacker_gain_sum` are
+// fixed-point (DAMAGE_FIXED_SCALE) so the per-victim pass can `atomicAdd` the
+// bonus into them, and "victim was flanked" is bit 31 of `victim_attacker_count`.
+const FLANK_FLAG_BIT: u32 = 0x80000000u;
+const ATTACKER_COUNT_MASK: u32 = 0x7fffffffu;
+
+// ─── 2026-10 pack hunting helpers ───────────────────────────────────────────
+fn attack_strength_of(k: u32) -> f32 {
+    return max(attack_signals[k * params.attack_stride + params.attack_offset], 0.0);
+}
+
+fn is_attacking(k: u32) -> bool {
+    return attack_strength_of(k) > attack_gates[k];
+}
+
+// `j` is bonded to a cell that attacks this tick.
+fn bonded_to_attacker(j: u32) -> bool {
+    let base = j * params.bonds_per_cell;
+    for (var s: u32 = 0u; s < params.bonds_per_cell; s = s + 1u) {
+        let p = bond_partner_idx[base + s];
+        if (p >= 0 && u32(p) < params.num_cells && is_attacking(u32(p))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Volume-equivalent radius of cell `i` together with its bonded partners:
+// cbrt(Σ r³). A tissue of four equal cells counts as ~1.59× one cell for the
+// size-ratio gate, so a pack of small hunters can take prey none of them could
+// alone. Contact geometry (`pair_r`) still uses the cell's own radius.
+fn cluster_radius(i: u32) -> f32 {
+    let r = eff_radii[i];
+    var sum3 = r * r * r;
+    let base = i * params.bonds_per_cell;
+    for (var s: u32 = 0u; s < params.bonds_per_cell; s = s + 1u) {
+        let p = bond_partner_idx[base + s];
+        if (p >= 0 && u32(p) < params.num_cells && u32(p) != i) {
+            let rp = eff_radii[u32(p)];
+            sum3 = sum3 + rp * rp * rp;
+        }
+    }
+    return pow(sum3, 1.0 / 3.0);
+}
 
 // Per-bucket min(eff_radii) reduction. One thread per bucket walks
 // `hash_sorted[hash_offsets[b]..hash_offsets[b+1]]` and writes the smallest
@@ -173,22 +248,21 @@ fn herd_count(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cs = params.cell_size;
     let r_cells = i32(ceil(sqrt(params.herd_radius_sq) / cs));
     var count: u32 = 0u;
-    // Resolve the center bucket once and walk neighbors via integer ±wrap on
-    // xy (z clamped) — replaces the per-iteration `bucket_id_wrapped` chain.
+    // Resolve the center bucket once; the xy walk wraps at the world seam.
     // Iterate distinct bz planes (GRID_NZ is tiny): the `dz..=r_cells` + `clamp`
     // pattern rescans z-edge planes, inflating `count` for boundary cells.
     let center = bucket_coords_of(pos_i);
+    let nx = axis_bucket_count(params.world_half_x, cs);
+    let ny = axis_bucket_count(params.world_half_y, cs);
+    let span_x = min(2 * r_cells + 1, nx);
+    let span_y = min(2 * r_cells + 1, ny);
     let bz_lo = max(center.z - r_cells, 0);
     let bz_hi = min(center.z + r_cells, GRID_NZ - 1);
     for (var bz = bz_lo; bz <= bz_hi; bz = bz + 1) {
-        for (var dy = -r_cells; dy <= r_cells; dy = dy + 1) {
-            var by = center.y + dy;
-            if (by < 0) { by = by + GRID_NY; }
-            else if (by >= GRID_NY) { by = by - GRID_NY; }
-            for (var dx = -r_cells; dx <= r_cells; dx = dx + 1) {
-                var bx = center.x + dx;
-                if (bx < 0) { bx = bx + GRID_NX; }
-                else if (bx >= GRID_NX) { bx = bx - GRID_NX; }
+        for (var ky = 0; ky < span_y; ky = ky + 1) {
+            let by = walk_bucket(center.y, r_cells, ky, ny);
+            for (var kx = 0; kx < span_x; kx = kx + 1) {
+                let bx = walk_bucket(center.x, r_cells, kx, nx);
                 let b = u32(bx + by * GRID_NX + bz * GRID_NX * GRID_NY);
                 let start = hash_offsets[b];
                 let end = hash_offsets[b + 1u];
@@ -208,6 +282,12 @@ fn herd_count(@builtin(global_invocation_id) gid: vec3<u32>) {
                         pos_i.z - pj.z,
                     );
                     if (dot(d, d) < params.herd_radius_sq) {
+                        // 2026-10: attackers and their bonded partners are not a
+                        // protective herd for the victim — a pack no longer
+                        // dilutes its own payoff by standing next to the prey.
+                        if (is_attacking(j) || bonded_to_attacker(j)) {
+                            continue;
+                        }
                         count = count + 1u;
                     }
                 }
@@ -223,7 +303,7 @@ fn attack(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (i >= params.num_cells) {
         return;
     }
-    let attack_strength = max(attack_signals[i], 0.0);
+    let attack_strength = attack_strength_of(i);
     if (attack_strength <= attack_gates[i]) {
         return;
     }
@@ -234,6 +314,8 @@ fn attack(@builtin(global_invocation_id) gid: vec3<u32>) {
         positions[i * 3u + 2u],
     );
     let r_i = eff_radii[i];
+    // 2026-10: size gate uses the attacker's tissue (self + bonded partners).
+    let r_cluster_i = cluster_radius(i);
     let crc = params.cell_radius_const;
     let crc_r_i = crc * r_i;
     let yaw_i = headings[i];
@@ -272,29 +354,28 @@ fn attack(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var self_gain: f32 = 0.0;
 
-    // Resolve the center bucket once, walk neighbors via integer ±wrap on xy
-    // (z clamped). Halves bucket-coord overhead vs the ghost-position pattern.
+    // Resolve the center bucket once; the xy walk wraps at the world seam.
     // Iterate distinct bz planes (GRID_NZ is tiny): the `dz..=r_cells` + `clamp`
     // pattern rescans z-edge planes, applying attack damage to the same victim
     // multiple times via the per-visit atomicAdd below.
     let center = bucket_coords_of(pos_i);
+    let nx = axis_bucket_count(params.world_half_x, cs);
+    let ny = axis_bucket_count(params.world_half_y, cs);
+    let span_x = min(2 * r_cells + 1, nx);
+    let span_y = min(2 * r_cells + 1, ny);
     let bz_lo = max(center.z - r_cells, 0);
     let bz_hi = min(center.z + r_cells, GRID_NZ - 1);
     for (var bz = bz_lo; bz <= bz_hi; bz = bz + 1) {
-        for (var dy = -r_cells; dy <= r_cells; dy = dy + 1) {
-            var by = center.y + dy;
-            if (by < 0) { by = by + GRID_NY; }
-            else if (by >= GRID_NY) { by = by - GRID_NY; }
-            for (var dx = -r_cells; dx <= r_cells; dx = dx + 1) {
-                var bx = center.x + dx;
-                if (bx < 0) { bx = bx + GRID_NX; }
-                else if (bx >= GRID_NX) { bx = bx - GRID_NX; }
+        for (var ky = 0; ky < span_y; ky = ky + 1) {
+            let by = walk_bucket(center.y, r_cells, ky, ny);
+            for (var kx = 0; kx < span_x; kx = kx + 1) {
+                let bx = walk_bucket(center.x, r_cells, kx, nx);
                 let b = u32(bx + by * GRID_NX + bz * GRID_NX * GRID_NY);
                 // Whole-bucket size-ratio prefilter: if this attacker can't
                 // even prey on the smallest cell in the bucket, the entire
                 // bucket walk is wasted. Saves both the hash_offsets fetch
                 // chain and every per-pair load for large attackers.
-                if (r_i < size_ratio_i * min_radius_per_bucket[b]) {
+                if (r_cluster_i < size_ratio_i * min_radius_per_bucket[b]) {
                     continue;
                 }
                 let start = hash_offsets[b];
@@ -305,7 +386,7 @@ fn attack(@builtin(global_invocation_id) gid: vec3<u32>) {
                         continue;
                     }
                     let r_j = eff_radii[j];
-                    if (r_i < size_ratio_i * r_j) {
+                    if (r_cluster_i < size_ratio_i * r_j) {
                         continue;
                     }
                     let pair_r = crc_r_i + crc * r_j;
@@ -339,12 +420,23 @@ fn attack(@builtin(global_invocation_id) gid: vec3<u32>) {
                             continue;
                         }
                         atomicAdd(&attacker_event_count[i], 1u);
-                        let slot = atomicAdd(&victim_attacker_count[j], 1u);
-                        if (slot < MAX_ATTACKERS_PER_VICTIM) {
-                            atomicStore(
-                                &victim_attackers[j * MAX_ATTACKERS_PER_VICTIM + slot],
-                                i + 1u,
-                            );
+                        atomicAdd(&victim_attacker_count[j], 1u);
+                        // Record the K smallest attacker indices, sorted, via an
+                        // atomicMax cascade on the complement key (`~i` is never
+                        // 0; smaller i → larger key). A displaced key carries on
+                        // to the next slot, so the final slots hold the top-K keys
+                        // regardless of thread order — deterministic across runs,
+                        // unlike first-come slot assignment.
+                        var key = ~i;
+                        let slot_base = j * MAX_ATTACKERS_PER_VICTIM;
+                        for (var s = 0u; s < MAX_ATTACKERS_PER_VICTIM; s = s + 1u) {
+                            let old = atomicMax(&victim_attackers[slot_base + s], key);
+                            if (old == 0u) {
+                                break;
+                            }
+                            if (old < key) {
+                                key = old;
+                            }
                         }
                         var gain = params.predation_gain;
                         if (n_spikes > 0u && d2 > 0.0) {
@@ -389,11 +481,92 @@ fn attack(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // Self-gain: thread `i` is the only writer to `energy_gain[i]`, so a
-    // plain atomicStore is enough — no CAS needed. (Drain from other
-    // attackers lands in `damage_delta[i]`, kept on its own buffer.)
+    // Self-gain: thread `i` is the only writer to `energy_gain[i]` in this
+    // pass, so a plain atomicStore is enough — no CAS needed. Fixed-point so
+    // the later `pack_bonus` pass can `atomicAdd` on top deterministically.
+    // (Drain from other attackers lands in `damage_delta[i]`.)
     if (self_gain != 0.0) {
-        atomicStore(&energy_gain[i], bitcast<u32>(self_gain));
-        atomicStore(&attacker_gain_sum[i], bitcast<u32>(self_gain));
+        let fixed = u32(max(self_gain, 0.0) * DAMAGE_FIXED_SCALE);
+        atomicStore(&energy_gain[i], fixed);
+        atomicStore(&attacker_gain_sum[i], fixed);
     }
+}
+
+// ─── 2026-10 pack hunting: flank bonus ──────────────────────────────────────
+// Runs after `attack`, one thread per victim. If at least two of the recorded
+// attackers hit from directions whose pairwise cosine is ≤ `flank_min_cos`
+// (0 ⇒ ≥ 90° apart), every recorded attacker gains
+// `predation_gain × flank_bonus × f` and the victim drains
+// `predation_drain × flank_bonus × f`, f = (1 − min pairwise cos) / 2 ∈ [0.5, 1].
+// Prey cannot guard two sides at once; this is the superlinear payoff that
+// makes a coordinated attack worth more than two solo ones. Fixed-point
+// atomics keep the sums deterministic across thread order.
+@compute @workgroup_size(64)
+fn pack_bonus(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let j = gid.x;
+    if (j >= params.num_cells) {
+        return;
+    }
+    if ((atomicLoad(&victim_attacker_count[j]) & ATTACKER_COUNT_MASK) < 2u) {
+        return;
+    }
+    let pj = vec3<f32>(
+        positions[j * 3u + 0u],
+        positions[j * 3u + 1u],
+        positions[j * 3u + 2u],
+    );
+    var dirs: array<vec3<f32>, MAX_ATTACKERS_PER_VICTIM>;
+    var ids: array<u32, MAX_ATTACKERS_PER_VICTIM>;
+    var n: u32 = 0u;
+    let slot_base = j * MAX_ATTACKERS_PER_VICTIM;
+    for (var s: u32 = 0u; s < MAX_ATTACKERS_PER_VICTIM; s = s + 1u) {
+        let raw = atomicLoad(&victim_attackers[slot_base + s]);
+        if (raw == 0u) {
+            continue;
+        }
+        let a = ~raw;
+        if (a >= params.num_cells) {
+            continue;
+        }
+        let pa = vec3<f32>(
+            positions[a * 3u + 0u],
+            positions[a * 3u + 1u],
+            positions[a * 3u + 2u],
+        );
+        let d = vec3<f32>(
+            min_image_xy(pa.x - pj.x, params.world_half_x),
+            min_image_xy(pa.y - pj.y, params.world_half_y),
+            pa.z - pj.z,
+        );
+        let len = length(d);
+        if (len <= 0.0) {
+            continue;
+        }
+        dirs[n] = d / len;
+        ids[n] = a;
+        n = n + 1u;
+    }
+    if (n < 2u) {
+        return;
+    }
+    var min_cos: f32 = 1.0;
+    for (var a: u32 = 0u; a < n; a = a + 1u) {
+        for (var b: u32 = a + 1u; b < n; b = b + 1u) {
+            min_cos = min(min_cos, dot(dirs[a], dirs[b]));
+        }
+    }
+    if (min_cos > params.flank_min_cos) {
+        return;
+    }
+    let f = clamp((1.0 - min_cos) * 0.5, 0.0, 1.0);
+    let def_factor = max(1.0 - defense_pool[j], params.defense_floor);
+    let gain = params.predation_gain * params.flank_bonus * f * def_factor;
+    let drain = params.predation_drain * params.flank_bonus * f * def_factor;
+    let gain_fixed = u32(max(gain, 0.0) * DAMAGE_FIXED_SCALE);
+    for (var a: u32 = 0u; a < n; a = a + 1u) {
+        atomicAdd(&energy_gain[ids[a]], gain_fixed);
+        atomicAdd(&attacker_gain_sum[ids[a]], gain_fixed);
+    }
+    atomicAdd(&damage_delta[j], u32(max(drain, 0.0) * DAMAGE_FIXED_SCALE));
+    atomicOr(&victim_attacker_count[j], FLANK_FLAG_BIT);
 }

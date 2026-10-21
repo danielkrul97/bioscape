@@ -1,28 +1,70 @@
-use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use wide::f32x8;
 
 use super::activation::{tanh_fast_scalar, tanh_fast_simd};
 use super::cppn::Cppn;
+use crate::gpu::{B1_OFFSET, B2_OFFSET, W2_OFFSET};
 use crate::*;
 
-/// Sprint 191: amplitude of the per-(row, weight) gaussian perturbation
-/// added on top of CPPN-derived weights in `Brain::from_cppn`. The CPPN
-/// substrate maps nearby (hidden) coordinates to nearly identical weight
-/// rows; without an explicit symmetry break Hebbian + Oja amplify only
-/// the variance the substrate already carries, leaving ~22 of 25 hidden
-/// neurons converged onto identical responses (observed in a real cell
-/// dump). `0.05` is small enough that the CPPN-encoded structure stays
-/// dominant at gen-0 but large enough that no two rows are bit-equal,
-/// giving the learning rules something to amplify.
-const INIT_JITTER_SIGMA: f32 = 0.05;
-/// Sprint 191: fixed RNG seed for the init jitter so `Brain::from_cppn`
-/// remains a pure function of its `Cppn` argument (same CPPN → same
-/// Brain across runs / lineages / replays). The variance per row comes
-/// from advancing the RNG stream as we walk `(h, i)` pairs, not from a
-/// CPPN-derived seed.
-const INIT_JITTER_SEED: u64 = 0xb13c_a591_91d3_9a17;
+/// Amplitude of the per-weight gaussian perturbation added on top of
+/// CPPN-derived weights in `Brain::from_cppn`. The substrate maps nearby
+/// hidden coordinates to nearly identical weight rows; without an explicit
+/// symmetry break Hebbian + Oja only amplify the variance the substrate
+/// already carries and most hidden neurons converge onto identical
+/// responses. `0.05` keeps the CPPN-encoded structure dominant at gen 0
+/// while guaranteeing no two rows are bit-equal.
+pub const INIT_JITTER_SIGMA: f32 = 0.05;
+/// Seed of the counter-based jitter hash. Hashing the flat weight index
+/// (instead of advancing an RNG stream) lets the CPU decoder and
+/// `shaders/cppn_from_cppn.wgsl` compute identical jitter independently,
+/// and keeps `Brain::from_cppn` a pure function of its `Cppn`.
+pub const INIT_JITTER_SEED: u32 = 0xb13c_a591;
+
+#[inline]
+fn lowbias32(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^= x >> 16;
+    x
+}
+
+/// Uniform in (0, 1]. Numerator and power-of-two divisor are both exact in
+/// f32, so CPU and GPU agree bit for bit before the transcendental step.
+#[inline]
+fn jitter_uniform(x: u32) -> f32 {
+    let h = lowbias32(lowbias32(x ^ INIT_JITTER_SEED));
+    ((h >> 8) + 1) as f32 / 16_777_216.0
+}
+
+/// Symmetry-breaking perturbation for the weight at flat offset `idx` of the
+/// packed brain block (w1 row-major, b1, w2 row-major, b2). Box–Muller over
+/// two hashed uniforms; mirrored in `shaders/cppn_from_cppn.wgsl`.
+pub fn init_jitter(idx: u32) -> f32 {
+    let u1 = jitter_uniform(idx);
+    let u2 = jitter_uniform(idx.wrapping_add(0x9e37_79b9));
+    (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos() * INIT_JITTER_SIGMA
+}
+
+/// Gen-0 output biases that give a fresh brain a usable default behaviour
+/// (moves, emits, bonds, calls, stays silent on vibration). Rationale per
+/// slot lives on the constants in `params/brain.rs`; mirrored in
+/// `shaders/cppn_from_cppn.wgsl`.
+pub fn apply_innate_biases(b2: &mut [f32; BRAIN_OUTPUTS]) {
+    b2[1] += INNATE_THRUST_BIAS;
+    b2[2] += INNATE_PHEROMONE_BIAS;
+    b2[6] += INNATE_ATTACK_BIAS;
+    b2[9] += INNATE_BOND_BIAS;
+    b2[10] += INNATE_PHEROMONE_AUX_BIAS;
+    b2[11] += INNATE_PHEROMONE_AUX_BIAS;
+    b2[HANDSHAKE_A_OUTPUT] += INNATE_HANDSHAKE_A_BIAS;
+    b2[HANDSHAKE_B_OUTPUT] += INNATE_HANDSHAKE_B_BIAS;
+    // Bond-message outputs (BOND_MSG_OUTPUT_BASE..) deliberately carry no
+    // innate bias: the pack channel starts silent and neutral.
+    b2[VIBRATION_EMIT_OUTPUT] += INNATE_VIBRATION_EMIT_BIAS;
+}
 
 /// Sprint 144: per-cell neuron compute model. `Perceptron` is the pre-S144
 /// rate-coded tanh path (default); `Izhikevich` switches the hidden layer
@@ -216,9 +258,7 @@ impl Brain {
                     ];
                 }
                 let pad = inputs_buf[count - 1];
-                for k in count..8 {
-                    inputs_buf[k] = pad;
-                }
+                inputs_buf[count..].fill(pad);
                 let out = cppn.forward_batch_x8(&inputs_buf);
                 for k in 0..count {
                     if out[k][1] >= CPPN_LINK_EXISTS_THRESHOLD {
@@ -238,9 +278,7 @@ impl Brain {
                 inputs_buf[k] = [to_c[0], to_c[1], to_c[2], to_c[0], to_c[1], to_c[2], 0.0];
             }
             let pad = inputs_buf[count - 1];
-            for k in count..8 {
-                inputs_buf[k] = pad;
-            }
+            inputs_buf[count..].fill(pad);
             let out = cppn.forward_batch_x8(&inputs_buf);
             for k in 0..count {
                 b1[h + k] = out[k][0] * 0.5;
@@ -261,9 +299,7 @@ impl Brain {
                     ];
                 }
                 let pad = inputs_buf[count - 1];
-                for k in count..8 {
-                    inputs_buf[k] = pad;
-                }
+                inputs_buf[count..].fill(pad);
                 let out = cppn.forward_batch_x8(&inputs_buf);
                 for k in 0..count {
                     if out[k][1] >= CPPN_LINK_EXISTS_THRESHOLD {
@@ -283,9 +319,7 @@ impl Brain {
                 inputs_buf[k] = [to_c[0], to_c[1], to_c[2], to_c[0], to_c[1], to_c[2], 0.0];
             }
             let pad = inputs_buf[count - 1];
-            for k in count..8 {
-                inputs_buf[k] = pad;
-            }
+            inputs_buf[count..].fill(pad);
             let out = cppn.forward_batch_x8(&inputs_buf);
             for k in 0..count {
                 b2[o + k] = out[k][0] * 0.5;
@@ -293,28 +327,22 @@ impl Brain {
             o += 8;
         }
 
-        // Sprint 191: symmetry-breaking jitter. Walks (h, i) in fixed order
-        // so the RNG draws are deterministic — the function stays pure in
-        // its `Cppn` argument. Per-row stream advance means different rows
-        // get different perturbation patterns, which is what Oja's rule
-        // needs as a starting point to drive decorrelation.
-        let mut rng = StdRng::seed_from_u64(INIT_JITTER_SEED);
-        for h in 0..BRAIN_HIDDEN {
-            for i in 0..BRAIN_INPUTS {
-                w1[h][i] += gaussian(&mut rng) * INIT_JITTER_SIGMA;
+        // Jitter lands on every slot, gated-off links included, so rows the
+        // substrate left identical still diverge under Oja / Hebbian updates.
+        for (h, row) in w1.iter_mut().enumerate() {
+            for (i, w) in row.iter_mut().enumerate() {
+                *w += init_jitter((h * BRAIN_INPUTS + i) as u32);
             }
-            b1[h] += gaussian(&mut rng) * INIT_JITTER_SIGMA;
+            b1[h] += init_jitter((B1_OFFSET + h) as u32);
         }
-        for o in 0..BRAIN_OUTPUTS {
-            for h in 0..BRAIN_HIDDEN {
-                w2[o][h] += gaussian(&mut rng) * INIT_JITTER_SIGMA;
+        for (o, row) in w2.iter_mut().enumerate() {
+            for (h, w) in row.iter_mut().enumerate() {
+                *w += init_jitter((W2_OFFSET + o * BRAIN_HIDDEN + h) as u32);
             }
-            b2[o] += gaussian(&mut rng) * INIT_JITTER_SIGMA;
+            b2[o] += init_jitter((B2_OFFSET + o) as u32);
         }
-        // Active vibration emit defaults to silent — see
-        // INNATE_VIBRATION_EMIT_BIAS. Applied AFTER jitter so the bias
-        // dominates the small symmetry-breaking noise.
-        b2[VIBRATION_EMIT_OUTPUT] += INNATE_VIBRATION_EMIT_BIAS;
+        // After the jitter so the biases dominate the symmetry-breaking noise.
+        apply_innate_biases(&mut b2);
 
         Brain {
             hidden_n: hidden_n.clamp(BRAIN_HIDDEN_MIN as u32, BRAIN_HIDDEN as u32),
@@ -583,39 +611,18 @@ impl Brain {
         let mut w2 = [[0.0; BRAIN_HIDDEN]; BRAIN_OUTPUTS];
         let mut b2 = [0.0; BRAIN_OUTPUTS];
         for i in 0..h_n {
-            for j in 0..active_inputs {
-                w1[i][j] = gaussian(rng);
+            for w in w1[i].iter_mut().take(active_inputs) {
+                *w = gaussian(rng);
             }
             b1[i] = gaussian(rng);
         }
         for (row, bias) in w2.iter_mut().zip(b2.iter_mut()) {
-            for j in 0..h_n {
-                row[j] = gaussian(rng);
+            for w in row.iter_mut().take(h_n) {
+                *w = gaussian(rng);
             }
             *bias = gaussian(rng);
         }
-        // Innate thrust bias: pushes b2[1] above zero so post-tanh thrust
-        // lands around 0.7 instead of 0.5; without it ~half of fresh genomes
-        // would get stuck doing a stationary random walk.
-        b2[1] += INNATE_THRUST_BIAS;
-        // Innate pheromone bias: mating gating requires nonzero emission;
-        // without this, half of fresh genomes couldn't reproduce.
-        b2[2] += INNATE_PHEROMONE_BIAS;
-        // Innate attack bias: defaults to 0 (opt-in); routed through a
-        // constant for clean A/B testing.
-        b2[6] += INNATE_ATTACK_BIAS;
-        // Bond signal bias — opt-in, like attack.
-        b2[9] += INNATE_BOND_BIAS;
-        // ch1, ch2 emit biases — gentler than ch0 (which gates mating and
-        // wants a high baseline). Just enough to avoid a cold start near 0.
-        b2[10] += INNATE_PHEROMONE_AUX_BIAS;
-        b2[11] += INNATE_PHEROMONE_AUX_BIAS;
-        // Handshake signals (bond-message channels): A (12) on by default, B (13)
-        // off — fresh brains are callers, the responder role evolves to meet them.
-        b2[12] += INNATE_HANDSHAKE_A_BIAS;
-        b2[13] += INNATE_HANDSHAKE_B_BIAS;
-        // Vibration emit: silent default. See INNATE_VIBRATION_EMIT_BIAS docs.
-        b2[VIBRATION_EMIT_OUTPUT] += INNATE_VIBRATION_EMIT_BIAS;
+        apply_innate_biases(&mut b2);
         Self {
             hidden_n,
             w1,
@@ -1003,19 +1010,19 @@ impl Brain {
         learning_rate: f32,
     ) {
         let lr = learning_rate * reward;
+        // The Oja regulariser `−|lr| · post² · w` must stay a decay toward
+        // `trace / post²` for negative rewards too; a signed coefficient would
+        // inflate saturated rows on every damage event. Mirror of
+        // `shaders/hebbian_apply_reward.wgsl`.
+        let lr_abs = lr.abs();
         let h_n = self.hidden_n as usize;
         let active_inputs = BRAIN_INPUTS_SENSORY + h_n;
-        // Sprint 190: Oja correction — `−lr · post² · w` folded into the
-        // same loop. Mirror of `shaders/hebbian_apply_reward.wgsl`. The
-        // eligibility trace remains the classic `pre · post` accumulator
-        // (no Oja inside the trace step); regularisation is applied at
-        // weight-apply time, where the current `post` is known.
         for i in 0..h_n {
             let post = last_hidden[i];
             let oja_coef = post * post;
             for j in 0..active_inputs {
                 let w = self.w1[i][j];
-                self.w1[i][j] = w + lr * (self.trace_w1[i][j] - oja_coef * w);
+                self.w1[i][j] = w + lr * self.trace_w1[i][j] - lr_abs * oja_coef * w;
             }
             self.b1[i] += lr * post;
         }
@@ -1024,7 +1031,7 @@ impl Brain {
             let oja_coef = post * post;
             for j in 0..h_n {
                 let w = row[j];
-                row[j] = w + lr * (self.trace_w2[o][j] - oja_coef * w);
+                row[j] = w + lr * self.trace_w2[o][j] - lr_abs * oja_coef * w;
             }
             self.b2[o] += lr * post;
         }

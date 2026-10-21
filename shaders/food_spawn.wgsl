@@ -8,8 +8,6 @@
 const GRID_NX: i32 = 64;
 const GRID_NY: i32 = 32;
 const GRID_NZ: i32 = 4;
-const HALF_NX: i32 = 32;
-const HALF_NY: i32 = 16;
 const HALF_NZ: i32 = 2;
 
 struct FoodSpawnParams {
@@ -76,19 +74,51 @@ fn min_image_xy(d: f32, half: f32) -> f32 {
     return d;
 }
 
+// Toroidal bucket axis. The bucket count is derived from the world extent so
+// that index wrap coincides with the world seam: n = floor(2·half / cell_size)
+// equal-width buckets of 2·half / n (≥ cell_size), so a walk radius of
+// ceil(R / cell_size) buckets still covers R. Only the first n ≤ GRID_N slots
+// per axis are populated.
+fn axis_bucket_count(half: f32, cell_size: f32) -> i32 {
+    return max(i32(floor(2.0 * half / cell_size + 1e-3)), 1);
+}
+
+fn wrap_axis(pos: f32, half: f32) -> f32 {
+    let w = 2.0 * half;
+    return pos - floor((pos + half) / w) * w;
+}
+
+fn axis_bucket_of(pos_w: f32, half: f32, n: i32) -> i32 {
+    let cs_eff = 2.0 * half / f32(n);
+    return clamp(i32(floor((pos_w + half) / cs_eff)), 0, n - 1);
+}
+
+// Bucket visited at step k of a toroidal walk spanning min(2·r_cells + 1, n)
+// buckets around `center` — every bucket is hit at most once for any radius.
+// The dividend is biased by a multiple of n so `%` never sees a negative lhs:
+// signed `%` with a negative dividend wraps as unsigned on some GPU stacks.
+fn walk_bucket(center: i32, r_cells: i32, k: i32, n: i32) -> i32 {
+    let bias = n * (r_cells / n + 1);
+    return (center - r_cells + k + bias) % n;
+}
+
 fn bucket_coords_of(pos: vec3<f32>) -> vec3<i32> {
-    let wx = 2.0 * params.world_half_x;
-    let wy = 2.0 * params.world_half_y;
-    let pos_wx = pos.x - floor((pos.x + params.world_half_x) / wx) * wx;
-    let pos_wy = pos.y - floor((pos.y + params.world_half_y) / wy) * wy;
-    let bx = i32(floor(pos_wx / params.cell_size)) + HALF_NX;
-    let by = i32(floor(pos_wy / params.cell_size)) + HALF_NY;
-    let bz = i32(floor(pos.z / params.cell_size)) + HALF_NZ;
-    return vec3<i32>(
-        clamp(bx, 0, GRID_NX - 1),
-        clamp(by, 0, GRID_NY - 1),
-        clamp(bz, 0, GRID_NZ - 1),
-    );
+    let nx = axis_bucket_count(params.world_half_x, params.cell_size);
+    let ny = axis_bucket_count(params.world_half_y, params.cell_size);
+    let bx = axis_bucket_of(wrap_axis(pos.x, params.world_half_x), params.world_half_x, nx);
+    let by = axis_bucket_of(wrap_axis(pos.y, params.world_half_y), params.world_half_y, ny);
+    let bz = clamp(i32(floor(pos.z / params.cell_size)) + HALF_NZ, 0, GRID_NZ - 1);
+    return vec3<i32>(bx, by, bz);
+}
+
+// Wrap a world coordinate into [0, 2·half) before bucketing: signed `%` with a
+// negative dividend is not portable across GPU stacks, so the index is made
+// non-negative in float space and only clamped afterwards.
+fn wrapped_axis_index(pos_axis: f32, half: f32, inv_cell: f32, n: i32) -> i32 {
+    let w = 2.0 * half;
+    let shifted = pos_axis + half;
+    let wrapped = shifted - floor(shifted / w) * w;
+    return clamp(i32(floor(wrapped * inv_cell)), 0, n - 1);
 }
 
 // Nearest-bucket sample matching `WorldMap::sample` on CPU.
@@ -99,12 +129,9 @@ fn sample_world_map(pos: vec3<f32>) -> f32 {
     let cs_x = 2.0 * params.world_half_x / f32(nx);
     let cs_y = 2.0 * params.world_half_y / f32(ny);
     let cs_z = 2.0 * params.world_half_z / f32(nz);
-    let xi_raw = i32(floor((pos.x + params.world_half_x) / cs_x));
-    let yi_raw = i32(floor((pos.y + params.world_half_y) / cs_y));
+    let xi = wrapped_axis_index(pos.x, params.world_half_x, 1.0 / cs_x, nx);
+    let yi = wrapped_axis_index(pos.y, params.world_half_y, 1.0 / cs_y, ny);
     let zi_raw = i32(floor((pos.z + params.world_half_z) / cs_z));
-    // xy toroidal wrap, z clamp.
-    let xi = ((xi_raw % nx) + nx) % nx;
-    let yi = ((yi_raw % ny) + ny) % ny;
     let zi = clamp(zi_raw, 0, nz - 1);
     let idx = u32(zi) * u32(nx) * u32(ny) + u32(yi) * u32(nx) + u32(xi);
     return world_map_field[idx];
@@ -119,11 +146,9 @@ fn sample_obstacle(pos: vec3<f32>) -> bool {
     let cs_x = 2.0 * params.world_half_x / f32(nx);
     let cs_y = 2.0 * params.world_half_y / f32(ny);
     let cs_z = 2.0 * params.world_half_z / f32(nz);
-    let xi_raw = i32(floor((pos.x + params.world_half_x) / cs_x));
-    let yi_raw = i32(floor((pos.y + params.world_half_y) / cs_y));
+    let xi = wrapped_axis_index(pos.x, params.world_half_x, 1.0 / cs_x, nx);
+    let yi = wrapped_axis_index(pos.y, params.world_half_y, 1.0 / cs_y, ny);
     let zi_raw = i32(floor((pos.z + params.world_half_z) / cs_z));
-    let xi = ((xi_raw % nx) + nx) % nx;
-    let yi = ((yi_raw % ny) + ny) % ny;
     let zi = clamp(zi_raw, 0, nz - 1);
     let idx = u32(zi) * u32(nx) * u32(ny) + u32(yi) * u32(nx) + u32(xi);
     return obstacle_mask[idx] != 0u;
@@ -183,19 +208,19 @@ fn food_spawn(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cs = params.cell_size;
     let r_cells = i32(ceil(search_r / cs));
     let center = bucket_coords_of(pos);
+    let nx = axis_bucket_count(params.world_half_x, cs);
+    let ny = axis_bucket_count(params.world_half_y, cs);
+    let span_x = min(2 * r_cells + 1, nx);
+    let span_y = min(2 * r_cells + 1, ny);
     // RNG state is persisted on every exit path so blocked / valid attempts
     // both advance the stream — return early on the first conflicting cell
     // instead of propagating a `blocked` flag through four nested loops.
     for (var dz = -r_cells; dz <= r_cells; dz = dz + 1) {
         let bz = clamp(center.z + dz, 0, GRID_NZ - 1);
-        for (var dy = -r_cells; dy <= r_cells; dy = dy + 1) {
-            var by = center.y + dy;
-            if (by < 0) { by = by + GRID_NY; }
-            else if (by >= GRID_NY) { by = by - GRID_NY; }
-            for (var dx = -r_cells; dx <= r_cells; dx = dx + 1) {
-                var bx = center.x + dx;
-                if (bx < 0) { bx = bx + GRID_NX; }
-                else if (bx >= GRID_NX) { bx = bx - GRID_NX; }
+        for (var ky = 0; ky < span_y; ky = ky + 1) {
+            let by = walk_bucket(center.y, r_cells, ky, ny);
+            for (var kx = 0; kx < span_x; kx = kx + 1) {
+                let bx = walk_bucket(center.x, r_cells, kx, nx);
                 let b = u32(bx + by * GRID_NX + bz * GRID_NX * GRID_NY);
                 let start = hash_offsets[b];
                 let end = hash_offsets[b + 1u];

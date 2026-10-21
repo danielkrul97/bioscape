@@ -184,6 +184,257 @@ mod serde_arr_cppn_links {
     }
 }
 
+// ─── Compatibility metric support (sorted link keys) ────────────────────────
+//
+// `classify_species` compares every cell against every species representative
+// (O(N × S) distance calls, S reaches 600–800 in mature populations). The
+// metric used to rebuild two `FxHashMap`s per call; these helpers index each
+// genome once (sorted, innovation-unique keys) so a comparison is a single
+// allocation-free merge-join over two sorted slices.
+
+/// A CPPN link reduced to what the NEAT compatibility metric reads.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LinkKey {
+    pub innovation: u32,
+    pub from: u32,
+    pub to: u32,
+    pub weight: f32,
+}
+
+impl LinkKey {
+    pub const ZERO: LinkKey = LinkKey {
+        innovation: 0,
+        from: 0,
+        to: 0,
+        weight: 0.0,
+    };
+}
+
+/// Writes the innovation-sorted, innovation-unique link keys of `cppn` into
+/// `out` and returns `(len, max_innovation)`. No heap allocation: the sort runs
+/// in place on the caller's buffers.
+///
+/// Dedup rule: if several links share an innovation id (possible after
+/// crossover between lineages with independent numbering) the **last** one in
+/// `iter_links()` order wins — the rule the earlier `FxHashMap<u32, _>`
+/// implementation applied implicitly through `collect()`.
+pub fn link_keys_sorted(cppn: &Cppn, out: &mut [LinkKey; CPPN_MAX_LINKS]) -> (usize, u32) {
+    // (innovation, slot) pairs: the slot makes the unstable sort deterministic
+    // and identifies the last occurrence of each innovation.
+    let mut order = [(0u32, 0u16); CPPN_MAX_LINKS];
+    let mut n = 0usize;
+    let mut max_inv = 0u32;
+    for (slot, l) in cppn.links.iter().take(cppn.num_links as usize).enumerate() {
+        if let Some(l) = l {
+            order[n] = (l.innovation, slot as u16);
+            n += 1;
+            max_inv = max_inv.max(l.innovation);
+        }
+    }
+    order[..n].sort_unstable();
+    let mut len = 0usize;
+    for i in 0..n {
+        let (inv, slot) = order[i];
+        if i + 1 < n && order[i + 1].0 == inv {
+            continue; // a later link with the same innovation overrides this one
+        }
+        let l = cppn.links[slot as usize]
+            .as_ref()
+            .expect("slot was collected from a Some link above");
+        out[len] = LinkKey {
+            innovation: inv,
+            from: l.from,
+            to: l.to,
+            weight: l.weight,
+        };
+        len += 1;
+    }
+    (len, max_inv)
+}
+
+#[inline]
+fn count_unmatched(innovation: u32, cutoff: u32, excess: &mut u32, disjoint: &mut u32) {
+    if innovation > cutoff {
+        *excess += 1;
+    } else {
+        *disjoint += 1;
+    }
+}
+
+/// NEAT compatibility distance over two sorted key slices — see
+/// [`Cppn::compatibility_distance`] for the formula. `a_num` / `b_num` are the
+/// raw `num_links` counters, which normalise the gene terms exactly as before.
+pub fn compatibility_distance_keys(
+    a: &[LinkKey],
+    a_max: u32,
+    a_num: u16,
+    b: &[LinkKey],
+    b_max: u32,
+    b_num: u16,
+) -> f32 {
+    const C_EXCESS: f32 = 1.0;
+    const C_DISJOINT: f32 = 1.0;
+    const C_WEIGHT: f32 = 0.4;
+    let cutoff = a_max.min(b_max);
+    let mut excess: u32 = 0;
+    let mut disjoint: u32 = 0;
+    let mut matching: u32 = 0;
+    let mut weight_diff_sum: f32 = 0.0;
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        let (ka, kb) = (&a[i], &b[j]);
+        if ka.innovation == kb.innovation {
+            if ka.from == kb.from && ka.to == kb.to {
+                weight_diff_sum += (ka.weight - kb.weight).abs();
+                matching += 1;
+            } else {
+                // Same id, different endpoints: unmatched on both sides.
+                count_unmatched(ka.innovation, cutoff, &mut excess, &mut disjoint);
+                count_unmatched(kb.innovation, cutoff, &mut excess, &mut disjoint);
+            }
+            i += 1;
+            j += 1;
+        } else if ka.innovation < kb.innovation {
+            count_unmatched(ka.innovation, cutoff, &mut excess, &mut disjoint);
+            i += 1;
+        } else {
+            count_unmatched(kb.innovation, cutoff, &mut excess, &mut disjoint);
+            j += 1;
+        }
+    }
+    for k in &a[i..] {
+        count_unmatched(k.innovation, cutoff, &mut excess, &mut disjoint);
+    }
+    for k in &b[j..] {
+        count_unmatched(k.innovation, cutoff, &mut excess, &mut disjoint);
+    }
+    let n = (a_num.max(b_num) as f32).max(1.0);
+    let w_avg = if matching > 0 {
+        weight_diff_sum / matching as f32
+    } else {
+        0.0
+    };
+    C_EXCESS * (excess as f32) / n + C_DISJOINT * (disjoint as f32) / n + C_WEIGHT * w_avg
+}
+
+/// Cheap lower bound on [`compatibility_distance_keys`] (never above the true
+/// value): every link whose innovation lies beyond the other genome's maximum
+/// is unmatched, and so is at least the difference in key counts. Lets the
+/// speciation loop skip hopeless pairs without touching the full merge-join.
+pub fn compatibility_distance_lower_bound(
+    a: &[LinkKey],
+    a_max: u32,
+    a_num: u16,
+    b: &[LinkKey],
+    b_max: u32,
+    b_num: u16,
+) -> f32 {
+    let beyond = if a_max > b_max {
+        a.len() - a.partition_point(|k| k.innovation <= b_max)
+    } else if b_max > a_max {
+        b.len() - b.partition_point(|k| k.innovation <= a_max)
+    } else {
+        0
+    };
+    let count_gap = a.len().abs_diff(b.len());
+    let n = (a_num.max(b_num) as f32).max(1.0);
+    beyond.max(count_gap) as f32 / n
+}
+
+#[derive(Clone, Copy, Debug)]
+struct IndexSpan {
+    start: u32,
+    len: u16,
+    num_links: u16,
+    max_innovation: u32,
+}
+
+/// Link keys of a whole population, built once per `classify_species` so the
+/// O(N × S) comparison loop never touches a `Cppn` again. Contiguous storage,
+/// one `Vec` for all cells.
+#[derive(Clone, Debug, Default)]
+pub struct CppnPopulationIndex {
+    keys: Vec<LinkKey>,
+    spans: Vec<IndexSpan>,
+}
+
+impl CppnPopulationIndex {
+    pub fn build<'a>(cppns: impl Iterator<Item = &'a Cppn>) -> Self {
+        let mut keys: Vec<LinkKey> = Vec::new();
+        let mut spans: Vec<IndexSpan> = Vec::new();
+        let mut buf = [LinkKey::ZERO; CPPN_MAX_LINKS];
+        for c in cppns {
+            let (len, max_inv) = link_keys_sorted(c, &mut buf);
+            spans.push(IndexSpan {
+                start: keys.len() as u32,
+                len: len as u16,
+                num_links: c.num_links,
+                max_innovation: max_inv,
+            });
+            keys.extend_from_slice(&buf[..len]);
+        }
+        Self { keys, spans }
+    }
+
+    pub fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    #[inline]
+    fn entry(&self, i: usize) -> (&[LinkKey], u32, u16) {
+        let s = self.spans[i];
+        let start = s.start as usize;
+        (
+            &self.keys[start..start + s.len as usize],
+            s.max_innovation,
+            s.num_links,
+        )
+    }
+
+    /// Exact compatibility distance between genomes `i` and `j`.
+    pub fn distance(&self, i: usize, j: usize) -> f32 {
+        let (a, am, an) = self.entry(i);
+        let (b, bm, bn) = self.entry(j);
+        compatibility_distance_keys(a, am, an, b, bm, bn)
+    }
+
+    /// Lower bound of [`Self::distance`] — see [`compatibility_distance_lower_bound`].
+    pub fn lower_bound(&self, i: usize, j: usize) -> f32 {
+        let (a, am, an) = self.entry(i);
+        let (b, bm, bn) = self.entry(j);
+        compatibility_distance_lower_bound(a, am, an, b, bm, bn)
+    }
+
+    /// `true` when genomes `i` and `j` are indistinguishable for the metric
+    /// (same keys, same `num_links`), so they have identical distances to
+    /// every other genome. NaN weights never compare equal — callers then
+    /// simply fall back to the full comparison.
+    pub fn same_content(&self, i: usize, j: usize) -> bool {
+        let (a, _, an) = self.entry(i);
+        let (b, _, bn) = self.entry(j);
+        an == bn && a == b
+    }
+
+    /// Hash of what [`Self::same_content`] compares. Deterministic (FxHasher).
+    pub fn content_hash(&self, i: usize) -> u64 {
+        use std::hash::Hasher;
+        let (a, _, an) = self.entry(i);
+        let mut h = rustc_hash::FxHasher::default();
+        h.write_u16(an);
+        for k in a {
+            h.write_u32(k.innovation);
+            h.write_u32(k.from);
+            h.write_u32(k.to);
+            h.write_u32(k.weight.to_bits());
+        }
+        h.finish()
+    }
+}
+
 impl Cppn {
     /// Active nodes iterator (skip None slots).
     pub fn iter_nodes(&self) -> impl Iterator<Item = &CppnNode> {
@@ -530,13 +781,15 @@ impl Cppn {
         }
     }
 
-    /// Mutate activation function of random hidden node (skip inputs/outputs).
+    /// Mutate activation function of a random hidden node. Selected by id:
+    /// `mutate_add_node` shifts layer indices, so the layer is not a stable
+    /// way to tell hidden nodes from outputs.
     pub fn mutate_activation(&mut self, rng: &mut impl Rng) {
         let hidden: Vec<usize> = (0..self.num_nodes as usize)
             .filter(|&i| {
                 self.nodes[i]
                     .as_ref()
-                    .map_or(false, |n| n.layer != 0 && n.layer != 2)
+                    .is_some_and(|n| n.id >= CPPN_FIRST_HIDDEN_ID)
             })
             .collect();
         if hidden.is_empty() {
@@ -576,7 +829,26 @@ impl Cppn {
     ///   N = max(genome size) — normalizace
     ///   W̄ = average |weight diff| pro matching genes
     /// Constants follow classical NEAT defaults.
+    ///
+    /// Innovation numbers are per-lineage, so two links only match when
+    /// the innovation AND the `(from, to)` pair agree; a same-numbered link
+    /// with different endpoints counts as disjoint/excess on both sides.
     pub fn compatibility_distance(a: &Cppn, b: &Cppn) -> f32 {
+        // Allocation-free: both key sets live on the stack. Hot loops that
+        // compare one genome against many should use `CppnPopulationIndex`
+        // instead, which sorts every genome exactly once.
+        let mut ka = [LinkKey::ZERO; CPPN_MAX_LINKS];
+        let mut kb = [LinkKey::ZERO; CPPN_MAX_LINKS];
+        let (la, ma) = link_keys_sorted(a, &mut ka);
+        let (lb, mb) = link_keys_sorted(b, &mut kb);
+        compatibility_distance_keys(&ka[..la], ma, a.num_links, &kb[..lb], mb, b.num_links)
+    }
+
+    /// Pre-2026-10 hash-map implementation of the same metric, kept as the
+    /// reference the merge-join version is tested against. The two differ
+    /// only in floating-point summation order of the matching-weight term.
+    #[cfg(test)]
+    pub(crate) fn compatibility_distance_reference(a: &Cppn, b: &Cppn) -> f32 {
         const C_EXCESS: f32 = 1.0;
         const C_DISJOINT: f32 = 1.0;
         const C_WEIGHT: f32 = 0.4;
@@ -591,18 +863,19 @@ impl Cppn {
             a.iter_links().map(|l| (l.innovation, l)).collect();
         let b_links: rustc_hash::FxHashMap<u32, &CppnLink> =
             b.iter_links().map(|l| (l.innovation, l)).collect();
+        let same_endpoints = |x: &CppnLink, y: &CppnLink| x.from == y.from && x.to == y.to;
         for (inv, la) in a_links.iter() {
-            if let Some(lb) = b_links.get(inv) {
-                weight_diff_sum += (la.weight - lb.weight).abs();
-                matching += 1;
-            } else if *inv > cutoff {
-                excess += 1;
-            } else {
-                disjoint += 1;
+            match b_links.get(inv) {
+                Some(lb) if same_endpoints(la, lb) => {
+                    weight_diff_sum += (la.weight - lb.weight).abs();
+                    matching += 1;
+                }
+                _ if *inv > cutoff => excess += 1,
+                _ => disjoint += 1,
             }
         }
-        for inv in b_links.keys() {
-            if a_links.contains_key(inv) {
+        for (inv, lb) in b_links.iter() {
+            if a_links.get(inv).is_some_and(|la| same_endpoints(la, lb)) {
                 continue;
             }
             if *inv > cutoff {
@@ -620,8 +893,14 @@ impl Cppn {
         C_EXCESS * (excess as f32) / n + C_DISJOINT * (disjoint as f32) / n + C_WEIGHT * w_avg
     }
 
-    /// Crossover: align matching innovations + nodes by id. Random pick na
-    /// matching, inherit from both na disjoint. Cap respektován (CPPN_MAX_*).
+    /// Crossover: align matching innovations + nodes by id. Random pick on
+    /// matching, inherit from both on disjoint. Caps respected (CPPN_MAX_*).
+    ///
+    /// Innovation numbers and node ids are per-lineage, so the two parents
+    /// can disagree on what a number means and the naive merge can yield
+    /// duplicate `(from, to)` pairs, cycles, links out of outputs and
+    /// inconsistent layers. The merged link set is repaired into a DAG and
+    /// the layers are re-derived before the child is returned.
     pub fn crossover(a: &Cppn, b: &Cppn, rng: &mut impl Rng) -> Cppn {
         let mut nodes_map: rustc_hash::FxHashMap<u32, CppnNode> = rustc_hash::FxHashMap::default();
         for n in a.iter_nodes() {
@@ -675,11 +954,121 @@ impl Cppn {
         for n in sorted_nodes.into_iter().take(CPPN_MAX_NODES) {
             out.push_node(n);
         }
-        for l in sorted_links.into_iter().take(CPPN_MAX_LINKS) {
+        for l in out
+            .repair_links(sorted_links)
+            .into_iter()
+            .take(CPPN_MAX_LINKS)
+        {
             out.push_link(l);
         }
+        out.recompute_layers();
         out
     }
+
+    /// Filters a merged, innovation-sorted link list down to a DAG over this
+    /// CPPN's nodes: drops links out of outputs / into inputs / to missing
+    /// nodes, keeps the lowest innovation per `(from, to)`, and drops any
+    /// link (enabled or not — a toggle may re-enable it) that would close a
+    /// cycle with the links accepted so far.
+    fn repair_links(&self, sorted_links: Vec<CppnLink>) -> Vec<CppnLink> {
+        let mut present = [false; CPPN_MAX_NODES];
+        for n in self.iter_nodes() {
+            if (n.id as usize) < CPPN_MAX_NODES {
+                present[n.id as usize] = true;
+            }
+        }
+        // Per-node bitsets over node ids: `reach[v]` = transitive successors
+        // of `v`, `seen[f]` = targets already paired with `f`.
+        let mut reach = [0u64; CPPN_MAX_NODES];
+        let mut seen = [0u64; CPPN_MAX_NODES];
+        let mut kept = Vec::with_capacity(sorted_links.len());
+        for l in sorted_links {
+            let (f, t) = (l.from as usize, l.to as usize);
+            if f >= CPPN_MAX_NODES || t >= CPPN_MAX_NODES || !present[f] || !present[t] {
+                continue;
+            }
+            if is_output_id(l.from) || is_input_id(l.to) {
+                continue;
+            }
+            if seen[f] & (1 << t) != 0 {
+                continue;
+            }
+            seen[f] |= 1 << t;
+            if f == t || reach[t] & (1 << f) != 0 {
+                continue;
+            }
+            let closure = reach[t] | (1 << t);
+            for (w, successors) in reach.iter_mut().enumerate() {
+                if w == f || *successors & (1 << f) != 0 {
+                    *successors |= closure;
+                }
+            }
+            kept.push(l);
+        }
+        kept
+    }
+
+    /// Re-derives `layer` as the longest path from the inputs over all links
+    /// (disabled ones included, so a later toggle keeps `from.layer <
+    /// to.layer`). Hidden nodes with no incoming links sit at 1; outputs sit
+    /// one past the deepest hidden node so every hidden node can still gain
+    /// a link to them. Requires an acyclic link set.
+    fn recompute_layers(&mut self) {
+        let mut layer = [0u32; CPPN_MAX_NODES];
+        for n in self.iter_nodes() {
+            if n.id >= CPPN_FIRST_HIDDEN_ID {
+                layer[n.id as usize] = 1;
+            }
+        }
+        for _ in 0..CPPN_MAX_NODES {
+            let mut changed = false;
+            for l in self.iter_links() {
+                if is_output_id(l.to) || is_input_id(l.to) {
+                    continue;
+                }
+                let candidate = layer[l.from as usize] + 1;
+                if candidate > layer[l.to as usize] {
+                    layer[l.to as usize] = candidate;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let max_hidden = self
+            .iter_nodes()
+            .filter(|n| n.id >= CPPN_FIRST_HIDDEN_ID)
+            .map(|n| layer[n.id as usize])
+            .max()
+            .unwrap_or(0);
+        let output_layer = (max_hidden + 1).max(2);
+        for slot in self.nodes.iter_mut().take(self.num_nodes as usize) {
+            if let Some(n) = slot.as_mut() {
+                n.layer = if is_input_id(n.id) {
+                    0
+                } else if is_output_id(n.id) {
+                    output_layer
+                } else {
+                    layer[n.id as usize]
+                };
+            }
+        }
+    }
+}
+
+/// First hidden node id: ids `0..CPPN_INPUTS` are inputs, the next
+/// `CPPN_OUTPUTS` are outputs, everything above is hidden.
+pub const CPPN_FIRST_HIDDEN_ID: u32 = (CPPN_INPUTS + CPPN_OUTPUTS) as u32;
+// `repair_links` packs node ids into u64 bitsets.
+const _: () = assert!(CPPN_MAX_NODES <= 64);
+
+fn is_input_id(id: u32) -> bool {
+    id < CPPN_INPUTS as u32
+}
+
+fn is_output_id(id: u32) -> bool {
+    id >= CPPN_INPUTS as u32 && id < CPPN_FIRST_HIDDEN_ID
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

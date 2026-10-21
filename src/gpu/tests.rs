@@ -98,7 +98,7 @@ fn spatial_hash_gpu_matches_cpu_buckets() {
     let mut cpu_buckets: std::collections::HashMap<u32, std::collections::BTreeSet<u32>> =
         std::collections::HashMap::new();
     for (i, p) in positions.iter().enumerate() {
-        let b = SpatialHashGpu::bucket_id_of(*p, cell_size);
+        let b = SpatialHashGpu::bucket_id_of(*p, cell_size, [1000.0, 1000.0]);
         cpu_buckets.entry(b).or_default().insert(i as u32);
     }
 
@@ -843,12 +843,16 @@ fn predate_gpu_matches_cpu() {
         params,
     );
 
-    // CPU brute force.
+    // CPU brute force. 2026-10: a neighbour that attacks this tick (or is
+    // bonded to an attacker — no bonds in this rig) is not protective herd.
     let mut cpu_herd = vec![0u32; n];
     let herd_r2 = HERD_RADIUS * HERD_RADIUS;
     for i in 0..n {
         for j in 0..n {
             if i == j {
+                continue;
+            }
+            if attack_signals[j].max(0.0) > ATTACK_THRESHOLD {
                 continue;
             }
             let dx = positions[i][0] - positions[j][0];
@@ -2447,11 +2451,10 @@ fn gpu_context_shared_across_subsystems() {
 
 /// CPPN GPU parity: CPU `Brain::from_cppn` vs GPU `CppnGpu::dispatch`.
 /// Tolerance 1e-3 — both paths use the same Padé tanh, but FMA reordering
-/// + GPU FP rounding can drift each weight by a few ulps; anything above
+/// and GPU FP rounding can drift each weight by a few ulps; anything above
 /// 1e-3 indicates a bug (wrong substrate offset, wrong activation code,
 /// link-gate mismatch, …).
 #[test]
-#[ignore = "Pre-S187 expectation: CPU Brain::from_cppn produces same weights as GPU cppn_from_cppn.wgsl. Sprint 191 added INIT_JITTER_SIGMA gaussian perturbation in CPU path (symmetry break for Hebbian decorrelation) but the shader has no matching jitter — parity is broken pending S191 stabilisation (either remove CPU jitter or replicate it in WGSL). Not an S187 regression."]
 fn cppn_from_cppn_gpu_matches_cpu() {
     let ctx = match GpuContext::new() {
         Ok(c) => c,
@@ -2509,9 +2512,64 @@ fn cppn_from_cppn_gpu_matches_cpu() {
             max_diff = d;
         }
     }
+    eprintln!("cppn_from_cppn parity: max |Δw| = {max_diff:e}");
     assert!(
         max_diff < 1e-3,
         "GPU CPPN drift exceeds tolerance: max |Δw| = {}",
         max_diff
     );
+}
+
+fn brain_weights_max_abs_diff(a: &Brain, b: &Brain) -> f32 {
+    let mut max_diff = 0.0_f32;
+    for h in 0..BRAIN_HIDDEN {
+        for i in 0..BRAIN_INPUTS {
+            max_diff = max_diff.max((a.w1[h][i] - b.w1[h][i]).abs());
+        }
+        max_diff = max_diff.max((a.b1[h] - b.b1[h]).abs());
+    }
+    for o in 0..BRAIN_OUTPUTS {
+        for h in 0..BRAIN_HIDDEN {
+            max_diff = max_diff.max((a.w2[o][h] - b.w2[o][h]).abs());
+        }
+        max_diff = max_diff.max((a.b2[o] - b.b2[o]).abs());
+    }
+    max_diff
+}
+
+/// 1000 children × 4560 queries = 71 250 workgroups, above wgpu's 65 535
+/// per-dimension limit — only the 2D dispatch path can decode them all.
+#[test]
+fn cppn_from_cppn_gpu_2d_dispatch_exceeds_workgroup_limit() {
+    let ctx = match GpuContext::new() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("skip: no GPU adapter ({e})");
+            return;
+        }
+    };
+    let n = 1000usize;
+    assert!((n as u32 * CPPN_QUERIES_PER_CHILD).div_ceil(64) > 65_535);
+
+    let mut rng = StdRng::seed_from_u64(0x2D15);
+    let mut cppn = Cppn::random(&mut rng);
+    for _ in 0..4 {
+        cppn = cppn.mutate(&mut rng, &CPPN_MUTATION_CONFIG);
+    }
+    let cpu_brain = Brain::from_cppn(&cppn, BRAIN_HIDDEN_DEFAULT as u32);
+
+    let cells_gpu = CellsGpu::with_context(&ctx, n);
+    let mut cppn_gpu = CppnGpu::with_context(&ctx, n);
+    let zeros = Brain::zeros();
+    cells_gpu.upload_brains((0..n).map(|_| &zeros));
+    let children: Vec<(usize, &Cppn)> = (0..n).map(|slot| (slot, &cppn)).collect();
+    cppn_gpu.dispatch(&children, &cells_gpu);
+    let gpu_brains = cells_gpu.download_brains(n);
+    assert_eq!(gpu_brains.len(), n);
+
+    // Slots on both sides of where a 1D dispatch stops writing (~919.8 children).
+    for &slot in &[0usize, 1, 919, 920, 998, 999] {
+        let max_diff = brain_weights_max_abs_diff(&cpu_brain, &gpu_brains[slot]);
+        assert!(max_diff < 1e-3, "slot {slot}: max |Δw| = {max_diff}");
+    }
 }

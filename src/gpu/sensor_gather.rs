@@ -34,7 +34,10 @@ pub struct SensorParamsGpu {
     /// transduction noise. `_pad` rounds the struct to 80 bytes so the
     /// uniform layout matches naga's std140 rounding of the WGSL struct.
     pub tick: u32,
-    pub _pad0: u32,
+    /// 2026-10: row stride of the bond partner table bound at binding 19
+    /// (`MAX_BONDS_PER_CELL`); 0 disables the bonded-partner exclusion in
+    /// the nearest-cell scan. Occupies the former `_pad0` slot (layout kept).
+    pub bonds_per_cell: u32,
     pub _pad1: u32,
     pub _pad2: u32,
 }
@@ -79,6 +82,10 @@ pub struct SensorGatherGpu {
     pitches_buf: wgpu::Buffer,
     output_buf: wgpu::Buffer,
     output_rb: wgpu::Buffer,
+    /// All-empty (-1) partner table bound when the caller has no bond data
+    /// (legacy dispatch variants, tests). `dispatch_with_cells` takes the
+    /// live table from `PopulateInputsGpu`.
+    default_partner_idx_buf: wgpu::Buffer,
     pos_packed: Vec<f32>,
     food_packed: Vec<f32>,
     epoch: u64,
@@ -124,7 +131,9 @@ impl SensorGatherGpu {
         // grids read-only for multi-channel gradient sampling).
         // Sprint 195: 18 → 19 bindings (binding 18 = whisker spring-damper
         // state, read_write persistent — owned by `CellsGpu`).
-        let entries: Vec<wgpu::BindGroupLayoutEntry> = (0..19)
+        // 2026-10: 19 → 20 bindings (binding 19 = bond partner indices,
+        // read-only; nearest-cell scan skips bonded partners).
+        let entries: Vec<wgpu::BindGroupLayoutEntry> = (0..20)
             .map(|i| {
                 let ty = if i == 0 {
                     wgpu::BufferBindingType::Uniform
@@ -199,8 +208,22 @@ impl SensorGatherGpu {
         // + phero_grad (3) + neighbors_count (1, bitcast<u32>) + vibration_grad (3)
         // + vibration_amp (1). Keep in sync with shader's `let off = i * 19u`.
         let stride_bytes = (SENSOR_OUTPUT_STRIDE as u64) * f;
-        let output_buf = mk("sensor-output", nc * stride_bytes, stor_src);
+        // COPY_DST so tests can hand-build sensor rows (`write_output_rows`).
+        let output_buf = mk(
+            "sensor-output",
+            nc * stride_bytes,
+            stor_src | wgpu::BufferUsages::COPY_DST,
+        );
         let output_rb = mk("sensor-output-rb", nc * stride_bytes, read);
+        let default_partner_idx_buf =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("sensor-default-partner-idx"),
+                contents: bytemuck::cast_slice(&vec![
+                    -1_i32;
+                    capacity_cells * crate::MAX_BONDS_PER_CELL
+                ]),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            });
 
         Ok(Self {
             device,
@@ -219,6 +242,7 @@ impl SensorGatherGpu {
             pitches_buf,
             output_buf,
             output_rb,
+            default_partner_idx_buf,
             pos_packed: Vec::new(),
             food_packed: Vec::new(),
             epoch: 0,
@@ -234,6 +258,31 @@ impl SensorGatherGpu {
     /// Output buffer accessor for chained shaders (`populate_inputs`).
     pub fn output_buffer(&self) -> &wgpu::Buffer {
         &self.output_buf
+    }
+
+    /// Fill the built-in partner table used by `compute` / `dispatch_no_readback`
+    /// (rows of `MAX_BONDS_PER_CELL` cell indices, -1 = empty). Pair it with
+    /// `params.bonds_per_cell = MAX_BONDS_PER_CELL` to enable the bonded-partner
+    /// exclusion on those paths.
+    pub fn upload_default_partner_idx(&self, idx: &[i32]) {
+        assert_eq!(
+            idx.len() % crate::MAX_BONDS_PER_CELL,
+            0,
+            "partner row layout"
+        );
+        assert!(idx.len() / crate::MAX_BONDS_PER_CELL <= self.capacity_cells);
+        self.queue
+            .write_buffer(&self.default_partner_idx_buf, 0, bytemuck::cast_slice(idx));
+    }
+
+    /// Test hook: overwrite the per-cell sensor rows (stride
+    /// `SENSOR_OUTPUT_STRIDE`) so `PopulateInputsGpu` can be exercised with
+    /// hand-built sensor data instead of a full gather.
+    pub fn write_output_rows(&self, rows: &[f32]) {
+        assert_eq!(rows.len() % SENSOR_OUTPUT_STRIDE, 0, "sensor row stride");
+        assert!(rows.len() / SENSOR_OUTPUT_STRIDE <= self.capacity_cells);
+        self.queue
+            .write_buffer(&self.output_buf, 0, bytemuck::cast_slice(rows));
     }
     pub fn vision_radii_buffer(&self) -> &wgpu::Buffer {
         &self.vision_radii_buf
@@ -399,6 +448,7 @@ impl SensorGatherGpu {
                 pheromone_ch1.current_grid_buffer(),
                 pheromone_ch2.current_grid_buffer(),
                 whisker_state,
+                &self.default_partner_idx_buf,
             ],
         );
 
@@ -430,6 +480,7 @@ impl SensorGatherGpu {
         pheromone_ch1: &FieldGpu,
         pheromone_ch2: &FieldGpu,
         vibration: &FieldGpu,
+        bond_partner_idx: Option<&wgpu::Buffer>,
         params: SensorParamsGpu,
     ) {
         let nf = food_positions.len();
@@ -483,6 +534,7 @@ impl SensorGatherGpu {
                 pheromone_ch1.current_grid_buffer(),
                 pheromone_ch2.current_grid_buffer(),
                 cells.whisker_state_buffer(),
+                bond_partner_idx.unwrap_or(&self.default_partner_idx_buf),
             ],
         );
         let mut encoder = self
@@ -651,6 +703,10 @@ impl SensorGatherGpu {
                 wgpu::BindGroupEntry {
                     binding: 18,
                     resource: whisker_state.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 19,
+                    resource: self.default_partner_idx_buf.as_entire_binding(),
                 },
             ],
         });

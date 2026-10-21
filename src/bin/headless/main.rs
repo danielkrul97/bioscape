@@ -258,6 +258,7 @@ fn main() {
             eprintln!("events sidecar: write failed ({e})");
         }
     }
+    let mut loaded_from_checkpoint = false;
     let mut world = if let Some(path) = load_path.as_ref() {
         match World::load_checkpoint(Path::new(path)) {
             Ok(mut w) => {
@@ -270,6 +271,17 @@ fn main() {
                     w.clock.tick,
                 );
                 w.events = events.clone();
+                // The checkpoint restores its own maze; the CLI only overrides
+                // it when it asks for a different layout.
+                if let Some(diff) = initial_maze_difficulty {
+                    let current = w.obstacles.as_ref().map(|o| o.difficulty);
+                    if current != Some(diff) {
+                        let base_seed = w.maze_base_seed;
+                        w.rebuild_maze(diff, base_seed);
+                        eprintln!("checkpoint: maze rebuilt as {}", diff.label());
+                    }
+                }
+                loaded_from_checkpoint = true;
                 w
             }
             Err(e) => {
@@ -355,7 +367,7 @@ fn main() {
     // Sprint 159: pre-seed a fraction of the initial population as
     // Izhikevich. Run BEFORE `init_gpu_full` so the GPU upload picks up
     // the per-cell neuron_model assignments.
-    if cli.initial_izhikevich_frac > 0.0 {
+    if cli.initial_izhikevich_frac > 0.0 && !loaded_from_checkpoint {
         let frac = cli.initial_izhikevich_frac.clamp(0.0, 1.0);
         let target = (frac * world.cells.len() as f32).round() as usize;
         for cell in world.cells.iter_mut().take(target) {
@@ -398,7 +410,7 @@ fn main() {
     let mut log = BufWriter::new(file);
     writeln!(
         log,
-        "gen,cells,spd_avg,spd_dev,vis_avg,vis_dev,len_avg,wid_avg,hgt_avg,asp_avg,asp_dev,spk_avg,spk_max,food,density,lineages,oldest,ph_emit_ch0_avg,ph_emit_ch1_avg,ph_emit_ch2_avg,ph_emit_ch0_dev,ph_emit_ch1_dev,ph_emit_ch2_dev,ph_burst_score_ch0,ph_burst_score_ch1,ph_burst_score_ch2,abs_x,abs_y,edge_frac,corner_frac,mean_x,mean_y,energy_avg,births,deaths,fertile_ticks,atk_emit,predation_events,recurrent_io,nn_dist_avg,density_avg,density_dev,dmg_avg,noise_avg,bonds_formed,bonds_broken,mean_bond_count,bond_active_frac,bond_signal_avg,adhesion_entropy,bond_stiff_avg,bond_damp_avg,state_avg,state_dev,altruist_frac,fov_avg,fov_dev,temp_avg,topt_avg,topt_dev,carnivore_avg,gain_vis_avg,gain_chem_avg,gain_def_avg,gain_vis_dev,gain_chem_dev,gain_def_dev,cppn_compat,shock_active_count,shock_hazard_intensity_max,shock_climate_offset,shock_food_factor,lineage_count,behavioral_entropy_attack,weight_diversity_w1_norm,spike_count_avg,spike_complexity_avg,spike_total_length_avg,ticks_per_sec,coop_food_solved,coop_food_failed,coop_food_arrivals_avg,bonded_attack_eff,swarm_attack_frac,pack_attack_frac,vib_emit_avg,vib_amp_avg,vib_grad_mag_avg,gain_mech_avg,gain_mech_dev,maze_active,maze_in_goal_frac,maze_unique_reach_frac,maze_first_reach_total,lr_avg,lr_std,decay_avg,decay_std,w_norm_avg,neural_spike_frac,izhikevich_frac,repro_avg,repro_std,birth_avg,birth_std,altruism_avg,altruism_std,cluster_bonus_avg,cluster_bonus_std,attack_gate_avg,attack_gate_std,size_ratio_avg,size_ratio_std,defense_avg,defense_std,rw_eatfood_avg,rw_novelty_avg,rw_predation_avg,rw_escape_avg,rw_damage_avg,rw_bondformed_avg,rw_mating_avg,brain_w1_rank_avg,hidden_n_avg,hidden_n_max,rw_hazard_avoided_avg,rw_threat_escaped_avg,vib_emit_active_avg,complexity_floor,cppn_nodes_avg,cppn_links_avg,behavioral_entropy,species_count,elite_coverage,sexual_pref_avg,bond_inherit_pref_avg,cluster_size_max,morphogen_max"
+        "gen,cells,spd_avg,spd_dev,vis_avg,vis_dev,len_avg,wid_avg,hgt_avg,asp_avg,asp_dev,spk_avg,spk_max,food,density,lineages,oldest,ph_emit_ch0_avg,ph_emit_ch1_avg,ph_emit_ch2_avg,ph_emit_ch0_dev,ph_emit_ch1_dev,ph_emit_ch2_dev,ph_burst_score_ch0,ph_burst_score_ch1,ph_burst_score_ch2,abs_x,abs_y,edge_frac,corner_frac,mean_x,mean_y,energy_avg,births,deaths,fertile_ticks,atk_emit,predation_events,recurrent_io,nn_dist_avg,density_avg,density_dev,dmg_avg,noise_avg,bonds_formed,bonds_broken,mean_bond_count,bond_active_frac,bond_signal_avg,adhesion_entropy,bond_stiff_avg,bond_damp_avg,state_avg,state_dev,altruist_frac,fov_avg,fov_dev,temp_avg,topt_avg,topt_dev,carnivore_avg,gain_vis_avg,gain_chem_avg,gain_def_avg,gain_vis_dev,gain_chem_dev,gain_def_dev,cppn_compat,shock_active_count,shock_hazard_intensity_max,shock_climate_offset,shock_food_factor,lineage_count,behavioral_entropy_attack,weight_diversity_w1_norm,spike_count_avg,spike_complexity_avg,spike_total_length_avg,ticks_per_sec,coop_food_solved,coop_food_failed,coop_food_arrivals_avg,bonded_attack_eff,swarm_attack_frac,pack_attack_frac,flank_attack_frac,vib_emit_avg,vib_amp_avg,vib_grad_mag_avg,gain_mech_avg,gain_mech_dev,maze_active,maze_in_goal_frac,maze_unique_reach_frac,maze_first_reach_total,lr_avg,lr_std,decay_avg,decay_std,w_norm_avg,neural_spike_frac,izhikevich_frac,repro_avg,repro_std,birth_avg,birth_std,altruism_avg,altruism_std,cluster_bonus_avg,cluster_bonus_std,attack_gate_avg,attack_gate_std,size_ratio_avg,size_ratio_std,defense_avg,defense_std,rw_eatfood_avg,rw_novelty_avg,rw_predation_avg,rw_escape_avg,rw_damage_avg,rw_bondformed_avg,rw_mating_avg,brain_w1_rank_avg,hidden_n_avg,hidden_n_max,rw_hazard_avoided_avg,rw_threat_escaped_avg,vib_emit_active_avg,complexity_floor,cppn_nodes_avg,cppn_links_avg,behavioral_entropy,species_count,elite_coverage,sexual_pref_avg,bond_inherit_pref_avg,cluster_size_max,morphogen_max"
     )
     .unwrap();
     write_stats(&mut log, &world, 0.0).unwrap();
@@ -474,7 +486,7 @@ fn main() {
             // V7: the vibration field lives on the GPU in --gpu-full mode
             // (sensor gather reads it inline). Pull it back to the CPU shadow
             // so the per-gen CSV write samples real values, not zeros.
-            world.sync_vibration_from_gpu();
+            world.sync_vibration_from_gpu_blocking();
             write_stats(&mut log, &world, tps).unwrap();
             if let Some(cfg) = dump_cfg.as_ref() {
                 match dump::maybe_dump_generation(&world, &run_meta, cfg, world.clock.generation) {
@@ -538,6 +550,7 @@ fn main() {
             world.solo_attack_gain_sum_gen = 0.0;
             world.swarm_attacks_gen = 0;
             world.pack_attacks_gen = 0;
+            world.flank_attacks_gen = 0;
             world.attack_victims_gen = 0;
             // Sprint 128: coop food per-gen counters.
             world.coop_food_solved_gen = 0;

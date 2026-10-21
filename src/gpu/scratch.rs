@@ -29,6 +29,9 @@ pub struct GpuFullScratch {
     pub aux: Vec<[f32; 4]>,
     pub hidden_ns: Vec<u32>,
     pub bonded_inboxes: Vec<[f32; N_BOND_MSG_CHANNELS]>,
+    /// Per-cell bond partner slot indices (`MAX_BONDS_PER_CELL` per cell,
+    /// −1 = empty) for the GPU recurrent-state pooling.
+    pub partner_idx: Vec<i32>,
     /// S213+ per-cell coop-call perception signal, uploaded to the brain pass.
     pub coop_call_signals: Vec<f32>,
     // Readback scratch — `CellsGpu::download_full_batch_into` zapisuje do těchto.
@@ -117,6 +120,7 @@ impl GpuFullScratch {
         cr!(self.aux, n);
         cr!(self.hidden_ns, n);
         cr!(self.bonded_inboxes, n);
+        cr!(self.partner_idx, n * crate::MAX_BONDS_PER_CELL);
     }
 
     /// Resize all per-cell snapshot fields to exactly `n` elements (filling

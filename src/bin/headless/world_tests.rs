@@ -445,7 +445,7 @@ fn climate_offset_at_zero_outside_event_window() {
 
 #[test]
 fn save_and_load_checkpoint_round_trip() {
-    let world = fresh_world(31);
+    let mut world = fresh_world(31);
     let path = unique_temp_path("save_load");
     world.save_checkpoint(&path).expect("save");
 
@@ -852,7 +852,8 @@ fn cells_can_reproduce_when_seeded_with_high_energy_population() {
 fn dead_cells_emit_carrion_food_and_disappear() {
     let mut world = small_world(101, 5, 30);
     for cell in &mut world.cells {
-        cell.energy = -1.0;
+        // Deep enough that a same-tick meal cannot pull the cell back above 0.
+        cell.energy = -1.0e6;
     }
     let initial_food = world.foods.len();
     let mut rng = StdRng::seed_from_u64(101);
@@ -1118,7 +1119,7 @@ fn checkpoint_roundtrip_preserves_clock_state() {
 
 #[test]
 fn checkpoint_roundtrip_resets_transient_state() {
-    let world = small_world(193, 5, 30);
+    let mut world = small_world(193, 5, 30);
     let path = unique_temp_path("transient");
     world.save_checkpoint(&path).expect("save");
     let loaded = World::load_checkpoint(&path).expect("load");
@@ -1244,7 +1245,7 @@ fn world_bench_timings_reset_between_explicit_assignment() {
 
 #[test]
 fn save_checkpoint_on_invalid_path_returns_err() {
-    let world = small_world(241, 5, 30);
+    let mut world = small_world(241, 5, 30);
     let path = std::path::PathBuf::from("/nonexistent_dir_for_test/should_fail.bin");
     let result = world.save_checkpoint(&path);
     assert!(result.is_err());
@@ -1396,4 +1397,268 @@ fn refresh_active_events_cursor_monotone() {
         );
         prev_cursor = world.first_live_event_idx;
     }
+}
+
+// ============================================================================
+// Audit fixes: gen-0 species, bond-break accounting, checkpoint completeness
+// ============================================================================
+
+#[test]
+fn fresh_world_classifies_species_before_first_tick() {
+    let mut world = small_world(301, 40, 60);
+    let from_constructor: Vec<u32> = world.cells.iter().map(|c| c.species_id).collect();
+    for c in world.cells.iter_mut() {
+        c.species_id = u32::MAX;
+    }
+    world.classify_species();
+    let recomputed: Vec<u32> = world.cells.iter().map(|c| c.species_id).collect();
+    assert_eq!(
+        from_constructor, recomputed,
+        "constructor must leave the same species ids a fresh classification yields"
+    );
+}
+
+#[test]
+fn symmetric_bond_break_counts_once_per_bond() {
+    let mut world = small_world(302, 4, 30);
+    let id_a = world.cells[0].cell_id;
+    let id_b = world.cells[1].cell_id;
+    // Far beyond BOND_BREAK_FACTOR × contact distance: both endpoints see the
+    // overstretch on the same tick.
+    world.cells[0].position = [-300.0, 0.0, 0.0];
+    world.cells[1].position = [300.0, 0.0, 0.0];
+    world.cells[2].position = [-300.0, 400.0, 0.0];
+    world.cells[3].position = [300.0, 400.0, 0.0];
+    for c in world.cells.iter_mut() {
+        c.velocity = [0.0; 3];
+    }
+    let bond = |other| bioscape::Bond {
+        other_cell_id: other,
+        stiffness: bioscape::BOND_STIFFNESS,
+        damping: bioscape::BOND_DAMPING,
+        age_ticks: 0,
+        apart_ticks: 0,
+    };
+    world.cells[0].bonds[0] = Some(bond(id_b));
+    world.cells[1].bonds[0] = Some(bond(id_a));
+    world.bonds_broken_gen = 0;
+    let mut rng = StdRng::seed_from_u64(302);
+    world.tick(&mut rng);
+    assert!(world
+        .cells
+        .iter()
+        .all(|c| c.bonds.iter().all(|b| b.is_none())));
+    assert_eq!(
+        world.bonds_broken_gen, 1,
+        "one bond broke, not two endpoints"
+    );
+}
+
+#[test]
+fn checkpoint_restores_maze_fields_and_recurrent_state() {
+    let mut rng = StdRng::seed_from_u64(303);
+    let mut world = World::new_with_maze(
+        &mut rng,
+        WORLD_MAP_SEED,
+        MATING_RADIUS,
+        6,
+        30,
+        EventCalendar::default(),
+        Some(bioscape::MazeDifficulty::Medium),
+    );
+    world.init_gpu_full().expect("GPU adapter required");
+    world.maze_seed_step = 3;
+    let n_smell = SMELL_GRID_RES * SMELL_GRID_RES * SMELL_GRID_RES_Z;
+    let pattern: Vec<f32> = (0..n_smell).map(|i| (i % 97) as f32 * 0.01).collect();
+    let hidden_pattern: [f32; bioscape::BRAIN_HIDDEN] =
+        std::array::from_fn(|h| 0.5 - h as f32 * 0.01);
+    {
+        let gpu = world.gpu_full.as_ref().unwrap();
+        gpu.smell.upload_grid(&pattern);
+        assert!(gpu.pheromone_ch1.mask_active() && gpu.pheromone_ch2.mask_active());
+    }
+    world.cells[0].last_hidden = hidden_pattern;
+    let (seed, difficulty) = {
+        let o = world.obstacles.as_ref().unwrap();
+        (o.seed, o.difficulty)
+    };
+
+    let path = unique_temp_path("maze_fields");
+    world.save_checkpoint(&path).expect("save");
+    assert_eq!(
+        world.smell.grid_ref(),
+        pattern.as_slice(),
+        "save pulls the GPU grid"
+    );
+
+    let mut loaded = World::load_checkpoint(&path).expect("load");
+    let _ = std::fs::remove_file(&path);
+    let o = loaded.obstacles.as_ref().expect("maze restored");
+    assert_eq!((o.seed, o.difficulty), (seed, difficulty));
+    assert_eq!(loaded.maze_seed_step, 3);
+    assert_eq!(loaded.maze_base_seed, WORLD_MAP_SEED);
+    assert!(loaded.smell_mask.is_some() && loaded.vibration_mask.is_some());
+    assert!(loaded.pheromone_masks.iter().all(|m| m.is_some()));
+    assert_eq!(loaded.smell.grid_ref(), pattern.as_slice());
+
+    loaded.init_gpu_full().expect("GPU adapter required");
+    let n = loaded.cells.len();
+    let gpu = loaded.gpu_full.as_mut().unwrap();
+    assert_eq!(
+        gpu.smell.download_blocking(),
+        pattern,
+        "grid re-uploaded on resume"
+    );
+    assert!(gpu.pheromone_ch1.mask_active() && gpu.pheromone_ch2.mask_active());
+    let (hidden, _) = gpu.cells.download_hidden_outputs(n);
+    assert_eq!(
+        hidden[0], hidden_pattern,
+        "recurrent state re-uploaded on resume"
+    );
+}
+
+// ============================================================================
+// Fused tick (one GPU submission chain, one wait) — see `sim/world/fused.rs`.
+// ============================================================================
+
+fn world_on_path(seed: u64, fused: bool) -> World {
+    let mut world = small_world(seed, 200, 400);
+    world.tick_pipeline = fused;
+    world
+}
+
+fn assert_worlds_identical(a: &World, b: &World, what: &str) {
+    assert_eq!(a.cells.len(), b.cells.len(), "{what}: population");
+    assert_eq!(a.foods.len(), b.foods.len(), "{what}: food count");
+    for (ca, cb) in a.cells.iter().zip(b.cells.iter()) {
+        assert_eq!(ca.cell_id, cb.cell_id, "{what}: cell id");
+        assert_eq!(
+            ca.position, cb.position,
+            "{what}: position of {}",
+            ca.cell_id
+        );
+        assert_eq!(
+            ca.velocity, cb.velocity,
+            "{what}: velocity of {}",
+            ca.cell_id
+        );
+        assert_eq!(ca.energy, cb.energy, "{what}: energy of {}", ca.cell_id);
+        let partners = |c: &bioscape::Cell| -> Vec<Option<u64>> {
+            c.bonds.iter().map(|b| b.map(|b| b.other_cell_id)).collect()
+        };
+        assert_eq!(
+            partners(ca),
+            partners(cb),
+            "{what}: bonds of {}",
+            ca.cell_id
+        );
+    }
+}
+
+#[test]
+fn fused_tick_is_deterministic_across_two_worlds() {
+    let mut a = world_on_path(77, true);
+    let mut b = world_on_path(77, true);
+    assert!(a.fused_tick_enabled() && b.fused_tick_enabled());
+    let mut rng_a = StdRng::seed_from_u64(77);
+    let mut rng_b = StdRng::seed_from_u64(77);
+    for _ in 0..60 {
+        a.tick(&mut rng_a);
+        b.tick(&mut rng_b);
+    }
+    assert!(a.cells.len() > 150, "population should survive 60 ticks");
+    assert_worlds_identical(&a, &b, "fused x2");
+}
+
+#[test]
+fn legacy_tick_is_deterministic_across_two_worlds() {
+    let mut a = world_on_path(78, false);
+    let mut b = world_on_path(78, false);
+    assert!(!a.fused_tick_enabled());
+    let mut rng_a = StdRng::seed_from_u64(78);
+    let mut rng_b = StdRng::seed_from_u64(78);
+    for _ in 0..60 {
+        a.tick(&mut rng_a);
+        b.tick(&mut rng_b);
+    }
+    assert_worlds_identical(&a, &b, "legacy x2");
+}
+
+#[test]
+fn fused_split_phase_matches_single_call_tick() {
+    let mut a = world_on_path(79, true);
+    let mut b = world_on_path(79, true);
+    let mut rng_a = StdRng::seed_from_u64(79);
+    let mut rng_b = StdRng::seed_from_u64(79);
+    for _ in 0..60 {
+        a.tick(&mut rng_a);
+        assert!(!b.has_pending_tick());
+        b.tick_begin(&mut rng_b);
+        assert!(b.has_pending_tick());
+        b.tick_end(&mut rng_b);
+    }
+    assert_worlds_identical(&a, &b, "tick vs begin/end");
+}
+
+#[test]
+fn finish_pending_tick_is_noop_without_tick_begin() {
+    let mut world = world_on_path(80, true);
+    let mut rng = StdRng::seed_from_u64(80);
+    assert!(world.finish_pending_tick(&mut rng).is_none());
+    assert_eq!(world.clock.tick, 0);
+}
+
+#[test]
+fn legacy_tick_path_is_byte_stable_with_fused_switch_off() {
+    // `tick_pipeline = false` must take the untouched legacy route even when
+    // the GPU pipeline is up.
+    let mut world = world_on_path(81, false);
+    let mut rng = StdRng::seed_from_u64(81);
+    world.tick(&mut rng);
+    assert!(!world.has_pending_tick());
+    assert_eq!(world.clock.tick, 1);
+}
+
+/// The two paths differ by one tick of latency on the phenotype dims the
+/// physics kernels read and by the food-spawn budget epoch, so they are not
+/// bit-identical; over a short horizon they must still describe the same
+/// world. Divergence is chaotic, so compare population-level aggregates.
+#[test]
+fn fused_and_legacy_paths_agree_on_population_aggregates_early() {
+    let mut legacy = world_on_path(82, false);
+    let mut fused = world_on_path(82, true);
+    let mut rng_l = StdRng::seed_from_u64(82);
+    let mut rng_f = StdRng::seed_from_u64(82);
+    // Newborns take ids in reproduction order, which the two paths need not
+    // share, so only founders are comparable cell-by-cell.
+    let founder_max_id = legacy.next_cell_id;
+    let mut worst_pos = 0.0_f32;
+    for tick in 1..=30 {
+        legacy.tick(&mut rng_l);
+        fused.tick(&mut rng_f);
+        let mean_energy =
+            |w: &World| w.cells.iter().map(|c| c.energy).sum::<f32>() / w.cells.len() as f32;
+        let (el, ef) = (mean_energy(&legacy), mean_energy(&fused));
+        assert!(
+            (el - ef).abs() <= 0.02 * el.abs().max(1.0),
+            "tick {tick}: mean energy legacy {el} vs fused {ef}"
+        );
+        for cl in legacy.cells.iter().filter(|c| c.cell_id < founder_max_id) {
+            let Some(cf) = fused.cells.iter().find(|c| c.cell_id == cl.cell_id) else {
+                continue;
+            };
+            let d = bioscape::min_image_delta(cl.position, cf.position, WORLD_HALF);
+            worst_pos = worst_pos.max((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt());
+        }
+        eprintln!("tick {tick}: worst founder position gap {worst_pos:.4}");
+    }
+    let (nl, nf) = (legacy.cells.len() as f32, fused.cells.len() as f32);
+    assert!(
+        (nl - nf).abs() <= 0.05 * nl.max(1.0),
+        "population after 30 ticks: legacy {nl} vs fused {nf}"
+    );
+    assert!(
+        worst_pos < 2.0 * CELL_RADIUS,
+        "worst founder position gap after 30 ticks: {worst_pos}"
+    );
 }

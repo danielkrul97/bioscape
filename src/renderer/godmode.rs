@@ -2,7 +2,7 @@ use bevy::prelude::*;
 use bioscape::{Cell, CoopFood, Food, FoodKind, ShockEvent, ShockKind, WORLD_HALF};
 use rand::Rng;
 
-use super::resources::{SimWorld, WorldExtent};
+use super::resources::{SimRng, SimWorld, WorldExtent};
 
 /// Click-vs-drag threshold in pixels. Below this, RMB release opens the menu;
 /// above it, the user is dragging the camera.
@@ -186,6 +186,7 @@ pub(super) fn god_mode_handle_action(
     extent: Res<WorldExtent>,
     mut god: ResMut<GodMode>,
     mut sim_world: ResMut<SimWorld>,
+    mut sim_rng: ResMut<SimRng>,
     mut commands: Commands,
 ) {
     let GodModeState::MenuOpen { world_pos } = god.state else {
@@ -204,6 +205,9 @@ pub(super) fn god_mode_handle_action(
 
     let half = extent.as_array();
     let mut rng = rand::rng();
+    // A fused tick may be in flight; drain it so the spawn lands on a
+    // consistent population and slot layout.
+    sim_world.0.finish_pending_tick(&mut sim_rng.0);
     let world = &mut sim_world.0;
     info!(
         "god-mode: {:?} at [{:.0}, {:.0}, {:.0}]",

@@ -7,7 +7,7 @@
 // mass proxy — the cubic dependence on size now matches real-physics
 // inertia instead of the linear approximation.
 
-const BRAIN_OUTPUTS: u32 = 15u; // 12 motor/morph + 2 bond message + 1 vibration emit
+const BRAIN_OUTPUTS: u32 = 17u; // 12 motor/morph + 2 handshake + 1 vibration emit + 2 bond message
 
 struct Params {
     num_cells: u32,

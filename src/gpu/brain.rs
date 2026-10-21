@@ -562,4 +562,17 @@ impl BrainGpu {
     pub fn hidden_n_buffer(&self) -> &wgpu::Buffer {
         &self.hidden_n_buf
     }
+
+    /// Refresh the per-slot `hidden_n` array. The forward pass uploads it at
+    /// the start of the tick; deaths and births reorder slots afterwards, so
+    /// end-of-tick consumers (synaptic scaling / Gram-Schmidt) call this
+    /// with the post-reorder cell order.
+    pub fn upload_hidden_n(&self, hidden_n: &[u32]) {
+        assert!(hidden_n.len() <= self.capacity, "hidden_n exceeds capacity");
+        if hidden_n.is_empty() {
+            return;
+        }
+        self.queue
+            .write_buffer(&self.hidden_n_buf, 0, bytemuck::cast_slice(hidden_n));
+    }
 }

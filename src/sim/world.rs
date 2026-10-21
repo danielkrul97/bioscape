@@ -78,7 +78,7 @@ const CHECKPOINT_MAGIC: &[u8; 8] = b"BIOSCP01";
 // S203: removed 2 symbiont brain-input slots → BRAIN_INPUTS 86→84, w1 reshaped.
 // S213+: added 1 coop-call sensory slot → BRAIN_INPUTS 84→85, w1 reshaped again.
 // Bonds dropped their stored rest length (they target the touching distance).
-const CHECKPOINT_VERSION: u32 = 13;
+const CHECKPOINT_VERSION: u32 = 15;
 
 /// Sprint 48: serializovatelný snapshot sim state. Skip fields:
 /// - SpatialGrid (rebuild from cells/foods on load)
@@ -111,6 +111,11 @@ pub struct Checkpoint {
     pub predation_events_gen: u64,
     pub mating_radius: f32,
     pub max_population: usize,
+    /// Maze layout is a function of `(seed, difficulty)`, so storing the pair
+    /// restores the identical obstacle field on resume.
+    pub maze: Option<(MazeDifficulty, u64)>,
+    pub maze_seed_step: u64,
+    pub maze_base_seed: u64,
 }
 
 /// Sprint 43: per-fáze accumulator (mikrosekundy). World::tick zvyšuje každou
@@ -134,6 +139,8 @@ pub struct PhaseTimings {
     pub reproduce: f64,
     pub die_and_drop_carrion: f64,
 }
+
+mod fused;
 
 pub struct World {
     pub cells: Vec<Cell>,
@@ -244,6 +251,8 @@ pub struct World {
     pub solo_attack_gain_sum_gen: f64,
     pub swarm_attacks_gen: u64,
     pub pack_attacks_gen: u64,
+    /// 2026-10: victims hit from ≥2 sides in one tick (flank bonus fired).
+    pub flank_attacks_gen: u64,
     pub attack_victims_gen: u64,
     pub mating_radius: f32,
     // Sprint 43: runtime override `MAX_POPULATION` consts. Default = const, CLI
@@ -300,6 +309,9 @@ pub struct World {
     /// Wave 3: monotonic seed offset bumped each curriculum rebuild so
     /// successive maze topologies for the same `map_seed` differ.
     pub maze_seed_step: u64,
+    /// Seed the curriculum derives per-stage maze seeds from (`map_seed` of
+    /// the original run); survives checkpoint resume.
+    pub maze_base_seed: u64,
     /// Per-gen sum of (cells in goal zone) accumulated each tick. Divide by
     /// (`TICKS_PER_GENERATION × cells.len()`) for mean fraction-time-at-goal.
     pub goal_zone_ticks_gen: u64,
@@ -331,6 +343,11 @@ pub struct World {
     /// live; headless pulls it once per generation via
     /// `sync_last_inputs_from_gpu` before the CSV/dump pass.
     pub download_inputs_each_tick: bool,
+    /// Fused-tick switch (`BIOSCAPE_TICK_PIPELINE`, default on): the whole GPU
+    /// chain is submitted first and waited on once; see `world/fused.rs`.
+    pub tick_pipeline: bool,
+    /// GPU work submitted by `tick_begin` and not yet consumed by `tick_end`.
+    pending_tick: Option<fused::PendingTick>,
     /// `(dst, src)` slot pairs collected by the death pass for one batched
     /// GPU swap submit.
     swap_pairs_scratch: Vec<(usize, usize)>,
@@ -521,7 +538,7 @@ impl World {
             .map(|_| {
                 for _ in 0..MAX_SPAWN_ATTEMPTS {
                     let candidate = Food::random(rng, WORLD_HALF);
-                    let richness = map.sample([candidate.position[0], candidate.position[1], 0.0]);
+                    let richness = map.sample(candidate.position);
                     if reject_food_for_richness(rng, richness) {
                         continue;
                     }
@@ -535,7 +552,7 @@ impl World {
                 Food::random(rng, WORLD_HALF)
             })
             .collect();
-        Self {
+        let mut world = Self {
             cells,
             foods,
             coop_foods: Vec::new(),
@@ -591,6 +608,7 @@ impl World {
             solo_attack_gain_sum_gen: 0.0,
             swarm_attacks_gen: 0,
             pack_attacks_gen: 0,
+            flank_attacks_gen: 0,
             attack_victims_gen: 0,
             mating_radius,
             max_population,
@@ -610,6 +628,7 @@ impl World {
             vibration_mask,
             maze_curriculum: Vec::new(),
             maze_seed_step: 0,
+            maze_base_seed: map_seed,
             goal_zone_ticks_gen: 0,
             goal_unique_reachers_gen: rustc_hash::FxHashSet::default(),
             goal_first_reach_tick: rustc_hash::FxHashMap::default(),
@@ -617,9 +636,15 @@ impl World {
             gpu_full: None,
             elite_archive: rustc_hash::FxHashMap::default(),
             download_inputs_each_tick: true,
+            tick_pipeline: fused::tick_pipeline_from_env(),
+            pending_tick: None,
             swap_pairs_scratch: Vec::new(),
             izhikevich_count: 0,
-        }
+        };
+        // Fitness sharing reads `species_id` from tick 1; without this the whole
+        // founder generation is one pseudo-species at maximum share penalty.
+        world.classify_species();
+        world
     }
 
     /// Allocate and wire the full GPU pipeline that the post-Wave-N tick
@@ -648,6 +673,7 @@ impl World {
         let cells_gpu = CellsGpu::with_context(&ctx, cap);
         cells_gpu.upload_brains(self.cells.iter().map(|c| &c.genome.brain));
         cells_gpu.upload_xoshiro_seeds(self.cells.iter().map(|c| c.cell_id));
+        cells_gpu.upload_recurrent_state(self.cells.iter());
         let brain = BrainGpu::with_context(&ctx, cap)?;
         let hebbian = HebbianGpu::with_context(&ctx, cap)?;
         let brownian = BrownianGpu::with_context(&ctx, cap)?;
@@ -681,6 +707,13 @@ impl World {
             WORLD_HALF,
             cap,
         )?;
+        // Fresh worlds carry zero shadows (no-op); a resumed world carries the
+        // grids the checkpoint pulled back from the previous GPU.
+        smell.upload_grid(self.smell.grid_ref());
+        pheromone.upload_grid(self.pheromone_fields[0].grid_ref());
+        pheromone_ch1.upload_grid(self.pheromone_fields[1].grid_ref());
+        pheromone_ch2.upload_grid(self.pheromone_fields[2].grid_ref());
+        vibration.upload_grid(self.vibration.grid_ref());
         // Sprint 202 — thermal perturbation field. Same resolution as smell
         // so the same flow vector field can be reused without resampling.
         // Sources are sparse (`THERMAL_PERTURBATION_SOURCES_PER_GEN`); the
@@ -705,11 +738,12 @@ impl World {
             [WORLD_HALF[0], WORLD_HALF[1]],
         )?;
         let sensor = SensorGatherGpu::with_context(&ctx, cap, food_capacity)?;
-        let populate = PopulateInputsGpu::with_context(&ctx)?;
+        let populate = PopulateInputsGpu::with_context(&ctx, cap)?;
         let motor = MotorGpu::with_context(&ctx, cap)?;
         let step = StepGpu::with_context(&ctx, cap)?;
         let predate = PredateGpu::with_context(&ctx, cap)?;
-        let food_spawn_cap = FOOD_SPAWN_RATE * MAX_SPAWN_ATTEMPTS;
+        let food_spawn_cap =
+            FOOD_SPAWN_RATE * crate::FOOD_SPAWN_PERIOD_TICKS as usize * MAX_SPAWN_ATTEMPTS;
         let world_map_size =
             (crate::WORLD_MAP_RES * crate::WORLD_MAP_RES * crate::WORLD_MAP_RES_Z) as u64;
         let obstacle_mask_cap: u64 = 256 * 256 * 4;
@@ -831,6 +865,8 @@ impl World {
                 gpu.sensor.upload_maze(&packed);
                 gpu.smell.upload_obstacle_mask(&smell_mask);
                 gpu.pheromone.upload_obstacle_mask(&phero_mask);
+                gpu.pheromone_ch1.upload_obstacle_mask(&phero_mask);
+                gpu.pheromone_ch2.upload_obstacle_mask(&phero_mask);
                 gpu.vibration.upload_obstacle_mask(&vib_mask);
             }
         }
@@ -879,7 +915,12 @@ impl World {
     /// Sprint 48: snapshot sim state do versioned binary blob. Format:
     /// `MAGIC[8] | bincode(Checkpoint)`. Idempotent — caller může volat
     /// průběžně i na konci.
-    pub fn save_checkpoint(&self, path: &Path) -> std::io::Result<()> {
+    pub fn save_checkpoint(&mut self, path: &Path) -> std::io::Result<()> {
+        // The GPU owns fields, weights and inputs; pull them into the CPU
+        // shadows so the serialized state is what the sim actually ran on.
+        self.sync_fields_from_gpu();
+        self.sync_brains_from_gpu();
+        self.sync_last_inputs_from_gpu();
         let chk = Checkpoint {
             version: CHECKPOINT_VERSION,
             cells: self.cells.clone(),
@@ -896,6 +937,9 @@ impl World {
             predation_events_gen: self.predation_events_gen,
             mating_radius: self.mating_radius,
             max_population: self.max_population,
+            maze: self.obstacles.as_ref().map(|o| (o.difficulty, o.seed)),
+            maze_seed_step: self.maze_seed_step,
+            maze_base_seed: self.maze_base_seed,
         };
         let mut f = std::fs::File::create(path)?;
         f.write_all(CHECKPOINT_MAGIC)?;
@@ -949,6 +993,21 @@ impl World {
         let mut pheromone_iter = chk.pheromone_fields.into_iter();
         let pheromone_fields: [SmellField; N_PHEROMONE_CHANNELS] =
             std::array::from_fn(|_| pheromone_iter.next().expect("checked length above"));
+        let obstacles = chk
+            .maze
+            .map(|(difficulty, seed)| ObstacleField::new_maze(WORLD_HALF, seed, difficulty));
+        let smell_mask = obstacles
+            .as_ref()
+            .map(|o| o.mask_for_grid([SMELL_GRID_RES, SMELL_GRID_RES, SMELL_GRID_RES_Z]));
+        let pheromone_masks: [Option<Vec<bool>>; N_PHEROMONE_CHANNELS] =
+            std::array::from_fn(|_| {
+                obstacles.as_ref().map(|o| {
+                    o.mask_for_grid([PHEROMONE_GRID_RES, PHEROMONE_GRID_RES, PHEROMONE_GRID_RES_Z])
+                })
+            });
+        let vibration_mask = obstacles.as_ref().map(|o| {
+            o.mask_for_grid([VIBRATION_GRID_RES, VIBRATION_GRID_RES, VIBRATION_GRID_RES_Z])
+        });
         Ok(Self {
             cells: chk.cells,
             foods: chk.foods,
@@ -994,6 +1053,7 @@ impl World {
             solo_attack_gain_sum_gen: 0.0,
             swarm_attacks_gen: 0,
             pack_attacks_gen: 0,
+            flank_attacks_gen: 0,
             attack_victims_gen: 0,
             mating_radius: chk.mating_radius,
             max_population: chk.max_population,
@@ -1010,17 +1070,14 @@ impl World {
             predation_drain_mult: 1.0,
             food_factor_mult: 1.0,
             bench_timings: PhaseTimings::default(),
-            // Maze state is not serialized into the checkpoint — `--maze` on
-            // resume reapplies it from CLI. A checkpoint saved with `--maze`
-            // but loaded without it will run the homogeneous world; the
-            // converse is also fine. Cells in either direction may need a
-            // few ticks to drift out of newly-walled-up positions.
-            obstacles: None,
-            smell_mask: None,
-            pheromone_masks: std::array::from_fn(|_| None),
-            vibration_mask: None,
+            obstacles,
+            smell_mask,
+            pheromone_masks,
+            vibration_mask,
+            // The curriculum is CLI state; the resume command passes it again.
             maze_curriculum: Vec::new(),
-            maze_seed_step: 0,
+            maze_seed_step: chk.maze_seed_step,
+            maze_base_seed: chk.maze_base_seed,
             goal_zone_ticks_gen: 0,
             goal_unique_reachers_gen: rustc_hash::FxHashSet::default(),
             goal_first_reach_tick: rustc_hash::FxHashMap::default(),
@@ -1028,6 +1085,8 @@ impl World {
             gpu_full: None,
             elite_archive: rustc_hash::FxHashMap::default(),
             download_inputs_each_tick: true,
+            tick_pipeline: fused::tick_pipeline_from_env(),
+            pending_tick: None,
             swap_pairs_scratch: Vec::new(),
             izhikevich_count: 0,
         })
@@ -1102,23 +1161,62 @@ impl World {
     /// need. Reads cppns, writes only `species_id`; touches nothing the sim
     /// integrates, so the simulation stays byte-identical to pre-S204.
     pub fn classify_species(&mut self) {
-        let mut reps: Vec<crate::Cppn> = Vec::new();
-        for ci in 0..self.cells.len() {
-            let cppn = self.cells[ci].genome.cppn;
-            let mut sid = None;
-            for (s, rep) in reps.iter().enumerate() {
-                if crate::Cppn::compatibility_distance(&cppn, rep)
-                    < crate::CPPN_SPECIATION_THRESHOLD
-                {
-                    sid = Some(s as u32);
-                    break;
+        let t0 = Instant::now();
+        let n = self.cells.len();
+        // Index every genome once (sorted, innovation-unique link keys); from
+        // here on a comparison is an allocation-free merge-join. The greedy
+        // first-match rule below is unchanged, so species ids come out exactly
+        // as before — only the cost per generation drops from seconds to
+        // milliseconds at hundreds of species.
+        let index = crate::CppnPopulationIndex::build(self.cells.iter().map(|c| &c.genome.cppn));
+        let thr = crate::CPPN_SPECIATION_THRESHOLD;
+        // Representative of each species = index of its founding cell.
+        let mut reps: Vec<usize> = Vec::new();
+        // Exact shortcut: a genome identical (for the metric) to an already
+        // classified cell has identical distances to every representative, so
+        // it lands in that cell's species without a single comparison.
+        let mut seen: rustc_hash::FxHashMap<u64, (usize, u32)> = rustc_hash::FxHashMap::default();
+        let within = |cell: usize, rep: usize| -> bool {
+            index.lower_bound(cell, rep) < thr && index.distance(cell, rep) < thr
+        };
+        // Below this many representatives the rayon fan-out costs more than
+        // the comparisons it parallelises.
+        const PAR_MIN_REPS: usize = 64;
+        for ci in 0..n {
+            let h = index.content_hash(ci);
+            if let Some(&(cj, sid)) = seen.get(&h) {
+                if index.same_content(ci, cj) {
+                    self.cells[ci].species_id = sid;
+                    continue;
                 }
             }
-            let sid = sid.unwrap_or_else(|| {
-                reps.push(cppn);
-                (reps.len() - 1) as u32
-            });
+            // `position_first` keeps the sequential semantics: the lowest
+            // representative index within the threshold wins.
+            let found = if reps.len() >= PAR_MIN_REPS {
+                reps.par_iter()
+                    .with_min_len(16)
+                    .position_first(|&r| within(ci, r))
+            } else {
+                reps.iter().position(|&r| within(ci, r))
+            };
+            let sid = match found {
+                Some(s) => s as u32,
+                None => {
+                    reps.push(ci);
+                    (reps.len() - 1) as u32
+                }
+            };
+            seen.entry(h).or_insert((ci, sid));
             self.cells[ci].species_id = sid;
+        }
+        let dt = t0.elapsed();
+        if dt.as_millis() >= 100 {
+            eprintln!(
+                "classify_species: {n} cells -> {} species in {:.0} ms (gen {})",
+                reps.len(),
+                dt.as_secs_f64() * 1e3,
+                self.clock.generation
+            );
         }
     }
 
@@ -1210,7 +1308,8 @@ impl World {
             // Handshake signalling tax (folded into this per-tick energy pass to
             // avoid a second sweep): charge for raw A+B emission so signalling is
             // conditional — see `HANDSHAKE_SIGNAL_COST`.
-            let sig = cell.last_outputs[12].max(0.0) + cell.last_outputs[13].max(0.0);
+            let sig = cell.last_outputs[crate::HANDSHAKE_A_OUTPUT].max(0.0)
+                + cell.last_outputs[crate::HANDSHAKE_B_OUTPUT].max(0.0);
             cell.energy -= crate::HANDSHAKE_SIGNAL_COST * sig * dt;
         }
     }
@@ -1227,7 +1326,17 @@ impl World {
     }
 
     pub fn tick(&mut self, rng: &mut impl Rng) -> Option<u64> {
-        let dt = 1.0 / FIXED_TIMESTEP_HZ;
+        if self.fused_tick_enabled() {
+            self.tick_begin(rng);
+            return self.tick_end(rng);
+        }
+        self.tick_legacy(rng)
+    }
+
+    /// Per-tick work that precedes any GPU dispatch: clock, events, maze
+    /// curriculum, generation-boundary bookkeeping, field diffusion and the
+    /// CPU-side pooling that feeds the brain inputs. Shared by both tick paths.
+    fn tick_prologue(&mut self, dt: f32) -> Option<u64> {
         let transitions = self.clock.advance();
         // Filter the calendar down to events overlapping the current
         // generation so per-cell shock callers (`apply_hazards`,
@@ -1245,7 +1354,7 @@ impl World {
             if target != current {
                 match target {
                     Some(diff) => {
-                        let base_seed = self.obstacles.as_ref().map(|o| o.seed).unwrap_or(0);
+                        let base_seed = self.maze_base_seed;
                         self.rebuild_maze(diff, base_seed);
                         eprintln!(
                             "curriculum: gen {} → maze {}",
@@ -1279,14 +1388,6 @@ impl World {
             self.update_elite_archive();
         }
 
-        macro_rules! timed {
-            ($field:ident, $call:expr) => {{
-                let _t = Instant::now();
-                $call;
-                self.bench_timings.$field += _t.elapsed().as_secs_f64() * 1e6;
-            }};
-        }
-
         self.update_fields(dt);
         // Persistent cell_id → idx — built once per tick, consumed v pool_bonded_hidden,
         // brain_act, resolve_collisions, eat_food. Cell layout je stable
@@ -1307,6 +1408,21 @@ impl World {
         // S213+ social call-response: recompute the perceived unanswered-handshake
         // signal (brain input slot 39) before the brain reads it.
         self.compute_coop_call_signals();
+        transitions.generation_ended
+    }
+
+    fn tick_legacy(&mut self, rng: &mut impl Rng) -> Option<u64> {
+        let dt = 1.0 / FIXED_TIMESTEP_HZ;
+        let generation_ended = self.tick_prologue(dt);
+
+        macro_rules! timed {
+            ($field:ident, $call:expr) => {{
+                let _t = Instant::now();
+                $call;
+                self.bench_timings.$field += _t.elapsed().as_secs_f64() * 1e6;
+            }};
+        }
+
         timed!(brain_act, self.run_brain_act(dt));
         // Wave 3: per-tick eligibility-trace decay+accumulate — runs once
         // brain_act has populated this tick's last_inputs/last_hidden/last_outputs.
@@ -1317,6 +1433,36 @@ impl World {
         // GPU pipeline runs the equivalent on-device; skip CPU Hebbian
         // to avoid double-decay (CPU `genome.brain.trace_w*` stays stale
         // until next-gen `sync_brains_from_gpu`).
+        self.dispatch_plasticity_step(dt);
+        timed!(emit_pheromones, self.emit_pheromones(dt));
+        timed!(apply_morph, self.apply_morph(dt));
+        timed!(apply_brownian, self.apply_brownian(rng, dt));
+        timed!(step, self.step(dt));
+        // Sprint 208: utilization-weighted brain metabolism (CPU, mirrors the
+        // symbiont energy pattern — energy round-trips to the GPU each tick).
+        self.apply_brain_metabolism(dt);
+        // Sprint 210: Red Queen frequency-dependent pressure on defence (CPU).
+        self.apply_redqueen_pressure(dt);
+        timed!(apply_food_gravity, self.apply_food_gravity(dt));
+        timed!(apply_hazards, self.apply_hazards(dt));
+        timed!(resolve_collisions, self.resolve_collisions());
+        // eat_food's GPU candidate pass reads only positions / pose / body /
+        // foods, none of which predation changes, so it is submitted first
+        // and predate's readback poll drains both.
+        let eat_dispatched: bool;
+        timed!(eat_food, eat_dispatched = self.eat_food_dispatch());
+        timed!(predate, self.predate());
+        let n_dispatched = self.cells.len();
+        timed!(eat_food, self.eat_food(eat_dispatched, n_dispatched));
+        timed!(spawn_food, self.spawn_food(rng));
+        self.tick_epilogue(rng);
+        generation_ended
+    }
+
+    /// Per-tick eligibility-trace decay/accumulate and the excitability
+    /// regulator, both on-device readers of this tick's `last_*` buffers.
+    /// Submits, never waits.
+    fn dispatch_plasticity_step(&mut self, dt: f32) {
         if let Some(gpu) = self.gpu_full.as_mut() {
             let n = self.cells.len();
             gpu.profiler
@@ -1341,26 +1487,19 @@ impl World {
             );
             gpu.profiler.mark("excitability");
         }
-        timed!(emit_pheromones, self.emit_pheromones(dt));
-        timed!(apply_morph, self.apply_morph(dt));
-        timed!(apply_brownian, self.apply_brownian(rng, dt));
-        timed!(step, self.step(dt));
-        // Sprint 208: utilization-weighted brain metabolism (CPU, mirrors the
-        // symbiont energy pattern — energy round-trips to the GPU each tick).
-        self.apply_brain_metabolism(dt);
-        // Sprint 210: Red Queen frequency-dependent pressure on defence (CPU).
-        self.apply_redqueen_pressure(dt);
-        timed!(apply_food_gravity, self.apply_food_gravity(dt));
-        timed!(apply_hazards, self.apply_hazards(dt));
-        timed!(resolve_collisions, self.resolve_collisions());
-        // eat_food's GPU candidate pass reads only positions / pose / body /
-        // foods, none of which predation changes, so it is submitted first
-        // and predate's readback poll drains both.
-        let eat_dispatched: bool;
-        timed!(eat_food, eat_dispatched = self.eat_food_dispatch());
-        timed!(predate, self.predate());
-        timed!(eat_food, self.eat_food(eat_dispatched));
-        timed!(spawn_food, self.spawn_food(rng));
+    }
+
+    /// Everything after the trophic phases: coop/ripening food, reproduction,
+    /// deaths, storage cap, novelty reward, synaptic scaling, goal metrics.
+    /// Shared by both tick paths.
+    fn tick_epilogue(&mut self, rng: &mut impl Rng) {
+        macro_rules! timed {
+            ($field:ident, $call:expr) => {{
+                let _t = Instant::now();
+                $call;
+                self.bench_timings.$field += _t.elapsed().as_secs_f64() * 1e6;
+            }};
+        }
         self.spawn_coop_food(rng);
         self.update_coop_food();
         // Sprint 209: single-cell multi-step ripening nodes (CPU subsystem).
@@ -1383,6 +1522,13 @@ impl World {
         if self.clock.tick % SCALING_PERIOD_TICKS == 0 {
             if let Some(gpu) = self.gpu_full.as_mut() {
                 let n = self.cells.len();
+                // Slots were reordered by this tick's deaths/births; the
+                // hidden_n uploaded at brain-forward time is stale for them.
+                gpu.scratch.hidden_ns.clear();
+                gpu.scratch
+                    .hidden_ns
+                    .extend(self.cells.iter().map(|c| c.genome.brain.hidden_n));
+                gpu.brain.upload_hidden_n(&gpu.scratch.hidden_ns);
                 // Cap/decay/floor run every tick; the O(hidden_n²) GS pass is
                 // throttled to every GS_PERIOD_TICKS with its per-application
                 // strength scaled up by the same factor, so the time-averaged
@@ -1412,8 +1558,6 @@ impl World {
         // Maze navigation tracker — no-op when obstacles is None, so the
         // homogeneous-world tick stays byte-identical with pre-maze runs.
         self.track_goal_metrics();
-
-        transitions.generation_ended
     }
 
     /// Sprint 128: per-tick spawn pokud pod cap. Poisson-like Bernoulli draw
@@ -1521,8 +1665,8 @@ impl World {
             for c in &self.cells {
                 let d = crate::min_image_delta(pos, c.position, WORLD_HALF);
                 if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] <= arr_r2 {
-                    has_a |= c.last_outputs[12].max(0.0) >= t;
-                    has_b |= c.last_outputs[13].max(0.0) >= t;
+                    has_a |= c.last_outputs[crate::HANDSHAKE_A_OUTPUT].max(0.0) >= t;
+                    has_b |= c.last_outputs[crate::HANDSHAKE_B_OUTPUT].max(0.0) >= t;
                 }
             }
             let missing = if has_a && !has_b {
@@ -1558,14 +1702,18 @@ impl World {
         while i < self.coop_foods.len() {
             let pos = self.coop_foods[i].position;
             // Gather cells present this tick with their two handshake signals.
-            // `last_outputs[12]` / `[13]` are the bond-message channels, read
-            // back from the GPU brain pass each tick.
+            // `last_outputs[HANDSHAKE_A_OUTPUT]` / `[HANDSHAKE_B_OUTPUT]` are the
+            // handshake role channels, read back from the GPU brain pass each tick.
             let mut present: Vec<(usize, f32, f32)> = Vec::new();
             for (idx, c) in self.cells.iter().enumerate() {
                 let d = crate::min_image_delta(pos, c.position, WORLD_HALF);
                 let d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
                 if d2 <= r2 {
-                    present.push((idx, c.last_outputs[12], c.last_outputs[13]));
+                    present.push((
+                        idx,
+                        c.last_outputs[crate::HANDSHAKE_A_OUTPUT],
+                        c.last_outputs[crate::HANDSHAKE_B_OUTPUT],
+                    ));
                 }
             }
             for &(idx, _, _) in &present {
@@ -1824,6 +1972,13 @@ impl World {
     ///       byl GPU-side).
     /// Round-trip status: 1× `device.poll(Wait)` per tick (vs Sprint 61 2×).
     fn brain_act_gpu_full(&mut self, dt: f32) {
+        self.brain_act_gpu_full_submit(dt);
+        self.brain_act_gpu_full_readback();
+    }
+
+    /// Phases 1-9: CPU snapshot + uploads + the sensor → brain → motor →
+    /// brownian → step dispatch chain. Submits, never waits.
+    fn brain_act_gpu_full_submit(&mut self, dt: f32) {
         let n = self.cells.len();
         if n == 0 {
             return;
@@ -1878,6 +2033,12 @@ impl World {
             s.hidden_ns.push(cell.genome.brain.hidden_n);
             s.bonded_inboxes.push(cell.bonded_inbox);
             s.coop_call_signals.push(cell.coop_call_signal);
+            for slot in cell.bonds.iter() {
+                let partner = slot
+                    .and_then(|b| self.id_to_idx_scratch.get(&b.other_cell_id))
+                    .map_or(-1, |&j| j as i32);
+                s.partner_idx.push(partner);
+            }
         }
         // Sprint 128: foods + coop_foods do single sensor pool.
         for food in self.foods.iter() {
@@ -1957,10 +2118,13 @@ impl World {
                 .unwrap_or(0),
             // Sprint 195: seeds the whisker spring-damper transduction noise.
             tick: self.clock.tick as u32,
-            _pad0: 0,
+            bonds_per_cell: MAX_BONDS_PER_CELL as u32,
             _pad1: 0,
             _pad2: 0,
         };
+        // Bond partner table is read by the sensor gather (nearest non-partner
+        // cell) and by populate_inputs (partner pooling): upload once, here.
+        gpu.populate.upload_bond_partner_idx(&s.partner_idx);
         // Positions / eff radii were uploaded to `cells` above; heading /
         // pitch live on the GPU (integrated by step, read back for the CPU).
         gpu.sensor.dispatch_with_cells(
@@ -1975,6 +2139,7 @@ impl World {
             &gpu.pheromone_ch1,
             &gpu.pheromone_ch2,
             &gpu.vibration,
+            Some(gpu.populate.bond_partner_idx_buffer()),
             sensor_params,
         );
         gpu.profiler.mark("sensor_gather");
@@ -1993,7 +2158,7 @@ impl World {
             density_norm: DENSITY_NORM_COUNT,
             vibration_amp_gain: crate::VIBRATION_AMP_GAIN,
             vibration_grad_gain: crate::VIBRATION_GRAD_GAIN,
-            _pad1: 0,
+            bonds_per_cell: MAX_BONDS_PER_CELL as u32,
         };
         gpu.populate
             .dispatch(&gpu.cells, &gpu.sensor, populate_params);
@@ -2118,11 +2283,16 @@ impl World {
         gpu.step
             .dispatch_with_cells(&gpu.cells, n, step_params, thermal_grid_buf);
         gpu.profiler.mark("step");
+    }
 
-        // Phase 10: single batch readback (Sprint 63: 9 buffers fused do
-        // jednoho Wait barrier). Pre-fix path 9 fresh Vec collect/to_vec —
-        // teď přepíše persistent scratch sloty, 0 alloc/free při stable cap.
+    /// Phases 10-11 of the legacy path: copy + single Wait + CPU writeback.
+    fn brain_act_gpu_full_readback(&mut self) {
+        let n = self.cells.len();
+        if n == 0 {
+            return;
+        }
         let download_inputs = self.download_inputs_each_tick;
+        let gpu = self.gpu_full.as_mut().expect("gpu_full Some");
         gpu.cells.download_full_batch_into(
             n,
             download_inputs,
@@ -2140,9 +2310,17 @@ impl World {
             &mut gpu.scratch.dl_energies,
         );
         gpu.profiler.mark("download");
+        self.brain_act_gpu_full_writeback(n, download_inputs);
+    }
 
-        // Phase 11: CPU writeback. NO apply_brain_motor + NO Cell::step CPU
-        // (oba byly GPU-side). damage_accum reset (mirror populate_inputs).
+    /// CPU writeback of the batch readback into slots `0..n`. `n` is the
+    /// population the chain was dispatched for; cells appended meanwhile
+    /// (god-mode spawn between a fused `tick_begin`/`tick_end`) keep their
+    /// CPU state until the next tick.
+    fn brain_act_gpu_full_writeback(&mut self, n: usize, download_inputs: bool) {
+        let gpu = self.gpu_full.as_ref().expect("gpu_full Some");
+        // NO apply_brain_motor + NO Cell::step CPU (both ran GPU-side);
+        // damage_accum reset mirrors populate_inputs.
         let dl = &gpu.scratch;
         let inputs = &dl.dl_inputs;
         let hiddens = &dl.dl_hiddens;
@@ -2156,23 +2334,30 @@ impl World {
         let new_ages = &dl.dl_ages;
         let new_cooldowns = &dl.dl_cooldowns;
         let new_energies = &dl.dl_energies;
-        self.cells.par_iter_mut().enumerate().for_each(|(i, cell)| {
-            if download_inputs {
-                cell.last_inputs = inputs[i];
-            }
-            cell.last_hidden = hiddens[i];
-            cell.last_outputs = outputs[i];
-            cell.velocity = new_vels[i];
-            cell.angular_velocity = new_ang[i];
-            cell.pitch_velocity = new_pitch[i];
-            cell.heading = new_headings[i];
-            cell.pitch = new_pitches[i];
-            cell.position = new_pos[i];
-            cell.age = new_ages[i] as u64;
-            cell.reproduce_cooldown_ticks = new_cooldowns[i];
-            cell.energy = new_energies[i];
-            cell.damage_accum = 0.0;
-        });
+        assert!(
+            self.cells.len() >= n,
+            "cells shrank while a GPU tick was in flight"
+        );
+        self.cells[..n]
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(i, cell)| {
+                if download_inputs {
+                    cell.last_inputs = inputs[i];
+                }
+                cell.last_hidden = hiddens[i];
+                cell.last_outputs = outputs[i];
+                cell.velocity = new_vels[i];
+                cell.angular_velocity = new_ang[i];
+                cell.pitch_velocity = new_pitch[i];
+                cell.heading = new_headings[i];
+                cell.pitch = new_pitches[i];
+                cell.position = new_pos[i];
+                cell.age = new_ages[i] as u64;
+                cell.reproduce_cooldown_ticks = new_cooldowns[i];
+                cell.energy = new_energies[i];
+                cell.damage_accum = 0.0;
+            });
     }
 
     fn brain_act_gpu(&mut self, dt: f32) {
@@ -2195,6 +2380,7 @@ impl World {
 
         let cell_grid = &self.cell_grid;
         let food_grid = &self.food_grid;
+        let id_to_idx_for_bonds = &self.id_to_idx_scratch;
         let smell = &self.smell;
         let pheromone_fields = &self.pheromone_fields;
         let vibration = &self.vibration;
@@ -2217,6 +2403,16 @@ impl World {
                 let skip_cone = fov >= crate::MAX_VISION_FOV;
                 let cos_fov = fov.cos();
                 let fwd = crate::forward_vector(cell.heading, cell.pitch);
+                // 2026-10: bonded partners are not a nearest-cell target
+                // (mirror of the GPU sensor_gather exclusion).
+                let mut my_partners = [-1_i32; MAX_BONDS_PER_CELL];
+                for (slot, bond) in cell.bonds.iter().enumerate() {
+                    if let Some(b) = bond {
+                        if let Some(&j) = id_to_idx_for_bonds.get(&b.other_cell_id) {
+                            my_partners[slot] = j as i32;
+                        }
+                    }
+                }
 
                 let mut best_food: Option<[f32; 3]> = None;
                 let mut best_food_d2 = f32::MAX;
@@ -2270,6 +2466,9 @@ impl World {
                             return;
                         }
                         neighbors_in_vision += 1;
+                        if my_partners.contains(&(id as i32)) {
+                            return;
+                        }
                         if d2 < best_cell_d2 {
                             best_cell_d2 = d2;
                             best_cell = Some((d, oradius));
@@ -2474,6 +2673,7 @@ impl World {
 
         let cell_grid = &self.cell_grid;
         let food_grid = &self.food_grid;
+        let id_to_idx_for_bonds = &self.id_to_idx_scratch;
         let smell = &self.smell;
         let pheromone_fields = &self.pheromone_fields;
         let vibration = &self.vibration;
@@ -2499,6 +2699,16 @@ impl World {
                 let skip_cone = fov >= crate::MAX_VISION_FOV;
                 let cos_fov = fov.cos();
                 let fwd = crate::forward_vector(cell.heading, cell.pitch);
+                // 2026-10: bonded partners are not a nearest-cell target
+                // (mirror of the GPU sensor_gather exclusion).
+                let mut my_partners = [-1_i32; MAX_BONDS_PER_CELL];
+                for (slot, bond) in cell.bonds.iter().enumerate() {
+                    if let Some(b) = bond {
+                        if let Some(&j) = id_to_idx_for_bonds.get(&b.other_cell_id) {
+                            my_partners[slot] = j as i32;
+                        }
+                    }
+                }
 
                 let mut best_food: Option<[f32; 3]> = None;
                 let mut best_food_d2 = f32::MAX;
@@ -2558,6 +2768,9 @@ impl World {
                             return;
                         }
                         neighbors_in_vision += 1;
+                        if my_partners.contains(&(id as i32)) {
+                            return;
+                        }
                         if d2 < best_cell_d2 {
                             best_cell_d2 = d2;
                             best_cell = Some((d, oradius));
@@ -2711,6 +2924,8 @@ impl World {
             gpu.food_spawn.upload_obstacle(&packed);
             gpu.smell.upload_obstacle_mask(&smell_mask);
             gpu.pheromone.upload_obstacle_mask(&phero_mask);
+            gpu.pheromone_ch1.upload_obstacle_mask(&phero_mask);
+            gpu.pheromone_ch2.upload_obstacle_mask(&phero_mask);
             gpu.vibration.upload_obstacle_mask(&vib_mask);
         }
         self.obstacles = Some(field);
@@ -2746,8 +2961,14 @@ impl World {
         }
         self.cells.push(cell);
         if let Some(gpu) = self.gpu_full.as_ref() {
-            gpu.cells
-                .upload_child_slots(slot, &self.cells[slot..slot + 1]);
+            gpu.cells.upload_child_slots(
+                slot,
+                &self.cells[slot..slot + 1],
+                &[(
+                    gpu.excitability.activity_buffer(),
+                    (BRAIN_HIDDEN * std::mem::size_of::<f32>()) as u64,
+                )],
+            );
         }
         true
     }
@@ -2948,11 +3169,11 @@ impl World {
     /// shared encoder, submits hash + collision in one pass, polls for
     /// completion, and populates `deltas_scratch` / `velocity_deltas_scratch`
     /// / `contact_lists_scratch` for the caller's Phase 2/3/4.
-    fn resolve_collisions_gpu_dispatch_and_drain(&mut self) {
+    /// Per-tick collision inputs from the CPU cell state: post-morph dims
+    /// on the legacy path, tick-start dims on the fused path (see
+    /// `world/fused.rs`), bond table as of this call.
+    fn fill_collision_scratch(&mut self) {
         let n = self.cells.len();
-        if n == 0 {
-            return;
-        }
         let slots = MAX_BONDS_PER_CELL;
         let total = n * slots;
         let id_to_idx = &self.id_to_idx_scratch;
@@ -3012,7 +3233,16 @@ impl World {
                 }
             }
         }
+    }
 
+    fn resolve_collisions_gpu_dispatch_and_drain(&mut self) {
+        let n = self.cells.len();
+        if n == 0 {
+            return;
+        }
+        self.fill_collision_scratch();
+        let gpu = self.gpu_full.as_mut().expect("gpu_full Some");
+        let s = &mut gpu.scratch;
         gpu.profiler.resume();
         let mut encoder =
             gpu.cells
@@ -3052,11 +3282,24 @@ impl World {
         gpu.profiler.mark("collision_shader");
         let result = gpu.collision.await_result(n);
         gpu.profiler.mark("collision_readback");
+        self.collision_result_to_scratch(&result, n, true);
+    }
 
+    /// Unpack a collision readback: deltas (legacy path only — the fused path
+    /// applies them on the device) and the per-cell contact lists that drive
+    /// bond formation.
+    fn collision_result_to_scratch(
+        &mut self,
+        result: &crate::gpu::CollisionResult,
+        n: usize,
+        with_deltas: bool,
+    ) {
         let max_contacts = crate::MAX_COLLISION_CONTACTS_PER_CELL as usize;
-        for i in 0..n {
-            self.deltas_scratch[i] = result.position_deltas[i];
-            self.velocity_deltas_scratch[i] = result.velocity_deltas[i];
+        if with_deltas {
+            for i in 0..n {
+                self.deltas_scratch[i] = result.position_deltas[i];
+                self.velocity_deltas_scratch[i] = result.velocity_deltas[i];
+            }
         }
         for i in 0..n {
             let count = (result.contact_count[i] as usize).min(max_contacts);
@@ -3100,6 +3343,21 @@ impl World {
                     .map(|(i, c)| (i, c.position, c.phenotype.effective_radius())),
             );
         }
+        self.reset_collision_scratch(n);
+
+        // GPU collision shader covers the broad-phase pair loop
+        // (depenetration + velocity damping + adhesion + spring bond forces
+        // + contact event detection); CPU Phase 2/3/4 below consume the
+        // resulting deltas / contact lists.
+        // Synchronous dispatch+drain: 1-tick-lag pipelining was tried and
+        // reverted — applying tick-N deltas after another tick-N+1 step
+        // integration leaves persistent overlap that predation feeds on.
+        self.resolve_collisions_gpu_dispatch_and_drain();
+        self.apply_collision_deltas_cpu();
+        self.collision_bond_phases();
+    }
+
+    fn reset_collision_scratch(&mut self, n: usize) {
         self.deltas_scratch.clear();
         self.deltas_scratch.resize(n, [0.0, 0.0, 0.0]);
         self.velocity_deltas_scratch.clear();
@@ -3112,20 +3370,12 @@ impl World {
         for inner in self.contact_lists_scratch.iter_mut().take(n) {
             inner.clear();
         }
+    }
 
-        // GPU collision shader covers the broad-phase pair loop
-        // (depenetration + velocity damping + adhesion + spring bond forces
-        // + contact event detection); CPU Phase 2/3/4 below consume the
-        // resulting deltas / contact lists.
-        // Synchronous dispatch+drain: 1-tick-lag pipelining was tried and
-        // reverted — applying tick-N deltas after another tick-N+1 step
-        // integration leaves persistent overlap that predation feeds on.
-        self.resolve_collisions_gpu_dispatch_and_drain();
-
-        // Phase 2: sequential apply position/velocity deltas + contact tracker
-        // update + bond pruning + bond formation. Vše drží borrow checker happy
-        // tím, že jednotlivé fields self.cells iterujeme v jednom průchodu.
-        let dt = 1.0 / FIXED_TIMESTEP_HZ;
+    /// Phase 2 (legacy path): apply the readback position/velocity deltas and
+    /// the velocity cap on the CPU. The fused path runs the same arithmetic in
+    /// `collision_apply.wgsl`.
+    fn apply_collision_deltas_cpu(&mut self) {
         for ((cell, delta), vel_delta) in self
             .cells
             .iter_mut()
@@ -3156,6 +3406,14 @@ impl World {
                 cell.velocity[2] *= scale;
             }
         }
+    }
+
+    /// Phases 3-4: bond pruning/aging/maintenance from the current positions,
+    /// then contact-progress update and bond formation from this tick's
+    /// contact lists. Reads `cell.position` (post-collision on both paths).
+    fn collision_bond_phases(&mut self) {
+        let n = self.cells.len();
+        let dt = 1.0 / FIXED_TIMESTEP_HZ;
 
         // Sprint 66: bond pruning + age + maintenance + explicit-break.
         // Snapshot positions po Phase-2 apply; pak per-cell projdi bonds:
@@ -3192,11 +3450,14 @@ impl World {
                 // Mutual-consent break: both endpoints must signal break this
                 // tick. A single cell can't unilaterally detach — its only solo
                 // escape is the physical overstretch check below.
+                // Both endpoints evaluate the symmetric break conditions below in
+                // the same tick; only the lower id counts so each bond is one event.
+                let counts_break = self.cells[i].cell_id < bond.other_cell_id;
                 let outputs_9_j = self.cells[j_idx].last_outputs[9];
                 if outputs_9_i < BOND_BREAK_THRESHOLD && outputs_9_j < BOND_BREAK_THRESHOLD {
                     self.cells[i].bonds[slot] = None;
                     Self::clear_bond_rest_cos_slot(&mut self.cells[i], slot);
-                    bonds_broken_this_tick += 1;
+                    bonds_broken_this_tick += counts_break as u64;
                     continue;
                 }
                 let pos_j = positions_snapshot[j_idx];
@@ -3217,7 +3478,7 @@ impl World {
                 else {
                     self.cells[i].bonds[slot] = None;
                     Self::clear_bond_rest_cos_slot(&mut self.cells[i], slot);
-                    bonds_broken_this_tick += 1;
+                    bonds_broken_this_tick += counts_break as u64;
                     continue;
                 };
                 if let Some(b) = self.cells[i].bonds[slot].as_mut() {
@@ -3489,13 +3750,42 @@ impl World {
         if n == 0 {
             return;
         }
+        let params = self.predate_params();
+        self.fill_predate_scratch();
+        let gpu = self.gpu_full.as_mut().expect("gpu_full Some");
+        let s = &mut gpu.scratch;
+        // Refresh GPU spatial hash with current (post-resolve_collisions)
+        // positions before the predate dispatch.
+        gpu.profiler.resume();
+        gpu.cell_hash.dispatch(&s.lt_positions);
+        let result = gpu.predate.compute(
+            &s.lt_positions,
+            &s.lt_eff_radii,
+            &s.lt_headings,
+            &s.lt_pitches,
+            &s.lt_spikes_packed,
+            &s.lt_spike_counts,
+            &s.lt_attack_signals,
+            &s.lt_attack_gates,
+            &s.lt_predation_size_ratios,
+            &s.lt_defense_pool,
+            &s.lt_lineage_ids,
+            &gpu.cell_hash,
+            gpu.collision.bond_partner_idx_buffer(),
+            params,
+        );
+        gpu.profiler.mark("predate");
+        self.predate_apply(&result);
+    }
+
+    fn predate_params(&self) -> PredateParamsGpu {
         // Sprint 187: `size_ratio_threshold` and `attack_threshold` migrated
         // to per-cell genome (uploaded as `predation_size_ratios` /
         // `attack_gates` buffers); the uniform slot for attack_threshold is
         // kept as a pad to preserve UBO layout. `defense_floor` matches the
         // pre-S187 `bond_defense_factor` floor (0.4) so the max protection
         // remains capped.
-        let params = PredateParamsGpu {
+        PredateParamsGpu {
             num_cells: 0, // filled by compute()
             cell_size: crate::GRID_CELL_SIZE,
             cell_radius_const: crate::CELL_RADIUS,
@@ -3510,8 +3800,17 @@ impl World {
             bonds_per_cell: MAX_BONDS_PER_CELL as u32,
             world_half_x: WORLD_HALF[0],
             world_half_y: WORLD_HALF[1],
+            flank_bonus: crate::PACK_FLANK_BONUS,
+            flank_min_cos: crate::PACK_FLANK_MIN_COS,
             ..PredateParamsGpu::default()
-        };
+        }
+    }
+
+    /// Per-tick predation inputs from the CPU cell state. `attack_signals`
+    /// is only consumed by the legacy path (the fused path reads the attack
+    /// output straight from the GPU `last_outputs`); `defense_pool` and
+    /// `eff_radii` reflect the bonds/phenotype as of this call.
+    fn fill_predate_scratch(&mut self) {
         let id_to_idx = &self.id_to_idx_scratch;
         let bond_cap = crate::BOND_DEFENSE_CAP as usize;
         let cells = &self.cells;
@@ -3554,12 +3853,8 @@ impl World {
                 }
             }
             s.lt_defense_pool.push(defense_sum);
-            let mut active = 0u32;
             for k in 0..crate::SPIKE_SLOTS {
                 let spike = cell.phenotype.spikes[k];
-                if spike.length > 0.0 {
-                    active += 1;
-                }
                 s.lt_spikes_packed.push([
                     spike.length,
                     spike.azimuth_offset,
@@ -3567,7 +3862,11 @@ impl World {
                     spike.complexity,
                 ]);
             }
-            s.lt_spike_counts.push(active);
+            // The shader treats this as the active prefix length; slots past
+            // `spike_count` are dormant genes and pay no maintenance, so they
+            // must not score attack bonus either.
+            s.lt_spike_counts
+                .push(cell.phenotype.spike_count.min(crate::SPIKE_SLOTS as u8) as u32);
         }
         if gpu.profiler.enabled() {
             let k = s
@@ -3578,34 +3877,21 @@ impl World {
                 .count();
             gpu.profiler.count("predate_attackers", k);
         }
-        // Refresh GPU spatial hash with current (post-resolve_collisions)
-        // positions before the predate dispatch.
-        gpu.profiler.resume();
-        gpu.cell_hash.dispatch(&s.lt_positions);
-        let result = gpu.predate.compute(
-            &s.lt_positions,
-            &s.lt_eff_radii,
-            &s.lt_headings,
-            &s.lt_pitches,
-            &s.lt_spikes_packed,
-            &s.lt_spike_counts,
-            &s.lt_attack_signals,
-            &s.lt_attack_gates,
-            &s.lt_predation_size_ratios,
-            &s.lt_defense_pool,
-            &s.lt_lineage_ids,
-            &gpu.cell_hash,
-            gpu.collision.bond_partner_idx_buffer(),
-            params,
-        );
-        gpu.profiler.mark("predate");
+    }
+
+    /// Consume a predation readback: diagnostics, energy/damage transfer and
+    /// the predation/damage/escape reward events.
+    fn predate_apply(&mut self, result: &crate::gpu::PredateResult) {
         // Sprint 186: pack-hunting diagnostics. `attacker_event_count[i]`
         // and `attacker_gain_sum[i]` come from the GPU; bonded vs solo
         // partition uses `cell.n_bonds() >= 1`. Per-victim swarm + pack
         // detection scans the first `MAX_ATTACKERS_PER_VICTIM` recorded
         // attackers and looks for a mutually-bonded pair.
         let max_atk = crate::gpu::MAX_ATTACKERS_PER_VICTIM;
-        for (i, cell) in self.cells.iter().enumerate() {
+        // The result covers the population the kernel was dispatched for;
+        // cells appended since (god-mode spawn during a fused tick) have no row.
+        let n_cells = self.cells.len().min(result.energy_delta.len());
+        for (i, cell) in self.cells.iter().enumerate().take(n_cells) {
             let hits = result.attacker_event_count[i];
             if hits == 0 {
                 continue;
@@ -3619,7 +3905,6 @@ impl World {
                 self.solo_attack_gain_sum_gen += gain_sum;
             }
         }
-        let n_cells = self.cells.len();
         for j in 0..n_cells {
             let cnt = result.victim_attacker_count[j];
             if cnt == 0 {
@@ -3636,10 +3921,9 @@ impl World {
             let mut n_attackers = 0usize;
             for k in 0..max_atk {
                 let raw = result.victim_attackers[base + k];
-                if raw == 0 {
+                let Some(idx) = crate::gpu::attacker_index(raw).map(|i| i as usize) else {
                     continue;
-                }
-                let idx = (raw - 1) as usize;
+                };
                 if idx < n_cells {
                     attackers[n_attackers] = idx;
                     n_attackers += 1;
@@ -3665,13 +3949,19 @@ impl World {
                 self.pack_attacks_gen += 1;
             }
         }
+        // 2026-10: victims hit from ≥2 sides this tick (flank bonus fired).
+        self.flank_attacks_gen += result
+            .flank_victims
+            .iter()
+            .filter(|&&flag| flag != 0)
+            .count() as u64;
 
         // Sprint 134: attacker `Predation(+gain × scale)` + victim
         // `EscapedAttack(+magnitude)` once `under_attack_streak` clears
         // a damage-free tick. Push events through the per-tick accumulator
         // and dispatch a separate Hebbian apply pass on the GPU.
         let mut acc = RewardAccumulator::with_capacity(self.cells.len() / 8);
-        for (i, cell) in self.cells.iter_mut().enumerate() {
+        for (i, cell) in self.cells.iter_mut().enumerate().take(n_cells) {
             let gained = result.energy_delta[i];
             let damage_this_tick = result.damage_delta[i];
 
@@ -3747,56 +4037,11 @@ impl World {
         if n == 0 || n_foods == 0 {
             return false;
         }
+        let params = self.eat_food_params();
+        self.fill_eat_food_scratch();
         {
-            let params = EatFoodParamsGpu {
-                num_cells: 0,
-                num_foods: 0,
-                cell_size: GRID_CELL_SIZE,
-                eat_radius: EAT_RADIUS,
-                world_half_x: WORLD_HALF[0],
-                world_half_y: WORLD_HALF[1],
-                world_half_z: WORLD_HALF[2],
-                world_map_nx: crate::WORLD_MAP_RES as u32,
-                world_map_ny: crate::WORLD_MAP_RES as u32,
-                world_map_nz: crate::WORLD_MAP_RES_Z as u32,
-                fixed_timestep_hz: FIXED_TIMESTEP_HZ,
-                plant_food_value: PLANT_FOOD_VALUE,
-                carrion_food_value: CARRION_FOOD_VALUE,
-                food_decay_per_sec: FOOD_DECAY_PER_SEC,
-                world_map_food_floor: crate::WORLD_MAP_FOOD_FLOOR,
-                world_map_food_amp: crate::WORLD_MAP_FOOD_AMP,
-            };
-            let cells = &self.cells;
-            let foods = &self.foods;
             let gpu = self.gpu_full.as_mut().expect("gpu_full Some");
             let s = &mut gpu.scratch;
-            // Persistent scratch — replaces 9 fresh Vec allocations.
-            s.lt_positions.clear();
-            s.lt_headings.clear();
-            s.lt_pitches.clear();
-            s.lt_body_dims.clear();
-            s.lt_carnivore.clear();
-            s.lt_max_axes.clear();
-            for c in cells.iter() {
-                s.lt_positions.push(c.position);
-                s.lt_headings.push(c.heading);
-                s.lt_pitches.push(c.pitch);
-                s.lt_body_dims.push([
-                    c.phenotype.body_length,
-                    c.phenotype.body_width,
-                    c.phenotype.body_height,
-                ]);
-                s.lt_carnivore.push(c.genome.carnivore_score);
-                s.lt_max_axes.push(c.phenotype.max_axis());
-            }
-            s.lt_food_positions.clear();
-            s.lt_food_kinds.clear();
-            s.lt_food_age_ticks.clear();
-            for f in foods.iter() {
-                s.lt_food_positions.push(f.position);
-                s.lt_food_kinds.push(f.kind as u32);
-                s.lt_food_age_ticks.push(f.age_ticks);
-            }
             // food_hash needs to reflect the current food set — refresh
             // before the eat_food dispatch (predate's hash is keyed on
             // cells, not foods).
@@ -3820,7 +4065,67 @@ impl World {
         true
     }
 
-    fn eat_food(&mut self, dispatched: bool) {
+    fn eat_food_params(&self) -> EatFoodParamsGpu {
+        EatFoodParamsGpu {
+            num_cells: 0,
+            num_foods: 0,
+            cell_size: GRID_CELL_SIZE,
+            eat_radius: EAT_RADIUS,
+            world_half_x: WORLD_HALF[0],
+            world_half_y: WORLD_HALF[1],
+            world_half_z: WORLD_HALF[2],
+            world_map_nx: crate::WORLD_MAP_RES as u32,
+            world_map_ny: crate::WORLD_MAP_RES as u32,
+            world_map_nz: crate::WORLD_MAP_RES_Z as u32,
+            fixed_timestep_hz: FIXED_TIMESTEP_HZ,
+            plant_food_value: PLANT_FOOD_VALUE,
+            carrion_food_value: CARRION_FOOD_VALUE,
+            food_decay_per_sec: FOOD_DECAY_PER_SEC,
+            world_map_food_floor: crate::WORLD_MAP_FOOD_FLOOR,
+            world_map_food_amp: crate::WORLD_MAP_FOOD_AMP,
+        }
+    }
+
+    /// Per-tick eat inputs: cell pose/body from the CPU state (the fused path
+    /// ignores the pose arrays and reads the GPU buffers) and the current
+    /// `foods` set.
+    fn fill_eat_food_scratch(&mut self) {
+        let cells = &self.cells;
+        let foods = &self.foods;
+        let gpu = self.gpu_full.as_mut().expect("gpu_full Some");
+        let s = &mut gpu.scratch;
+        // Persistent scratch — replaces 9 fresh Vec allocations.
+        s.lt_positions.clear();
+        s.lt_headings.clear();
+        s.lt_pitches.clear();
+        s.lt_body_dims.clear();
+        s.lt_carnivore.clear();
+        s.lt_max_axes.clear();
+        for c in cells.iter() {
+            s.lt_positions.push(c.position);
+            s.lt_headings.push(c.heading);
+            s.lt_pitches.push(c.pitch);
+            s.lt_body_dims.push([
+                c.phenotype.body_length,
+                c.phenotype.body_width,
+                c.phenotype.body_height,
+            ]);
+            s.lt_carnivore.push(c.genome.carnivore_score);
+            s.lt_max_axes.push(c.phenotype.max_axis());
+        }
+        s.lt_food_positions.clear();
+        s.lt_food_kinds.clear();
+        s.lt_food_age_ticks.clear();
+        for f in foods.iter() {
+            s.lt_food_positions.push(f.position);
+            s.lt_food_kinds.push(f.kind as u32);
+            s.lt_food_age_ticks.push(f.age_ticks);
+        }
+    }
+
+    /// `n_dispatched` is the population the candidate pass ran for; cells
+    /// appended since (god-mode spawn during a fused tick) skip eating.
+    fn eat_food(&mut self, dispatched: bool, n_dispatched: usize) {
         // Sprint 43: food_grid lookup místo full sweep.
         // Sprint 57: 3-pass paralelizace. Pass 1 paralelně vybere candidate
         // food per cell (read-only test), Pass 2 sekvenčně resolvne race
@@ -3849,7 +4154,7 @@ impl World {
         // Pass 1 (GPU): per-cell candidate selection. Sentinel `num_foods`
         // is "no match this tick". Empty population → no dispatch, empty
         // candidates.
-        let n = self.cells.len();
+        let n = n_dispatched.min(self.cells.len());
         let n_foods = self.foods.len();
         let candidates: Vec<Option<(usize, f32)>> = if !dispatched {
             vec![None; n]
@@ -4015,50 +4320,8 @@ impl World {
             return;
         }
         let k = budget * crate::MAX_SPAWN_ATTEMPTS;
-        let seeds: Vec<[u32; 4]> = (0..k)
-            .map(|_| {
-                [
-                    rng.random::<u32>(),
-                    rng.random::<u32>(),
-                    rng.random::<u32>(),
-                    rng.random::<u32>(),
-                ]
-            })
-            .collect();
-        let obstacle_active = self.obstacles.is_some();
-        let (obs_nx, obs_ny, obs_nz) = self
-            .obstacles
-            .as_ref()
-            .map(|o| {
-                (
-                    o.resolution[0] as u32,
-                    o.resolution[1] as u32,
-                    o.resolution[2] as u32,
-                )
-            })
-            .unwrap_or((1, 1, 1));
-        let params = FoodSpawnParamsGpu {
-            num_attempts: 0, // populated by compute()
-            rejection_strength: crate::FOOD_REJECTION_STRENGTH,
-            eat_radius: crate::EAT_RADIUS,
-            cell_size: crate::GRID_CELL_SIZE,
-            world_half_x: WORLD_HALF[0],
-            world_half_y: WORLD_HALF[1],
-            world_half_z: WORLD_HALF[2],
-            num_cells: 0, // populated by compute()
-            world_map_nx: self.map.resolution[0] as u32,
-            world_map_ny: self.map.resolution[1] as u32,
-            world_map_nz: self.map.resolution[2] as u32,
-            obstacle_active: if obstacle_active { 1 } else { 0 },
-            obstacle_nx: obs_nx,
-            obstacle_ny: obs_ny,
-            obstacle_nz: obs_nz,
-            _pad0: 0,
-            generation: self.clock.generation as u32,
-            food_patch_contrast: crate::FOOD_PATCH_CONTRAST,
-            food_patch_scale: crate::FOOD_PATCH_SCALE,
-            food_patch_drift: crate::FOOD_PATCH_DRIFT,
-        };
+        let seeds = Self::food_spawn_seeds(rng, k);
+        let params = self.food_spawn_params();
         let result = {
             let cells = &self.cells;
             let gpu = self.gpu_full.as_mut().expect("gpu_full Some");
@@ -4079,6 +4342,61 @@ impl World {
             gpu.profiler.mark("food_spawn");
             r
         };
+        self.spawn_food_push(&result, k, budget);
+    }
+
+    fn food_spawn_seeds(rng: &mut impl Rng, k: usize) -> Vec<[u32; 4]> {
+        (0..k)
+            .map(|_| {
+                [
+                    rng.random::<u32>(),
+                    rng.random::<u32>(),
+                    rng.random::<u32>(),
+                    rng.random::<u32>(),
+                ]
+            })
+            .collect()
+    }
+
+    fn food_spawn_params(&self) -> FoodSpawnParamsGpu {
+        let obstacle_active = self.obstacles.is_some();
+        let (obs_nx, obs_ny, obs_nz) = self
+            .obstacles
+            .as_ref()
+            .map(|o| {
+                (
+                    o.resolution[0] as u32,
+                    o.resolution[1] as u32,
+                    o.resolution[2] as u32,
+                )
+            })
+            .unwrap_or((1, 1, 1));
+        FoodSpawnParamsGpu {
+            num_attempts: 0, // populated by compute()
+            rejection_strength: crate::FOOD_REJECTION_STRENGTH,
+            eat_radius: crate::EAT_RADIUS,
+            cell_size: crate::GRID_CELL_SIZE,
+            world_half_x: WORLD_HALF[0],
+            world_half_y: WORLD_HALF[1],
+            world_half_z: WORLD_HALF[2],
+            num_cells: 0, // populated by compute()
+            world_map_nx: self.map.resolution[0] as u32,
+            world_map_ny: self.map.resolution[1] as u32,
+            world_map_nz: self.map.resolution[2] as u32,
+            obstacle_active: if obstacle_active { 1 } else { 0 },
+            obstacle_nx: obs_nx,
+            obstacle_ny: obs_ny,
+            obstacle_nz: obs_nz,
+            _pad0: 0,
+            generation: self.clock.generation as u32,
+            food_patch_contrast: crate::FOOD_PATCH_CONTRAST,
+            food_patch_scale: crate::FOOD_PATCH_SCALE,
+            food_patch_drift: crate::FOOD_PATCH_DRIFT,
+        }
+    }
+
+    /// Push the first `budget` valid candidates of a food-spawn readback.
+    fn spawn_food_push(&mut self, result: &crate::gpu::FoodSpawnResult, k: usize, budget: usize) {
         let mut pushed = 0usize;
         for i in 0..k {
             if pushed >= budget {
@@ -4096,12 +4414,26 @@ impl World {
     }
 
     fn spawn_food(&mut self, rng: &mut impl Rng) {
+        let to_spawn = self.spawn_food_budget();
+        if to_spawn > 0 {
+            self.spawn_food_dispatch(rng, to_spawn);
+        }
+    }
+
+    /// Foods to spawn this tick, 0 off-period or at target.
+    fn spawn_food_budget(&self) -> usize {
+        // 2026-10 perf: one burst every FOOD_SPAWN_PERIOD_TICKS ticks with the
+        // accumulated per-tick quota — same mean influx, a quarter of the GPU
+        // dispatches + blocking readbacks.
+        if self.clock.tick % crate::FOOD_SPAWN_PERIOD_TICKS != 0 {
+            return 0;
+        }
         let target = food_target(self.density_factor * self.food_factor_mult);
         if self.foods.len() >= target {
-            return;
+            return 0;
         }
-        let to_spawn = (target - self.foods.len()).min(FOOD_SPAWN_RATE);
-        self.spawn_food_dispatch(rng, to_spawn);
+        let quota = FOOD_SPAWN_RATE * crate::FOOD_SPAWN_PERIOD_TICKS as usize;
+        (target - self.foods.len()).min(quota)
     }
 
     /// Sync `Genome.brain` for every cell from the persistent GPU buffer
@@ -4210,6 +4542,28 @@ impl World {
         }
     }
 
+    /// Synchronous variant for per-generation CSV rows: the kick-and-take
+    /// shadow lags one refresh behind, which at one call per generation
+    /// means a whole generation.
+    pub fn sync_vibration_from_gpu_blocking(&mut self) {
+        if let Some(gpu) = self.gpu_full.as_mut() {
+            let grid = gpu.vibration.download_blocking();
+            self.vibration.replace_grid_from(&grid);
+        }
+    }
+
+    /// Pull every diffusion field into its CPU shadow (checkpoint save).
+    pub fn sync_fields_from_gpu(&mut self) {
+        if let Some(gpu) = self.gpu_full.as_mut() {
+            self.smell.replace_grid_from(&gpu.smell.download_blocking());
+            self.pheromone_fields[0].replace_grid_from(&gpu.pheromone.download_blocking());
+            self.pheromone_fields[1].replace_grid_from(&gpu.pheromone_ch1.download_blocking());
+            self.pheromone_fields[2].replace_grid_from(&gpu.pheromone_ch2.download_blocking());
+            self.vibration
+                .replace_grid_from(&gpu.vibration.download_blocking());
+        }
+    }
+
     fn reproduce(&mut self, rng: &mut impl Rng) {
         let current_pop = self.cells.len();
         if current_pop >= self.max_population {
@@ -4301,6 +4655,10 @@ impl World {
             gpu.cells.upload_child_slots(
                 child_start,
                 &self.cells[child_start..child_start + n_births],
+                &[(
+                    gpu.excitability.activity_buffer(),
+                    (BRAIN_HIDDEN * std::mem::size_of::<f32>()) as u64,
+                )],
             );
             gpu.profiler.count("births", n_births);
             gpu.profiler.mark("birth_uploads");

@@ -2431,6 +2431,61 @@ fn spatial_grid_finds_all_neighbors_in_radius() {
 }
 
 #[test]
+fn spatial_grid_query_wraps_across_world_seam() {
+    let mut grid: SpatialGrid<usize, ()> = SpatialGrid::new(GRID_CELL_SIZE, WORLD_HALF);
+    grid.rebuild(vec![
+        (0_usize, [959.0, 0.0, 0.0], ()),
+        (1, [-959.0, 0.0, 0.0], ()),
+        (2, [0.0, 539.0, 0.0], ()),
+        (3, [0.0, -539.0, 0.0], ()),
+    ]);
+    let ids_near = |pos: [f32; 3]| {
+        let mut ids = Vec::new();
+        grid.for_each_in_radius(pos, 10.0, |id, _, _| ids.push(id));
+        ids.sort();
+        ids
+    };
+    assert_eq!(ids_near([-959.0, 0.0, 0.0]), vec![0, 1]);
+    assert_eq!(ids_near([959.0, 0.0, 0.0]), vec![0, 1]);
+    assert_eq!(ids_near([0.0, -539.0, 0.0]), vec![2, 3]);
+    assert_eq!(ids_near([0.0, 539.0, 0.0]), vec![2, 3]);
+}
+
+#[test]
+fn spatial_grid_large_radius_visits_each_item_once() {
+    let mut rng = StdRng::seed_from_u64(7);
+    let n = 300;
+    let points: Vec<(usize, [f32; 3], ())> = (0..n)
+        .map(|i| {
+            (
+                i,
+                [
+                    rng.random_range(-WORLD_HALF[0]..WORLD_HALF[0]),
+                    rng.random_range(-WORLD_HALF[1]..WORLD_HALF[1]),
+                    rng.random_range(-WORLD_HALF[2]..WORLD_HALF[2]),
+                ],
+                (),
+            )
+        })
+        .collect();
+    let mut grid: SpatialGrid<usize, ()> = SpatialGrid::new(GRID_CELL_SIZE, WORLD_HALF);
+    grid.rebuild(points.iter().copied());
+    // 700 spans more than the 16 y buckets but fewer than the 30 x buckets;
+    // 3000 exceeds the world on every axis and must reach every item once.
+    for radius in [700.0_f32, 3000.0] {
+        let mut seen = vec![0u32; n];
+        grid.for_each_in_radius([-950.0, -530.0, 0.0], radius, |id, _, _| seen[id] += 1);
+        assert!(
+            seen.iter().all(|&c| c <= 1),
+            "radius {radius} revisited a bucket: {seen:?}"
+        );
+        if radius > 2.0 * WORLD_HALF[0] {
+            assert!(seen.iter().all(|&c| c == 1), "radius {radius}: {seen:?}");
+        }
+    }
+}
+
+#[test]
 fn spatial_grid_rebuild_clears_old_buckets() {
     let mut grid: SpatialGrid<usize, ()> = SpatialGrid::new(50.0, WORLD_HALF);
     grid.rebuild(vec![
@@ -3528,6 +3583,80 @@ fn izhikevich_dead_zone_weights_do_not_affect_output() {
             o_baseline[o],
             o_polluted[o],
             d
+        );
+    }
+}
+
+// ─── CPPN decoder: init jitter + innate output biases ───────────────────────
+
+#[test]
+fn init_jitter_is_deterministic_and_standard_normal() {
+    let n = crate::gpu::BRAIN_WEIGHTS_PER_CELL as u32;
+    let samples: Vec<f32> = (0..n).map(init_jitter).collect();
+    let again: Vec<f32> = (0..n).map(init_jitter).collect();
+    assert_eq!(
+        samples, again,
+        "jitter must be a pure function of the index"
+    );
+    assert!(
+        samples.windows(2).all(|w| w[0] != w[1]),
+        "adjacent slots must get different jitter"
+    );
+    let count = samples.len() as f32;
+    let mean = samples.iter().sum::<f32>() / count;
+    let var = samples.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / count;
+    let z_mean = mean / INIT_JITTER_SIGMA;
+    let z_std = var.sqrt() / INIT_JITTER_SIGMA;
+    assert!(z_mean.abs() < 0.1, "mean / sigma = {z_mean}");
+    assert!((z_std - 1.0).abs() < 0.1, "std / sigma = {z_std}");
+}
+
+#[test]
+fn brain_from_cppn_b2_is_unbiased_decode_plus_innate_constants() {
+    let mut rng = StdRng::seed_from_u64(0x1A5);
+    let mut cppn = Cppn::random(&mut rng);
+    for _ in 0..4 {
+        cppn = cppn.mutate(&mut rng, &CPPN_MUTATION_CONFIG);
+    }
+    let brain = Brain::from_cppn(&cppn, BRAIN_HIDDEN_DEFAULT as u32);
+
+    let mut expected = [0.0_f32; BRAIN_OUTPUTS];
+    expected[1] = INNATE_THRUST_BIAS;
+    expected[2] = INNATE_PHEROMONE_BIAS;
+    expected[6] = INNATE_ATTACK_BIAS;
+    expected[9] = INNATE_BOND_BIAS;
+    expected[10] = INNATE_PHEROMONE_AUX_BIAS;
+    expected[11] = INNATE_PHEROMONE_AUX_BIAS;
+    expected[12] = INNATE_HANDSHAKE_A_BIAS;
+    expected[13] = INNATE_HANDSHAKE_B_BIAS;
+    expected[VIBRATION_EMIT_OUTPUT] = INNATE_VIBRATION_EMIT_BIAS;
+    let mut table = [0.0_f32; BRAIN_OUTPUTS];
+    apply_innate_biases(&mut table);
+    assert_eq!(table, expected);
+
+    // Un-biased decode = self-loop substrate query × 0.5 + init jitter,
+    // batched like `from_cppn` (lanes are independent, padding is irrelevant).
+    let mut unbiased = [0.0_f32; BRAIN_OUTPUTS];
+    let mut o = 0;
+    while o < BRAIN_OUTPUTS {
+        let count = (BRAIN_OUTPUTS - o).min(8);
+        let mut batch = [[0.0_f32; CPPN_INPUTS]; 8];
+        for (k, lane) in batch.iter_mut().enumerate().take(count) {
+            let c = substrate_output_coords(o + k);
+            *lane = [c[0], c[1], c[2], c[0], c[1], c[2], 0.0];
+        }
+        let out = cppn.forward_batch_x8(&batch);
+        for k in 0..count {
+            unbiased[o + k] = out[k][0] * 0.5 + init_jitter((crate::gpu::B2_OFFSET + o + k) as u32);
+        }
+        o += 8;
+    }
+    for o in 0..BRAIN_OUTPUTS {
+        let want = unbiased[o] + expected[o];
+        assert!(
+            (brain.b2[o] - want).abs() < 1e-6,
+            "b2[{o}] = {} expected {want}",
+            brain.b2[o]
         );
     }
 }

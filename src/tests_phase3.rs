@@ -1694,3 +1694,588 @@ fn brain_forward_gpu_matches_cpu_small_batch() {
         }
     }
 }
+
+#[test]
+fn hebbian_apply_reward_negative_reward_shrinks_weights() {
+    let mut brain = Brain::zeros();
+    let h_n = brain.hidden_n as usize;
+    let active_inputs = BRAIN_INPUTS_SENSORY + h_n;
+    for i in 0..h_n {
+        for j in 0..active_inputs {
+            brain.w1[i][j] = if (i + j) % 2 == 0 { 0.8 } else { -0.8 };
+        }
+    }
+    for o in 0..BRAIN_OUTPUTS {
+        for j in 0..h_n {
+            brain.w2[o][j] = if (o + j) % 2 == 0 { 0.6 } else { -0.6 };
+        }
+    }
+    let before = brain;
+    let learning_rate = 0.1_f32;
+    let saturated_hidden = [1.0_f32; BRAIN_HIDDEN];
+    let saturated_outputs = [1.0_f32; BRAIN_OUTPUTS];
+    brain.hebbian_apply_reward(&saturated_hidden, &saturated_outputs, -1.0, learning_rate);
+    // Zero traces + post = 1 → pure Oja decay `w · (1 − |lr|)`, never growth.
+    let keep = 1.0 - learning_rate;
+    for i in 0..h_n {
+        for j in 0..active_inputs {
+            let (b, a) = (before.w1[i][j], brain.w1[i][j]);
+            assert!(a.abs() < b.abs(), "w1[{i}][{j}] grew: {b} -> {a}");
+            assert!((a - b * keep).abs() < 1e-6, "w1[{i}][{j}] {b} -> {a}");
+        }
+    }
+    for o in 0..BRAIN_OUTPUTS {
+        for j in 0..h_n {
+            let (b, a) = (before.w2[o][j], brain.w2[o][j]);
+            assert!(a.abs() < b.abs(), "w2[{o}][{j}] grew: {b} -> {a}");
+            assert!((a - b * keep).abs() < 1e-6, "w2[{o}][{j}] {b} -> {a}");
+        }
+    }
+}
+
+// ─── CPPN: id-based hidden selection + crossover repair ─────────────────────
+
+fn cppn_push_hidden(c: &mut Cppn, id: u32, layer: u32) {
+    c.nodes[c.num_nodes as usize] = Some(CppnNode {
+        id,
+        activation: ActivationFn::Tanh,
+        bias: 0.0,
+        layer,
+    });
+    c.num_nodes += 1;
+}
+
+fn cppn_push_link(c: &mut Cppn, innovation: u32, from: u32, to: u32) {
+    c.links[c.num_links as usize] = Some(CppnLink {
+        innovation,
+        from,
+        to,
+        weight: 0.5,
+        enabled: true,
+    });
+    c.num_links += 1;
+    c.next_innovation = c.next_innovation.max(innovation + 1);
+}
+
+fn cppn_set_layer(c: &mut Cppn, id: u32, layer: u32) {
+    for slot in c.nodes.iter_mut().take(c.num_nodes as usize) {
+        if let Some(n) = slot.as_mut() {
+            if n.id == id {
+                n.layer = layer;
+            }
+        }
+    }
+}
+
+fn cppn_layer_of(c: &Cppn, id: u32) -> u32 {
+    c.iter_nodes()
+        .find(|n| n.id == id)
+        .map(|n| n.layer)
+        .unwrap()
+}
+
+fn cppn_activation_of(c: &Cppn, id: u32) -> ActivationFn {
+    c.iter_nodes()
+        .find(|n| n.id == id)
+        .map(|n| n.activation)
+        .unwrap()
+}
+
+/// Two valid parents whose local numbering collides: innovation 10 has
+/// different endpoints in each, A's 9→10 and B's 10→9 would close a cycle,
+/// and B's innovation 12 duplicates the (0, 9) pair of innovation 0.
+fn cppn_colliding_parents() -> (Cppn, Cppn) {
+    let mut a = Cppn::random(&mut StdRng::seed_from_u64(1));
+    cppn_push_hidden(&mut a, 10, 2);
+    cppn_set_layer(&mut a, 7, 3);
+    cppn_set_layer(&mut a, 8, 3);
+    cppn_push_link(&mut a, 9, 9, 10);
+    cppn_push_link(&mut a, 10, 10, 7);
+
+    let mut b = Cppn::random(&mut StdRng::seed_from_u64(2));
+    cppn_push_hidden(&mut b, 10, 1);
+    cppn_set_layer(&mut b, 9, 2);
+    cppn_set_layer(&mut b, 7, 3);
+    cppn_set_layer(&mut b, 8, 3);
+    cppn_push_link(&mut b, 10, 0, 10);
+    cppn_push_link(&mut b, 11, 10, 9);
+    cppn_push_link(&mut b, 12, 0, 9);
+    (a, b)
+}
+
+#[test]
+fn cppn_mutate_activation_selects_hidden_by_id_after_layer_shift() {
+    let mut rng = StdRng::seed_from_u64(0x5A);
+    let mut c = Cppn::random(&mut rng);
+    // Every initial link joins adjacent layers, so any split shifts the
+    // outputs to layer 3 and leaves exactly one hidden node at layer 2.
+    c.mutate_add_node(&mut rng);
+    assert_eq!(cppn_layer_of(&c, CPPN_INPUTS as u32), 3);
+    let layer2_hidden = c
+        .iter_nodes()
+        .find(|n| n.id >= CPPN_FIRST_HIDDEN_ID && n.layer == 2)
+        .map(|n| n.id)
+        .unwrap();
+
+    let before = c;
+    let mut layer2_changed = false;
+    for _ in 0..200 {
+        c.mutate_activation(&mut rng);
+        if cppn_activation_of(&c, layer2_hidden) != cppn_activation_of(&before, layer2_hidden) {
+            layer2_changed = true;
+        }
+    }
+    for i in 0..(CPPN_INPUTS + CPPN_OUTPUTS) {
+        assert_eq!(
+            before.nodes[i].unwrap().activation,
+            c.nodes[i].unwrap().activation,
+            "node {i} is an input/output and must not mutate"
+        );
+    }
+    assert!(layer2_changed, "layer-2 hidden node never mutated");
+}
+
+#[test]
+fn cppn_crossover_repairs_colliding_local_numbering() {
+    let (a, b) = cppn_colliding_parents();
+    for seed in 0..50u64 {
+        let mut rng = StdRng::seed_from_u64(1000 + seed);
+        let c = Cppn::crossover(&a, &b, &mut rng);
+        let mut pairs = std::collections::HashSet::new();
+        for l in c.iter_links() {
+            assert!(
+                pairs.insert((l.from, l.to)),
+                "seed {seed}: duplicate pair ({}, {})",
+                l.from,
+                l.to
+            );
+            assert!(
+                l.from < CPPN_INPUTS as u32 || l.from >= CPPN_FIRST_HIDDEN_ID,
+                "seed {seed}: link out of output node {}",
+                l.from
+            );
+            let (lf, lt) = (cppn_layer_of(&c, l.from), cppn_layer_of(&c, l.to));
+            assert!(
+                lf < lt,
+                "seed {seed}: link {}→{} has layers {lf} ≥ {lt}",
+                l.from,
+                l.to
+            );
+        }
+        assert!(
+            pairs.contains(&(9, 10)) && !pairs.contains(&(10, 9)),
+            "seed {seed}: cycle-closing link survived"
+        );
+        assert_eq!(cppn_layer_of(&c, 9), 1, "seed {seed}");
+        assert_eq!(cppn_layer_of(&c, 10), 2, "seed {seed}");
+        assert_eq!(cppn_layer_of(&c, 7), 3, "seed {seed}");
+        for n in c.iter_nodes() {
+            assert!((n.id as usize) < CPPN_MAX_NODES);
+        }
+        for _ in 0..4 {
+            let inputs: [f32; CPPN_INPUTS] =
+                std::array::from_fn(|_| rng.random_range(-1.0_f32..1.0));
+            let out = c.forward(inputs);
+            assert!(
+                out.iter().all(|v| v.is_finite()),
+                "seed {seed}: non-finite forward {out:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cppn_compatibility_distance_does_not_match_colliding_innovations() {
+    let mut base = Cppn::random(&mut StdRng::seed_from_u64(3));
+    base.links = [None; CPPN_MAX_LINKS];
+    base.num_links = 0;
+    let mut x = base;
+    cppn_push_link(&mut x, 0, 0, 9);
+    let mut same = base;
+    cppn_push_link(&mut same, 0, 0, 9);
+    let mut collide = base;
+    cppn_push_link(&mut collide, 0, 1, 9);
+
+    assert!(Cppn::compatibility_distance(&x, &same) < 1e-6);
+    // Same innovation, different endpoints: disjoint on both sides, N = 1.
+    let d = Cppn::compatibility_distance(&x, &collide);
+    assert!((d - 2.0).abs() < 1e-6, "expected 2.0, got {d}");
+}
+
+// ─── compatibility_distance merge-join rewrite + classify_species (2026-10) ──
+
+/// `founders` random CPPNs, each followed by `per_founder` descendants whose
+/// mutation depth ramps 0..`steps`; the first three of every founder's
+/// descendants are exact clones, so the population mixes clones, near-clones
+/// and distant genomes.
+fn diverse_cppns(seed: u64, founders: usize, per_founder: usize, steps: usize) -> Vec<Cppn> {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut out = Vec::with_capacity(founders * per_founder);
+    for _ in 0..founders {
+        let base = Cppn::random(&mut rng);
+        for k in 0..per_founder {
+            let depth = if k < 3 {
+                0
+            } else {
+                (k * steps) / per_founder.max(1)
+            };
+            let mut c = base;
+            for _ in 0..depth {
+                c = c.mutate(&mut rng, &CPPN_MUTATION_CONFIG);
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The pre-rewrite greedy clustering, evaluated with the reference metric.
+fn reference_classify(cppns: &[Cppn]) -> Vec<u32> {
+    let mut reps: Vec<Cppn> = Vec::new();
+    let mut ids = Vec::with_capacity(cppns.len());
+    for c in cppns {
+        let found = reps
+            .iter()
+            .position(|r| Cppn::compatibility_distance_reference(c, r) < CPPN_SPECIATION_THRESHOLD);
+        let sid = found.unwrap_or_else(|| {
+            reps.push(*c);
+            reps.len() - 1
+        });
+        ids.push(sid as u32);
+    }
+    ids
+}
+
+#[test]
+fn cppn_compatibility_distance_matches_reference_impl() {
+    let pop = diverse_cppns(11, 4, 15, 40);
+    let mut checked = 0;
+    for i in 0..pop.len() {
+        for j in 0..pop.len() {
+            let fast = Cppn::compatibility_distance(&pop[i], &pop[j]);
+            let refd = Cppn::compatibility_distance_reference(&pop[i], &pop[j]);
+            assert!(
+                (fast - refd).abs() <= 1e-5 * refd.abs().max(1.0),
+                "pair ({i},{j}): merge-join {fast} vs reference {refd}"
+            );
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, pop.len() * pop.len());
+}
+
+#[test]
+fn cppn_compatibility_distance_lower_bound_never_exceeds_distance() {
+    let pop = diverse_cppns(13, 3, 20, 60);
+    let index = CppnPopulationIndex::build(pop.iter());
+    for i in 0..pop.len() {
+        for j in 0..pop.len() {
+            let lb = index.lower_bound(i, j);
+            let d = index.distance(i, j);
+            assert!(
+                lb <= d + 1e-6,
+                "pair ({i},{j}): lower bound {lb} > distance {d}"
+            );
+            let direct = Cppn::compatibility_distance(&pop[i], &pop[j]);
+            assert!(
+                (d - direct).abs() < 1e-6,
+                "index vs direct: {d} vs {direct}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cppn_compatibility_distance_duplicate_innovation_last_wins() {
+    let mut base = Cppn::random(&mut StdRng::seed_from_u64(3));
+    base.links = [None; CPPN_MAX_LINKS];
+    base.num_links = 0;
+    // x carries innovation 0 twice; the later link (1 → 9) is the one that counts.
+    let mut x = base;
+    cppn_push_link(&mut x, 0, 0, 9);
+    cppn_push_link(&mut x, 0, 1, 9);
+    let mut y = base;
+    cppn_push_link(&mut y, 0, 1, 9);
+    let d = Cppn::compatibility_distance(&x, &y);
+    let r = Cppn::compatibility_distance_reference(&x, &y);
+    assert!(d.abs() < 1e-6, "later duplicate must match: {d}");
+    assert!((d - r).abs() < 1e-6, "{d} vs reference {r}");
+    // The overridden endpoints (0 → 9) no longer match: both sides disjoint,
+    // normalised by max(num_links) = 2 → 1.0.
+    let mut z = base;
+    cppn_push_link(&mut z, 0, 0, 9);
+    let d2 = Cppn::compatibility_distance(&x, &z);
+    let r2 = Cppn::compatibility_distance_reference(&x, &z);
+    assert!((d2 - 1.0).abs() < 1e-6, "expected 1.0, got {d2}");
+    assert!((d2 - r2).abs() < 1e-6, "{d2} vs reference {r2}");
+}
+
+#[test]
+fn cppn_compatibility_distance_empty_genomes() {
+    let mut e = Cppn::random(&mut StdRng::seed_from_u64(3));
+    e.links = [None; CPPN_MAX_LINKS];
+    e.num_links = 0;
+    let full = Cppn::random(&mut StdRng::seed_from_u64(4));
+    assert_eq!(Cppn::compatibility_distance(&e, &e), 0.0);
+    let d = Cppn::compatibility_distance(&e, &full);
+    let r = Cppn::compatibility_distance_reference(&e, &full);
+    assert!((d - r).abs() < 1e-6, "{d} vs {r}");
+    assert!((d - 1.0).abs() < 1e-6, "all of `full` is excess: {d}");
+}
+
+#[test]
+fn classify_species_matches_reference_greedy() {
+    let pop = diverse_cppns(21, 5, 60, 60);
+    let mut rng = StdRng::seed_from_u64(5);
+    let mut world = crate::sim::World::new(
+        &mut rng,
+        WORLD_MAP_SEED,
+        MATING_RADIUS,
+        pop.len(),
+        pop.len(),
+        EventCalendar::default(),
+    );
+    assert!(
+        world.cells.len() >= 100,
+        "need a real population, got {}",
+        world.cells.len()
+    );
+    for (i, c) in world.cells.iter_mut().enumerate() {
+        c.genome.cppn = pop[i % pop.len()];
+    }
+    let cppns: Vec<Cppn> = world.cells.iter().map(|c| c.genome.cppn).collect();
+    world.classify_species();
+    let got: Vec<u32> = world.cells.iter().map(|c| c.species_id).collect();
+    let expect = reference_classify(&cppns);
+    assert_eq!(got, expect);
+    let n_species = expect.iter().max().unwrap() + 1;
+    assert!(
+        n_species >= 20,
+        "test population too homogeneous: {n_species} species"
+    );
+    assert!(
+        (n_species as usize) < cppns.len(),
+        "every cell its own species: clones must share"
+    );
+}
+
+#[test]
+fn classify_species_parallel_path_matches_reference_greedy() {
+    // Deep mutation → well over 64 species, so the rayon `position_first`
+    // path is exercised (PAR_MIN_REPS) and must agree with the sequential rule.
+    let pop = diverse_cppns(23, 6, 50, 200);
+    let mut rng = StdRng::seed_from_u64(6);
+    let mut world = crate::sim::World::new(
+        &mut rng,
+        WORLD_MAP_SEED,
+        MATING_RADIUS,
+        pop.len(),
+        pop.len(),
+        EventCalendar::default(),
+    );
+    for (i, c) in world.cells.iter_mut().enumerate() {
+        c.genome.cppn = pop[i % pop.len()];
+    }
+    let cppns: Vec<Cppn> = world.cells.iter().map(|c| c.genome.cppn).collect();
+    world.classify_species();
+    let got: Vec<u32> = world.cells.iter().map(|c| c.species_id).collect();
+    let expect = reference_classify(&cppns);
+    assert_eq!(got, expect);
+    let n_species = expect.iter().max().unwrap() + 1;
+    assert!(
+        n_species > 64,
+        "need >64 species to cover the parallel path, got {n_species}"
+    );
+}
+
+/// Perf bench for the generation-boundary cost that used to freeze the
+/// renderer for ~6 s at ~700 species. Run with
+/// `cargo test --lib classify_species_bench -- --ignored --nocapture`.
+#[test]
+#[ignore = "perf bench, prints timings"]
+fn classify_species_bench_many_species() {
+    let pop = diverse_cppns(31, 8, 250, 250);
+    let mut rng = StdRng::seed_from_u64(7);
+    let mut world = crate::sim::World::new(
+        &mut rng,
+        WORLD_MAP_SEED,
+        MATING_RADIUS,
+        pop.len(),
+        pop.len(),
+        EventCalendar::default(),
+    );
+    for (i, c) in world.cells.iter_mut().enumerate() {
+        c.genome.cppn = pop[i % pop.len()];
+    }
+    let n = world.cells.len();
+    let t = std::time::Instant::now();
+    world.classify_species();
+    let dt = t.elapsed();
+    let n_species = world.cells.iter().map(|c| c.species_id).max().unwrap() + 1;
+    eprintln!(
+        "classify_species bench: {n} cells, {n_species} species, {:.1} ms",
+        dt.as_secs_f64() * 1e3
+    );
+    let cppns: Vec<Cppn> = world.cells.iter().map(|c| c.genome.cppn).collect();
+    let t = std::time::Instant::now();
+    let expect = reference_classify(&cppns);
+    eprintln!(
+        "reference greedy (old implementation): {:.1} ms",
+        t.elapsed().as_secs_f64() * 1e3
+    );
+    let got: Vec<u32> = world.cells.iter().map(|c| c.species_id).collect();
+    assert_eq!(got, expect);
+}
+
+// ─── 2026-10 pack perception: nearest cell skips bonded partners ────────────
+
+#[test]
+fn sensor_gather_gpu_nearest_cell_skips_bonded_partner() {
+    use crate::gpu::*;
+    let ctx = match GpuContext::new() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("skip: no GPU adapter ({e})");
+            return;
+        }
+    };
+    let n = 3_usize;
+    let nf = 1_usize;
+    let cell_size = 64.0_f32;
+    let world_half_xy = [320.0_f32, 320.0];
+    let field_resolution = [8usize, 8, 4];
+    let field_world_half = [320.0_f32, 320.0, 20.0];
+
+    // Cell 0 at the origin; cell 1 (its bonded partner) in contact at x=2;
+    // cell 2 (a stranger) at x=10. Vision 20 covers both.
+    let positions = vec![[0.0_f32, 0.0, 0.0], [2.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
+    let eff_radii = vec![1.0_f32, 1.0, 1.5];
+    let vision_radii = vec![20.0_f32; n];
+    let food_positions = vec![[200.0_f32, 200.0, 0.0]];
+
+    let mut cell_hash = SpatialHashGpu::with_context(&ctx, n, cell_size, world_half_xy).unwrap();
+    cell_hash.rebuild(&positions);
+    let mut food_hash = SpatialHashGpu::with_context(&ctx, nf, cell_size, world_half_xy).unwrap();
+    food_hash.rebuild(&food_positions);
+    let mut smell = FieldGpu::with_context(&ctx, field_resolution, field_world_half, 32).unwrap();
+    let mut phero = FieldGpu::with_context(&ctx, field_resolution, field_world_half, 32).unwrap();
+    smell.step(0.0, 0.5, 0.1);
+    phero.step(0.0, 0.5, 0.1);
+
+    let mut sensor = SensorGatherGpu::with_context(&ctx, n, nf).unwrap();
+    let base = SensorParamsGpu {
+        hash_cell_size: cell_size,
+        world_half_x: world_half_xy[0],
+        world_half_y: world_half_xy[1],
+        world_half_z: 20.0,
+        field_res_x: field_resolution[0] as u32,
+        field_res_y: field_resolution[1] as u32,
+        field_res_z: field_resolution[2] as u32,
+        field_eps: 4.0,
+        field_world_half_x: field_world_half[0],
+        field_world_half_y: field_world_half[1],
+        field_world_half_z: field_world_half[2],
+        ..SensorParamsGpu::default()
+    };
+    let headings = vec![0.0_f32; n];
+    let pitches = vec![0.0_f32; n];
+    let whisker_state = crate::test_helpers::whisker_state_buf(&ctx.device, n);
+    let run = |sensor: &mut SensorGatherGpu, params: SensorParamsGpu| {
+        sensor.compute(
+            &positions,
+            &eff_radii,
+            &vision_radii,
+            &food_positions,
+            &headings,
+            &pitches,
+            &cell_hash,
+            &food_hash,
+            &smell,
+            &phero,
+            &phero,
+            &phero,
+            &smell,
+            &whisker_state,
+            params,
+        )
+    };
+
+    // Without bond data the partner wins by distance (pre-2026-10 behaviour).
+    let rows = run(&mut sensor, base);
+    let (d, r) = rows[0].nearest_cell.expect("neighbour in vision");
+    assert!(
+        (d[0] - 2.0).abs() < 1e-5 && (r - 1.0).abs() < 1e-6,
+        "partner nearest: {d:?} r={r}"
+    );
+    assert_eq!(rows[0].neighbors_in_vision, 2);
+
+    // Bond 0 ↔ 1: the stranger at x=10 becomes the target; density still counts both.
+    let mut idx = vec![-1_i32; n * MAX_BONDS_PER_CELL];
+    idx[0] = 1;
+    idx[MAX_BONDS_PER_CELL] = 0;
+    sensor.upload_default_partner_idx(&idx);
+    let params = SensorParamsGpu {
+        bonds_per_cell: MAX_BONDS_PER_CELL as u32,
+        ..base
+    };
+    let rows = run(&mut sensor, params);
+    let (d, r) = rows[0].nearest_cell.expect("stranger in vision");
+    assert!(
+        (d[0] - 10.0).abs() < 1e-5 && (r - 1.5).abs() < 1e-6,
+        "stranger nearest: {d:?} r={r}"
+    );
+    assert_eq!(
+        rows[0].neighbors_in_vision, 2,
+        "partner still counts for density"
+    );
+    let (d1, _) = rows[1].nearest_cell.expect("cell 1 sees the stranger");
+    assert!(
+        (d1[0] - 8.0).abs() < 1e-5,
+        "cell 1 skips its partner too: {d1:?}"
+    );
+    // The stranger has no bonds: its nearest is cell 1 at distance 8.
+    let (d2, _) = rows[2].nearest_cell.expect("stranger sees cell 1");
+    assert!((d2[0] + 8.0).abs() < 1e-5, "stranger unaffected: {d2:?}");
+}
+
+// ─── 2026-10: bond messages live on their own outputs (15, 16) ─────────────
+
+#[test]
+fn pool_bond_messages_reads_dedicated_message_outputs() {
+    use crate::test_helpers::base_cell;
+    let mut partner = base_cell();
+    partner.cell_id = 7;
+    // Handshake A/B, vibration emit and the two message channels all set to
+    // distinct values: only the message channels may reach the inbox.
+    partner.last_outputs[HANDSHAKE_A_OUTPUT] = 0.9;
+    partner.last_outputs[HANDSHAKE_B_OUTPUT] = -0.8;
+    partner.last_outputs[VIBRATION_EMIT_OUTPUT] = 0.5;
+    partner.last_outputs[BOND_MSG_OUTPUT_BASE] = 0.7;
+    partner.last_outputs[BOND_MSG_OUTPUT_BASE + 1] = -0.3;
+    let mut cell = base_cell();
+    cell.cell_id = 1;
+    cell.bonds[0] = Some(Bond {
+        other_cell_id: 7,
+        stiffness: 1.0,
+        damping: 0.0,
+        age_ticks: 0,
+        apart_ticks: 0,
+    });
+    let inbox = pool_bond_messages(&cell, |id| (id == 7).then_some(partner.last_outputs));
+    assert!(
+        (inbox[0] - 0.7).abs() < 1e-6 && (inbox[1] + 0.3).abs() < 1e-6,
+        "{inbox:?}"
+    );
+    assert_eq!(BOND_MSG_OUTPUT_BASE + N_BOND_MSG_CHANNELS, BRAIN_OUTPUTS);
+    assert_ne!(
+        BOND_MSG_OUTPUT_BASE,
+        HANDSHAKE_B_OUTPUT + 1,
+        "slot 14 is vibration emit"
+    );
+    // Innate biases: handshake slots biased, message slots silent.
+    let mut b2 = [0.0_f32; BRAIN_OUTPUTS];
+    apply_innate_biases(&mut b2);
+    assert_eq!(b2[HANDSHAKE_A_OUTPUT], INNATE_HANDSHAKE_A_BIAS);
+    assert_eq!(b2[BOND_MSG_OUTPUT_BASE], 0.0);
+    assert_eq!(b2[BOND_MSG_OUTPUT_BASE + 1], 0.0);
+}

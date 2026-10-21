@@ -55,9 +55,9 @@ pub fn write_stats<W: Write>(w: &mut W, world: &World, ticks_per_sec: f64) -> st
             //   shock_active, shock_hazard_max, 0.000(climate), shock_food_factor,
             //   0(lineage_count), 0.000, 0.000, 3×0(spike),
             //   ticks_per_sec, coop_solved, coop_failed, coop_arrivals_avg,
-            //   bonded_attack_eff, swarm_attack_frac, pack_attack_frac,
+            //   bonded_attack_eff, swarm_attack_frac, pack_attack_frac, flank_attack_frac,
             //   maze_active, maze_in_goal_frac, maze_unique_reach_frac, maze_first_reach_total
-            "{},0,0,0,0,0,0,0,0,0,0,0,0,{},{:.3},0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,{},{},{},0,{},0,0,0,0,0,0,{},{},0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,{},{:.3},0.000,{:.3},0,0.000,0.000,0,0,0,{:.1},{},{},{:.3},0.000,0.000,0.000,0.000,0.000,0.000,0.000,0.000,{},0.000,0.000,{},0.000000,0.000000,0.0000,0.0000,0.000,0.0000,0.0000,0.00,0.00,0.00,0.00,0.000,0.000,0.000,0.000,0.000,0.000,0.000,0.000,0.0000,0.0000,0.000,0.0000,0.000,0.000,0.000,0.000,0.000,0,0.00,0,0.000,0.000,0.0000,0,0.000,0.000,0.000,0,0,0.0000,0.0000,0,0.0000",
+            "{},0,0,0,0,0,0,0,0,0,0,0,0,{},{:.3},0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,{},{},{},0,{},0,0,0,0,0,0,{},{},0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,{},{:.3},0.000,{:.3},0,0.000,0.000,0,0,0,{:.1},{},{},{:.3},0.000,0.000,0.000,0.000,0.000,0.000,0.000,0.000,0.000,{},0.000,0.000,{},0.000000,0.000000,0.0000,0.0000,0.000,0.0000,0.0000,0.00,0.00,0.00,0.00,0.000,0.000,0.000,0.000,0.000,0.000,0.000,0.000,0.0000,0.0000,0.000,0.0000,0.000,0.000,0.000,0.000,0.000,0,0.00,0,0.000,0.000,0.0000,0,0.000,0.000,0.000,0,0,0.0000,0.0000,0,0.0000",
             world.clock.generation,
             world.foods.len(),
             world.density_factor,
@@ -225,7 +225,7 @@ pub fn write_stats<W: Write>(w: &mut W, world: &World, ticks_per_sec: f64) -> st
         if n_cells < 2 {
             0.0
         } else {
-            let pairs = (n_cells.min(50)).max(2);
+            let pairs = n_cells.clamp(2, 50);
             let mut sum = 0.0_f64;
             let mut count = 0u32;
             for k in 0..pairs {
@@ -427,45 +427,9 @@ pub fn write_stats<W: Write>(w: &mut W, world: &World, ticks_per_sec: f64) -> st
     let topt_m = topt_sum / nf;
     let topt_d = ((topt_sumsq / nf) - topt_m * topt_m).max(0.0).sqrt();
     // Sprint 29 spatial clustering metric: mean nearest-neighbor distance.
-    // Sprint 43: grid lookup s expanding radius. Začni na GRID_CELL_SIZE (=64),
-    // pokud nikdo není, double až po WORLD diagonal — typický nn dist je < 50,
-    // takže first try téměř vždy najde souseda.
-    let nn_dist_m = if n >= 2 {
-        let mut grid: SpatialGrid<usize, ()> = SpatialGrid::new(GRID_CELL_SIZE, WORLD_HALF);
-        grid.rebuild(
-            world
-                .cells
-                .iter()
-                .enumerate()
-                .map(|(i, c)| (i, c.position, ())),
-        );
-        let world_diag =
-            (4.0 * (WORLD_HALF[0] * WORLD_HALF[0] + WORLD_HALF[1] * WORLD_HALF[1])).sqrt();
-        let mut sum = 0.0_f64;
-        for i in 0..n {
-            let pi = world.cells[i].position;
-            let mut min_d2 = f32::MAX;
-            let mut search_r = GRID_CELL_SIZE;
-            while min_d2 == f32::MAX && search_r <= world_diag {
-                grid.for_each_in_radius_toroidal(pi, search_r, WORLD_HALF, |j, pj, _| {
-                    if i == j {
-                        return;
-                    }
-                    let d = bioscape::min_image_delta(pi, pj, WORLD_HALF);
-                    let d2 = d[0] * d[0] + d[1] * d[1];
-                    if d2 < min_d2 {
-                        min_d2 = d2;
-                    }
-                });
-                search_r *= 2.0;
-            }
-            if min_d2 < f32::MAX {
-                sum += min_d2.sqrt() as f64;
-            }
-        }
-        sum / nf
-    } else {
-        0.0
+    let nn_dist_m = {
+        let positions: Vec<[f32; 3]> = world.cells.iter().map(|c| c.position).collect();
+        mean_nearest_neighbor_distance(&positions)
     };
     // Sprint 111: shock observability + diversity metrics (Shannon attack
     // entropy, brain w1 frobenius std).
@@ -529,6 +493,12 @@ pub fn write_stats<W: Write>(w: &mut W, world: &World, ticks_per_sec: f64) -> st
     };
     let pack_attack_frac = if world.swarm_attacks_gen > 0 {
         world.pack_attacks_gen as f64 / world.swarm_attacks_gen as f64
+    } else {
+        0.0
+    };
+    // 2026-10: share of swarm victims that were hit from ≥2 sides (flank bonus).
+    let flank_attack_frac = if world.swarm_attacks_gen > 0 {
+        world.flank_attacks_gen as f64 / world.swarm_attacks_gen as f64
     } else {
         0.0
     };
@@ -604,12 +574,12 @@ pub fn write_stats<W: Write>(w: &mut W, world: &World, ticks_per_sec: f64) -> st
     let mut rw_means = [0.0_f64; bioscape::N_REWARD_KINDS];
     if n > 0 {
         for c in world.cells.iter() {
-            for k in 0..bioscape::N_REWARD_KINDS {
-                rw_means[k] += c.genome.reward_weights[k] as f64;
+            for (m, w) in rw_means.iter_mut().zip(c.genome.reward_weights.iter()) {
+                *m += *w as f64;
             }
         }
-        for k in 0..bioscape::N_REWARD_KINDS {
-            rw_means[k] /= nf;
+        for m in rw_means.iter_mut() {
+            *m /= nf;
         }
     }
     // Sprint 140: mean L2 norm across w1 rows of all cells. Synaptic
@@ -721,15 +691,11 @@ pub fn write_stats<W: Write>(w: &mut W, world: &World, ticks_per_sec: f64) -> st
     // Axis C morphogenesis diagnostics. `cluster_size_max` = largest bonded
     // connected component (organism size). `morphogen_max` = deepest interiority
     // reached (cluster compactness proxy).
-    let morphogen_max = world
-        .morphogen
-        .values()
-        .copied()
-        .fold(0.0_f32, f32::max) as f64;
+    let morphogen_max = world.morphogen.values().copied().fold(0.0_f32, f32::max) as f64;
     let cluster_size_max = largest_bond_cluster(&world.cells) as f64;
     writeln!(
         w,
-        "{},{},{:.2},{:.3},{:.2},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{:.3},{},{},{:.3},{:.3},{:.3},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.2},{},{},{},{:.3},{},{:.3},{:.2},{:.3},{:.3},{:.3},{:.3},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.2},{:.2},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{:.3},{:.3},{:.3},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.1},{},{},{:.3},{:.3},{:.3},{:.3},{:.4},{:.4},{:.4},{:.3},{:.3},{},{:.4},{:.4},{},{:.6},{:.6},{:.4},{:.4},{:.3},{:.4},{:.4},{:.2},{:.2},{:.2},{:.2},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.4},{:.4},{:.3},{:.4},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.2},{},{:.3},{:.3},{:.4},{},{:.3},{:.3},{:.3},{},{},{:.4},{:.4},{:.0},{:.4}",
+        "{},{},{:.2},{:.3},{:.2},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{:.3},{},{},{:.3},{:.3},{:.3},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.2},{},{},{},{:.3},{},{:.3},{:.2},{:.3},{:.3},{:.3},{:.3},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.2},{:.2},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{:.3},{:.3},{:.3},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.1},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.4},{:.4},{:.4},{:.3},{:.3},{},{:.4},{:.4},{},{:.6},{:.6},{:.4},{:.4},{:.3},{:.4},{:.4},{:.2},{:.2},{:.2},{:.2},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.4},{:.4},{:.3},{:.4},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.2},{},{:.3},{:.3},{:.4},{},{:.3},{:.3},{:.3},{},{},{:.4},{:.4},{:.0},{:.4}",
         world.clock.generation,
         n,
         spd_m,
@@ -831,6 +797,7 @@ pub fn write_stats<W: Write>(w: &mut W, world: &World, ticks_per_sec: f64) -> st
         bonded_attack_eff,
         swarm_attack_frac,
         pack_attack_frac,
+        flank_attack_frac,
         // Vibration / mechanosensory diagnostics. Emit is the population's
         // mean motion-driven amplitude per tick; amp + grad_mag are sampled
         // at each cell's position so they reflect what the brain actually
@@ -910,8 +877,11 @@ fn largest_bond_cluster(cells: &[bioscape::Cell]) -> u32 {
     if n == 0 {
         return 0;
     }
-    let idx: std::collections::HashMap<u64, usize> =
-        cells.iter().enumerate().map(|(i, c)| (c.cell_id, i)).collect();
+    let idx: std::collections::HashMap<u64, usize> = cells
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.cell_id, i))
+        .collect();
     let mut parent: Vec<usize> = (0..n).collect();
     fn find(parent: &mut [usize], mut x: usize) -> usize {
         while parent[x] != x {
@@ -1047,8 +1017,7 @@ fn w1_effective_rank_avg(cells: &[Cell]) -> f64 {
             trace += g_ii;
             frob_sq += g_ii * g_ii;
             // Off-diagonal pairs counted twice (G symmetric).
-            for j in (i + 1)..h_n {
-                let row_j = &w1[j];
+            for row_j in w1.iter().take(h_n).skip(i + 1) {
                 let g_ij: f64 = (0..active).map(|k| row_i[k] as f64 * row_j[k] as f64).sum();
                 frob_sq += 2.0 * g_ij * g_ij;
             }
@@ -1213,6 +1182,89 @@ pub fn w1_frobenius_std(cells: &[Cell]) -> f64 {
     var.sqrt()
 }
 
+/// Mean distance from each item to its nearest neighbour: toroidal xy via
+/// min-image, full 3D distance (the grid candidate set is z-band limited, so
+/// an xy-only metric would not match it). Grid lookup with an expanding
+/// radius: start at GRID_CELL_SIZE and double until a neighbour turns up or
+/// the radius exceeds the world diagonal — typical nn dist is < 50, so the
+/// first pass almost always succeeds. Items without a neighbour count as 0.
+fn mean_nearest_neighbor_distance(positions: &[[f32; 3]]) -> f64 {
+    let n = positions.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let mut grid: SpatialGrid<usize, ()> = SpatialGrid::new(GRID_CELL_SIZE, WORLD_HALF);
+    grid.rebuild(positions.iter().enumerate().map(|(i, p)| (i, *p, ())));
+    let world_diag = (4.0
+        * (WORLD_HALF[0] * WORLD_HALF[0]
+            + WORLD_HALF[1] * WORLD_HALF[1]
+            + WORLD_HALF[2] * WORLD_HALF[2]))
+        .sqrt();
+    let mut sum = 0.0_f64;
+    for (i, &pi) in positions.iter().enumerate() {
+        let mut min_d2 = f32::MAX;
+        let mut search_r = GRID_CELL_SIZE;
+        while min_d2 == f32::MAX && search_r <= world_diag {
+            grid.for_each_in_radius_toroidal(pi, search_r, WORLD_HALF, |j, pj, _| {
+                if i == j {
+                    return;
+                }
+                let d = bioscape::min_image_delta(pi, pj, WORLD_HALF);
+                let d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+                if d2 < min_d2 {
+                    min_d2 = d2;
+                }
+            });
+            search_r *= 2.0;
+        }
+        if min_d2 < f32::MAX {
+            sum += min_d2.sqrt() as f64;
+        }
+    }
+    sum / n as f64
+}
+
 #[cfg(test)]
 #[path = "csv_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod nn_dist_tests {
+    use super::mean_nearest_neighbor_distance;
+
+    #[test]
+    fn nn_dist_uses_full_3d_distance() {
+        // B sits 5 units from A in xy but 190 above it; C is 50 away in-plane.
+        // An xy-only metric would call B the nearest to A.
+        let positions = [[0.0, 0.0, -95.0], [5.0, 0.0, 95.0], [50.0, 0.0, -95.0]];
+        let d_ab = (5.0_f64 * 5.0 + 190.0 * 190.0).sqrt();
+        let expected = (50.0 + d_ab + 50.0) / 3.0;
+        let got = mean_nearest_neighbor_distance(&positions);
+        assert!(
+            (got - expected).abs() < 1e-3,
+            "got {got}, expected {expected}"
+        );
+    }
+
+    #[test]
+    fn nn_dist_expanding_radius_reaches_far_z_plane() {
+        // The only neighbour is three z-buckets away: the first 64-unit pass
+        // misses it and the doubling radius has to pick it up.
+        let positions = [[0.0, 0.0, -95.0], [5.0, 0.0, 95.0]];
+        let d_ab = (5.0_f64 * 5.0 + 190.0 * 190.0).sqrt();
+        let got = mean_nearest_neighbor_distance(&positions);
+        assert!((got - d_ab).abs() < 1e-3, "got {got}, expected {d_ab}");
+    }
+
+    #[test]
+    fn nn_dist_wraps_across_world_seam() {
+        let positions = [
+            [-959.0, 0.0, 0.0],
+            [959.0, 0.0, 0.0],
+            [0.0, -539.0, 0.0],
+            [0.0, 539.0, 0.0],
+        ];
+        let got = mean_nearest_neighbor_distance(&positions);
+        assert!((got - 2.0).abs() < 1e-3, "got {got}");
+    }
+}

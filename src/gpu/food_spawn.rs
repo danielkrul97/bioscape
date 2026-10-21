@@ -38,7 +38,7 @@ pub struct FoodSpawnParamsGpu {
     pub food_patch_drift: f32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct FoodSpawnResult {
     pub candidate_positions: Vec<[f32; 3]>,
     pub valid_mask: Vec<u32>,
@@ -68,6 +68,9 @@ pub struct FoodSpawnGpu {
     cell_positions_buf: wgpu::Buffer,
     cell_max_axes_buf: wgpu::Buffer,
     pos_packed: Vec<f32>,
+    /// Attempt count of the dispatch recorded by the last `record` and not
+    /// yet read back by `await_result`.
+    pending_attempts: Option<usize>,
     bg: BindGroupCache,
 }
 
@@ -215,6 +218,7 @@ impl FoodSpawnGpu {
             cell_positions_buf,
             cell_max_axes_buf,
             pos_packed: Vec::new(),
+            pending_attempts: None,
             bg: BindGroupCache::new(),
         })
     }
@@ -259,26 +263,10 @@ impl FoodSpawnGpu {
         cell_hash: &SpatialHashGpu,
         params: FoodSpawnParamsGpu,
     ) -> FoodSpawnResult {
-        assert!(
-            num_attempts <= self.capacity,
-            "food-spawn dispatch overflow"
-        );
         let n_cells = cell_positions.len();
-        assert_eq!(cell_max_axes.len(), n_cells, "max_axes length mismatch");
-        if num_attempts == 0 {
-            return FoodSpawnResult {
-                candidate_positions: Vec::new(),
-                valid_mask: Vec::new(),
-            };
+        if !self.prepare(num_attempts, n_cells, cell_max_axes, params) {
+            return FoodSpawnResult::default();
         }
-
-        let mut params = params;
-        params.num_attempts = num_attempts as u32;
-        params.num_cells = n_cells as u32;
-        self.queue
-            .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
-
-        assert!(n_cells <= self.cell_capacity, "food-spawn cell overflow");
         self.pos_packed.clear();
         self.pos_packed.reserve(n_cells * 3);
         for p in cell_positions {
@@ -290,12 +278,91 @@ impl FoodSpawnGpu {
                 0,
                 bytemuck::cast_slice(&self.pos_packed),
             );
+        }
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("food-spawn-encoder"),
+            });
+        self.record(&mut encoder, num_attempts, cell_hash);
+        self.queue.submit(Some(encoder.finish()));
+        self.await_result()
+    }
+
+    /// Fused-tick variant of `compute`: cell positions are copied on-device
+    /// from `cells_gpu` and the pass + readback copies are recorded into the
+    /// caller's encoder without submitting. `seed_attempts` is still a
+    /// separate call made beforehand. Pair with `await_result` after the
+    /// caller's submit; zero attempts records nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_from_cells(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        cells_gpu: &CellsGpu,
+        num_attempts: usize,
+        n_cells: usize,
+        cell_max_axes: &[f32],
+        cell_hash: &SpatialHashGpu,
+        params: FoodSpawnParamsGpu,
+    ) {
+        if !self.prepare(num_attempts, n_cells, cell_max_axes, params) {
+            return;
+        }
+        if n_cells > 0 {
+            encoder.copy_buffer_to_buffer(
+                cells_gpu.position_buffer(),
+                0,
+                &self.cell_positions_buf,
+                0,
+                (n_cells as u64) * 3 * 4,
+            );
+        }
+        self.record(encoder, num_attempts, cell_hash);
+    }
+
+    /// Validates, writes params and uploads the per-cell max axes. Returns
+    /// `false` when there is nothing to dispatch.
+    fn prepare(
+        &mut self,
+        num_attempts: usize,
+        n_cells: usize,
+        cell_max_axes: &[f32],
+        params: FoodSpawnParamsGpu,
+    ) -> bool {
+        assert!(
+            num_attempts <= self.capacity,
+            "food-spawn dispatch overflow"
+        );
+        assert_eq!(cell_max_axes.len(), n_cells, "max_axes length mismatch");
+        self.pending_attempts = None;
+        if num_attempts == 0 {
+            return false;
+        }
+        assert!(n_cells <= self.cell_capacity, "food-spawn cell overflow");
+
+        let mut params = params;
+        params.num_attempts = num_attempts as u32;
+        params.num_cells = n_cells as u32;
+        self.queue
+            .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
+        if n_cells > 0 {
             self.queue.write_buffer(
                 &self.cell_max_axes_buf,
                 0,
                 bytemuck::cast_slice(cell_max_axes),
             );
         }
+        true
+    }
+
+    /// Records the pass and the readback copies for `num_attempts` attempts.
+    fn record(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        num_attempts: usize,
+        cell_hash: &SpatialHashGpu,
+    ) {
         // candidates / valid_mask are fully overwritten by every thread, so
         // they need no clearing between dispatches.
         let bind_group = self.bg.get(
@@ -315,12 +382,6 @@ impl FoodSpawnGpu {
                 &self.valid_mask_buf,
             ],
         );
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("food-spawn-encoder"),
-            });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("food-spawn-pass"),
@@ -328,15 +389,24 @@ impl FoodSpawnGpu {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, bind_group, &[]);
-            let workgroups = ((num_attempts as u32) + 63) / 64;
+            let workgroups = (num_attempts as u32).div_ceil(64);
             pass.dispatch_workgroups(workgroups, 1, 1);
         }
         let pos_bytes = (num_attempts as u64) * 3 * 4;
         let mask_bytes = (num_attempts as u64) * 4;
         encoder.copy_buffer_to_buffer(&self.candidates_buf, 0, &self.candidates_rb, 0, pos_bytes);
         encoder.copy_buffer_to_buffer(&self.valid_mask_buf, 0, &self.valid_mask_rb, 0, mask_bytes);
-        self.queue.submit(Some(encoder.finish()));
+        self.pending_attempts = Some(num_attempts);
+    }
 
+    /// Map and read the candidates of the last recorded dispatch (blocks
+    /// until the GPU finished it). Empty when nothing was recorded.
+    pub fn await_result(&mut self) -> FoodSpawnResult {
+        let Some(num_attempts) = self.pending_attempts.take() else {
+            return FoodSpawnResult::default();
+        };
+        let pos_bytes = (num_attempts as u64) * 3 * 4;
+        let mask_bytes = (num_attempts as u64) * 4;
         let pos_slice = self.candidates_rb.slice(0..pos_bytes);
         let mask_slice = self.valid_mask_rb.slice(0..mask_bytes);
         pos_slice.map_async(wgpu::MapMode::Read, |_| {});
