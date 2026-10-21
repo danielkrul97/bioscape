@@ -189,6 +189,10 @@ pub struct Cell {
     /// generation, so ids are dense `0..k` but not stable across generations.
     #[serde(default)]
     pub species_id: u32,
+    /// Family key for clonal predation exclusion (see `KIN_KEY_GRACE_TICKS`).
+    /// Founders use their own `cell_id`; offspring inherit via
+    /// `kin_key_for_offspring`.
+    pub kin_key: u64,
 }
 
 fn default_whiskers() -> [f32; WHISKER_COUNT] {
@@ -236,6 +240,16 @@ impl Default for SpikeAttackCache {
 }
 
 impl Cell {
+    /// Kin key handed to offspring, re-keying an old parent to its own id
+    /// so parent, daughters and siblings share a family while distant
+    /// descendants of one founder do not.
+    pub fn kin_key_for_offspring(&mut self) -> u64 {
+        if self.age >= crate::KIN_KEY_GRACE_TICKS {
+            self.kin_key = self.cell_id;
+        }
+        self.kin_key
+    }
+
     pub fn random(
         rng: &mut impl Rng,
         world_half: [f32; 3],
@@ -310,6 +324,7 @@ impl Cell {
             age: 0,
             reproduce_cooldown_ticks: 0,
             cell_id,
+            kin_key: cell_id,
             bonds: [None; MAX_BONDS_PER_CELL],
             bond_rest_cos: [[0.0; MAX_BONDS_PER_CELL]; MAX_BONDS_PER_CELL],
             // Kick around 0.5 (the unstable fixed point of the feedback)

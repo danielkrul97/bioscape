@@ -89,6 +89,13 @@ pub const FOOD_PATCH_DRIFT: f32 = 0.02;
 /// *accelerates* ~4×. Drives population to `MAX_POPULATION` and CPPN toward
 /// `CPPN_MAX_NODES`, so those caps become the new binding constraints.
 pub const NOVELTY_BONUS_WEIGHT: f32 = 0.8;
+/// Experiment (lineage coalescence): clonal predation exclusion keys on a
+/// *family* instead of the founder lineage. A parent older than this many
+/// ticks founds a new family under its own id when it reproduces (re-keying
+/// itself), a younger parent passes its family on. One generation keeps
+/// parent/daughter/sibling protection while a founder lineage that has taken
+/// over the world no longer switches predation off entirely.
+pub const KIN_KEY_GRACE_TICKS: u64 = crate::TICKS_PER_GENERATION;
 
 // Sprint 208: utilization-weighted brain metabolism. There was no brain cost
 // before this sprint, so `hidden_n` drifted neutrally; this adds a *use-based*

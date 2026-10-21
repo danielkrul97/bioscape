@@ -155,10 +155,11 @@ fn bucket_coords_of(pos: vec3<f32>) -> vec3<i32> {
 // its own bonded partners — tissue cells don't cannibalise each other, the
 // precondition for heritable multicellularity to be a net positive.
 @group(0) @binding(21) var<storage, read> bond_partner_idx: array<i32>;
-// Axis C: per-cell lineage id (low 32 bits). Same-lineage cells in contact are
-// one clonal organism — they don't predate each other. Predation only fires in
-// contact, so this protects co-located clusters without over-protecting a
-// lineage that has spread across the world.
+// Axis C: per-cell family key (low 32 bits of `Cell.kin_key`). Close kin in
+// contact — parent, daughters, siblings within `KIN_KEY_GRACE_TICKS` — are one
+// clonal organism and don't predate each other. Keyed on the family rather
+// than the founder lineage so a lineage that has taken over the world does
+// not switch predation off.
 @group(0) @binding(22) var<storage, read> lineage_ids: array<u32>;
 // 2026-10 pack hunting: the device caps storage buffers at 22 per stage, so
 // the flank pass adds no bindings. `energy_gain` / `attacker_gain_sum` are

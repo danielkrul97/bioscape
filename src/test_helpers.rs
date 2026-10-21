@@ -146,6 +146,7 @@ pub fn base_cell() -> Cell {
         age: 0,
         reproduce_cooldown_ticks: 0,
         cell_id: 0,
+        kin_key: 0,
         bonds: [None; MAX_BONDS_PER_CELL],
         bond_rest_cos: [[0.0; MAX_BONDS_PER_CELL]; MAX_BONDS_PER_CELL],
         cell_state: 0.5,

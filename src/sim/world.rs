@@ -78,7 +78,7 @@ const CHECKPOINT_MAGIC: &[u8; 8] = b"BIOSCP01";
 // S203: removed 2 symbiont brain-input slots → BRAIN_INPUTS 86→84, w1 reshaped.
 // S213+: added 1 coop-call sensory slot → BRAIN_INPUTS 84→85, w1 reshaped again.
 // Bonds dropped their stored rest length (they target the touching distance).
-const CHECKPOINT_VERSION: u32 = 15;
+const CHECKPOINT_VERSION: u32 = 16;
 
 /// Sprint 48: serializovatelný snapshot sim state. Skip fields:
 /// - SpatialGrid (rebuild from cells/foods on load)
@@ -3836,7 +3836,7 @@ impl World {
             s.lt_attack_gates.push(cell.genome.attack_gate);
             s.lt_predation_size_ratios
                 .push(cell.genome.predation_size_ratio);
-            s.lt_lineage_ids.push(cell.lineage_id as u32);
+            s.lt_lineage_ids.push(cell.kin_key as u32);
             let mut defense_sum = 0.0_f32;
             let mut bonded = 0usize;
             for bond_opt in cell.bonds.iter() {
@@ -4800,16 +4800,15 @@ impl World {
             let cell_id = self.next_cell_id;
             self.next_cell_id += 1;
             let inherit_pref = self.cells[idx].genome.bond_inherit_pref;
-            {
+            let kin_key = {
                 let parent = &mut self.cells[idx];
                 parent.energy -= parent.genome.birth_energy;
                 parent.reproduce_cooldown_ticks = MATING_COOLDOWN_TICKS;
-            }
-            children.push(crate::make_division_child_no_brain(
-                &self.cells[idx],
-                rng,
-                cell_id,
-            ));
+                parent.kin_key_for_offspring()
+            };
+            let mut child = crate::make_division_child_no_brain(&self.cells[idx], rng, cell_id);
+            child.kin_key = kin_key;
+            children.push(child);
             // Heritable-multicellularity gene: roll whether this daughter keeps
             // a bond to its parent. Always draw so the RNG stream stays
             // well-defined regardless of the pref value.
@@ -4849,6 +4848,11 @@ impl World {
             *sfreq.entry(c.species_id).or_insert(0.0) += inv_n;
             *bfreq.entry(bkey).or_insert(0.0) += inv_n;
         }
+        // Population-mean lineage penalty: dividing by it keeps the term a
+        // *relative* crowding tax, so a single surviving lineage pays 1× (not
+        // 1 + α) and the gate stays neutral once genealogy has coalesced.
+        let lineage_norm = 1.0
+            + crate::LINEAGE_DIVERSITY_ALPHA * freq.values().map(|f| f * f * f).sum::<f32>();
         self.cells
             .iter()
             .enumerate()
@@ -4859,6 +4863,7 @@ impl World {
                 let scaled = reproduce_threshold(
                     c.genome.reproduce_at_energy,
                     f,
+                    lineage_norm,
                     sf,
                     bf,
                     c.genome.birth_energy,
@@ -4935,11 +4940,13 @@ impl World {
             cell_b.energy -= cell_b.genome.birth_energy;
             cell_a.reproduce_cooldown_ticks = MATING_COOLDOWN_TICKS;
             cell_b.reproduce_cooldown_ticks = MATING_COOLDOWN_TICKS;
+            let kin_key = cell_a.kin_key_for_offspring();
             let mut child = if use_gpu_cppn {
                 crate::make_mating_child_no_brain(cell_a, cell_b, rng, child_ids[i])
             } else {
                 crate::make_mating_child(cell_a, cell_b, rng, child_ids[i])
             };
+            child.kin_key = kin_key;
             // Sprint 206: stepping-stone reinjection — a fraction of births
             // adopt a mutated archived elite genome instead of the crossover
             // result. The replaced genome rides the normal birth path, so the
@@ -5125,13 +5132,14 @@ pub fn novelty_reproduce_scale(weight: f32, behavior_freq: f32) -> f32 {
 pub fn reproduce_threshold(
     reproduce_at_energy: f32,
     lineage_freq: f32,
+    lineage_norm: f32,
     species_freq: f32,
     behavior_freq: f32,
     birth_energy: f32,
     capacity: f32,
 ) -> f32 {
     (reproduce_at_energy
-        * (1.0 + crate::LINEAGE_DIVERSITY_ALPHA * lineage_freq * lineage_freq)
+        * ((1.0 + crate::LINEAGE_DIVERSITY_ALPHA * lineage_freq * lineage_freq) / lineage_norm.max(1.0))
         * species_fitness_share_scale(crate::FITNESS_SHARE_PRESSURE, species_freq)
         * novelty_reproduce_scale(crate::NOVELTY_BONUS_WEIGHT, behavior_freq))
     .min(capacity - crate::REPRODUCE_BIRTH_SAFETY_MARGIN)

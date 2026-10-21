@@ -249,7 +249,7 @@ fn reproduce_threshold_clamped_below_capacity() {
     // Worst case: max reproduce_at, fully dominant lineage+species, capacity at
     // the floor. Unclamped this is 250 × 3.0 × 2.5 = 1875, far above the 600 cap.
     let cap = 600.0;
-    let t = reproduce_threshold(250.0, 1.0, 1.0, 1.0, 100.0, cap);
+    let t = reproduce_threshold(250.0, 1.0, 1.0, 1.0, 1.0, 100.0, cap);
     assert!(
         t < cap,
         "threshold {t} must be reachable within capacity {cap}"
@@ -259,8 +259,8 @@ fn reproduce_threshold_clamped_below_capacity() {
 #[test]
 fn reproduce_threshold_common_pays_more_than_rare() {
     let cap = 1920.0;
-    let rare = reproduce_threshold(200.0, 0.1, 0.1, 1.0, 80.0, cap);
-    let common = reproduce_threshold(200.0, 0.8, 0.8, 1.0, 80.0, cap);
+    let rare = reproduce_threshold(200.0, 0.1, 1.0, 0.1, 1.0, 80.0, cap);
+    let common = reproduce_threshold(200.0, 0.8, 1.0, 0.8, 1.0, 80.0, cap);
     assert!(common > rare);
 }
 
@@ -268,7 +268,7 @@ fn reproduce_threshold_common_pays_more_than_rare() {
 fn reproduce_threshold_floored_above_birth_energy() {
     // Heavy novelty discount must not drop the threshold below birth_energy, or
     // a parent would die giving birth.
-    let t = reproduce_threshold(80.0, 0.0, 0.0, 0.0, 60.0, 1920.0);
+    let t = reproduce_threshold(80.0, 0.0, 1.0, 0.0, 0.0, 60.0, 1920.0);
     assert!(t > 60.0);
 }
 

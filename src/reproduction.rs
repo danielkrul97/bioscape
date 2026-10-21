@@ -178,6 +178,7 @@ pub fn make_mating_child_no_brain(
         pitch: 0.0,
         lineage_id: parent_a.lineage_id,
         lineage_birth_gen: parent_a.lineage_birth_gen,
+        kin_key: parent_a.kin_key,
         last_inputs: [0.0; BRAIN_INPUTS],
         last_hidden: [0.0; BRAIN_HIDDEN],
         last_outputs: [0.0; BRAIN_OUTPUTS],
