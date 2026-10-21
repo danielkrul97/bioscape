@@ -33,6 +33,7 @@ pub(super) fn update_stats_overlay(
     text: Single<&mut Text, With<StatsText>>,
     stats_root: Single<&Node, With<StatsRoot>>,
     mut lineages_scratch: Local<FxHashSet<u64>>,
+    mut species_scratch: Local<FxHashSet<u32>>,
     ghosts: Query<&Visibility, With<LysisGhost>>,
     mut refresh_accum: Local<f32>,
 ) {
@@ -81,6 +82,8 @@ pub(super) fn update_stats_overlay(
     let mut vib_samples = 0usize;
     lineages_scratch.clear();
     let lineages = &mut *lineages_scratch;
+    species_scratch.clear();
+    let species = &mut *species_scratch;
     let mut oldest_age: u64 = 0;
     let current_gen = clock.0.generation;
     let world = &sim_world.0;
@@ -121,6 +124,7 @@ pub(super) fn update_stats_overlay(
             vib_samples += 1;
         }
         lineages.insert(cell.lineage_id);
+        species.insert(cell.species_id);
         let age = current_gen.saturating_sub(cell.lineage_birth_gen);
         if age > oldest_age {
             oldest_age = age;
@@ -128,6 +132,10 @@ pub(super) fn update_stats_overlay(
     }
     let food_count = world.foods.len();
     let lineage_count = lineages.len();
+    // Founder lineages only ever coalesce (ids are inherited, never reissued),
+    // so `lineages` reads 1 after a few hundred generations in any finite
+    // population; CPPN species are the live diversity measure.
+    let species_count = species.len();
 
     let (
         spd_avg,
@@ -187,7 +195,7 @@ pub(super) fn update_stats_overlay(
 
     let mut text = text.into_inner();
     text.0 = format!(
-        "tick     {}\ngen      {}\nepoch    {}\nspeed    {}\ncells    {}\nfood     {}\ndensity  {:.2}\nfps      {:.0}\ngflops   {:.2}\nspd_avg  {:.1}\nspd_dev  {:.2}\nvis_avg  {:.1}\nvis_dev  {:.2}\ntrn_avg  {:.2}\nlen_avg  {:.2}\nwid_avg  {:.2}\nasp_avg  {:.2}\nasp_dev  {:.2}\nspk_avg  {:.2}\nspk_max  {:.2}\ne_avg    {:.1}\nlineages {}\noldest   {}\nlysis    {}\nvib_emit {:.3}\nvib_amp  {:.4}\nvib_grad {:.5}",
+        "tick     {}\ngen      {}\nepoch    {}\nspeed    {}\ncells    {}\nfood     {}\ndensity  {:.2}\nfps      {:.0}\ngflops   {:.2}\nspd_avg  {:.1}\nspd_dev  {:.2}\nvis_avg  {:.1}\nvis_dev  {:.2}\ntrn_avg  {:.2}\nlen_avg  {:.2}\nwid_avg  {:.2}\nasp_avg  {:.2}\nasp_dev  {:.2}\nspk_avg  {:.2}\nspk_max  {:.2}\ne_avg    {:.1}\nlineages {}\nspecies  {}\noldest   {}\nlysis    {}\nvib_emit {:.3}\nvib_amp  {:.4}\nvib_grad {:.5}",
         clock.0.tick,
         clock.0.generation,
         clock.0.epoch,
@@ -210,6 +218,7 @@ pub(super) fn update_stats_overlay(
         spk_max,
         e_avg,
         lineage_count,
+        species_count,
         oldest_age,
         lysis_active,
         vib_emit_avg,
