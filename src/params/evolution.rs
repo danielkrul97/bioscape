@@ -13,6 +13,18 @@
 // (genealogical collapse to ~4 lineages); a finer threshold splits species
 // earlier so the fitness-sharing gate protects more nascent niches.
 pub const CPPN_SPECIATION_THRESHOLD: f32 = 0.6;
+/// Dynamic NEAT-style threshold control: after each classification the
+/// threshold moves by `SPECIATION_THRESHOLD_STEP` toward keeping the species
+/// count inside `SPECIES_TARGET × (1 ± SPECIES_TARGET_BAND)`. A fixed
+/// threshold cannot work here because CPPNs keep growing (distances drift
+/// upward), so a value tuned at gen 10 yields 700+ species of 1500 cells by
+/// gen 40 and the species fitness-sharing gate goes neutral.
+/// `CPPN_SPECIATION_THRESHOLD` is only the starting value.
+pub const SPECIES_TARGET: usize = 24;
+pub const SPECIES_TARGET_BAND: f32 = 0.25;
+pub const SPECIATION_THRESHOLD_STEP: f32 = 0.1;
+pub const SPECIATION_THRESHOLD_MIN: f32 = 0.05;
+pub const SPECIATION_THRESHOLD_MAX: f32 = 8.0;
 
 /// Sprint 205: fitness-sharing pressure on the reproduction energy threshold.
 /// A cell in a species holding fraction `sf` of the population reproduces only

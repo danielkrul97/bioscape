@@ -1930,13 +1930,13 @@ fn diverse_cppns(seed: u64, founders: usize, per_founder: usize, steps: usize) -
 }
 
 /// The pre-rewrite greedy clustering, evaluated with the reference metric.
-fn reference_classify(cppns: &[Cppn]) -> Vec<u32> {
+fn reference_classify(cppns: &[Cppn], threshold: f32) -> Vec<u32> {
     let mut reps: Vec<Cppn> = Vec::new();
     let mut ids = Vec::with_capacity(cppns.len());
     for c in cppns {
         let found = reps
             .iter()
-            .position(|r| Cppn::compatibility_distance_reference(c, r) < CPPN_SPECIATION_THRESHOLD);
+            .position(|r| Cppn::functional_compatibility_distance(c, r) < threshold);
         let sid = found.unwrap_or_else(|| {
             reps.push(*c);
             reps.len() - 1
@@ -1976,7 +1976,7 @@ fn cppn_compatibility_distance_lower_bound_never_exceeds_distance() {
                 lb <= d + 1e-6,
                 "pair ({i},{j}): lower bound {lb} > distance {d}"
             );
-            let direct = Cppn::compatibility_distance(&pop[i], &pop[j]);
+            let direct = Cppn::functional_compatibility_distance(&pop[i], &pop[j]);
             assert!(
                 (d - direct).abs() < 1e-6,
                 "index vs direct: {d} vs {direct}"
@@ -2044,9 +2044,12 @@ fn classify_species_matches_reference_greedy() {
         c.genome.cppn = pop[i % pop.len()];
     }
     let cppns: Vec<Cppn> = world.cells.iter().map(|c| c.genome.cppn).collect();
+    // `World::new` already classified once and adapted the threshold; the
+    // reference must use the value this call will see.
+    let threshold = world.speciation_threshold;
     world.classify_species();
     let got: Vec<u32> = world.cells.iter().map(|c| c.species_id).collect();
-    let expect = reference_classify(&cppns);
+    let expect = reference_classify(&cppns, threshold);
     assert_eq!(got, expect);
     let n_species = expect.iter().max().unwrap() + 1;
     assert!(
@@ -2077,9 +2080,12 @@ fn classify_species_parallel_path_matches_reference_greedy() {
         c.genome.cppn = pop[i % pop.len()];
     }
     let cppns: Vec<Cppn> = world.cells.iter().map(|c| c.genome.cppn).collect();
+    // `World::new` already classified once and adapted the threshold; the
+    // reference must use the value this call will see.
+    let threshold = world.speciation_threshold;
     world.classify_species();
     let got: Vec<u32> = world.cells.iter().map(|c| c.species_id).collect();
-    let expect = reference_classify(&cppns);
+    let expect = reference_classify(&cppns, threshold);
     assert_eq!(got, expect);
     let n_species = expect.iter().max().unwrap() + 1;
     assert!(
@@ -2109,6 +2115,7 @@ fn classify_species_bench_many_species() {
     }
     let n = world.cells.len();
     let t = std::time::Instant::now();
+    let threshold = world.speciation_threshold;
     world.classify_species();
     let dt = t.elapsed();
     let n_species = world.cells.iter().map(|c| c.species_id).max().unwrap() + 1;
@@ -2118,7 +2125,7 @@ fn classify_species_bench_many_species() {
     );
     let cppns: Vec<Cppn> = world.cells.iter().map(|c| c.genome.cppn).collect();
     let t = std::time::Instant::now();
-    let expect = reference_classify(&cppns);
+    let expect = reference_classify(&cppns, threshold);
     eprintln!(
         "reference greedy (old implementation): {:.1} ms",
         t.elapsed().as_secs_f64() * 1e3
@@ -2278,4 +2285,181 @@ fn pool_bond_messages_reads_dedicated_message_outputs() {
     assert_eq!(b2[HANDSHAKE_A_OUTPUT], INNATE_HANDSHAKE_A_BIAS);
     assert_eq!(b2[BOND_MSG_OUTPUT_BASE], 0.0);
     assert_eq!(b2[BOND_MSG_OUTPUT_BASE + 1], 0.0);
+}
+
+// ─── diversity mechanics (lineage coalescence fix) ───────────────────────────
+
+#[test]
+fn functional_distance_ignores_disabled_and_dead_links() {
+    let mut rng = StdRng::seed_from_u64(1234);
+    let a = Cppn::random(&mut rng);
+    // Bloat `b` with a disabled copy of a link and a dead-end node that only
+    // feeds itself from an input (never reaches an output).
+    let mut b = a;
+    let last = b.num_links as usize;
+    let mut dead = b.links[0].unwrap();
+    dead.innovation = b.next_innovation;
+    dead.enabled = false;
+    b.links[last] = Some(dead);
+    b.num_links += 1;
+    b.next_innovation += 1;
+    let node_id = b.nodes[..b.num_nodes as usize]
+        .iter()
+        .flatten()
+        .map(|n| n.id)
+        .max()
+        .unwrap()
+        + 1;
+    b.nodes[b.num_nodes as usize] = Some(crate::CppnNode {
+        id: node_id,
+        activation: crate::ActivationFn::Linear,
+        bias: 0.0,
+        layer: 1,
+    });
+    b.num_nodes += 1;
+    let input_id = b.nodes[0].unwrap().id;
+    b.links[last + 1] = Some(crate::CppnLink {
+        innovation: b.next_innovation,
+        from: input_id,
+        to: node_id,
+        weight: 0.7,
+        enabled: true,
+    });
+    b.num_links += 1;
+    b.next_innovation += 1;
+
+    let full = Cppn::compatibility_distance(&a, &b);
+    let functional = Cppn::functional_compatibility_distance(&a, &b);
+    assert!(full > 0.0, "raw metric sees the bloat: {full}");
+    assert_eq!(functional, 0.0, "functional metric must ignore it");
+    assert_eq!(b.functional_link_count(), a.functional_link_count());
+    assert_eq!(b.functional_node_count(), a.functional_node_count());
+    assert!(b.num_links > a.num_links && b.num_nodes > a.num_nodes);
+}
+
+#[test]
+fn functional_distance_self_is_zero_and_grows_with_weight_mutation() {
+    let mut rng = StdRng::seed_from_u64(77);
+    let a = Cppn::random(&mut rng);
+    assert_eq!(Cppn::functional_compatibility_distance(&a, &a), 0.0);
+    let mut b = a;
+    for _ in 0..5 {
+        b.mutate_weight(&mut rng, 1.0);
+    }
+    assert!(Cppn::functional_compatibility_distance(&a, &b) > 0.0);
+}
+
+#[test]
+fn population_index_speciates_on_functional_genes() {
+    let mut rng = StdRng::seed_from_u64(5);
+    let a = Cppn::random(&mut rng);
+    let mut b = a;
+    let last = b.num_links as usize;
+    let mut dead = b.links[0].unwrap();
+    dead.innovation = b.next_innovation;
+    dead.enabled = false;
+    b.links[last] = Some(dead);
+    b.num_links += 1;
+    let index = crate::CppnPopulationIndex::build([&a, &b].into_iter());
+    assert_eq!(index.distance(0, 1), 0.0);
+    assert!(index.same_content(0, 1));
+}
+
+#[test]
+fn adapt_speciation_threshold_tracks_target_band() {
+    use crate::sim::adapt_speciation_threshold;
+    let t = 1.0;
+    assert!(
+        adapt_speciation_threshold(t, 700, 24) > t,
+        "too many species → raise"
+    );
+    assert!(
+        adapt_speciation_threshold(t, 2, 24) < t,
+        "too few species → lower"
+    );
+    assert_eq!(
+        adapt_speciation_threshold(t, 24, 24),
+        t,
+        "inside band → hold"
+    );
+    assert_eq!(
+        adapt_speciation_threshold(t, 29, 24),
+        t,
+        "upper band edge holds"
+    );
+    assert_eq!(
+        adapt_speciation_threshold(t, 19, 24),
+        t,
+        "lower band edge holds"
+    );
+    let mut hi = t;
+    for _ in 0..200 {
+        hi = adapt_speciation_threshold(hi, 1000, 24);
+    }
+    assert_eq!(hi, crate::SPECIATION_THRESHOLD_MAX);
+    let mut lo = t;
+    for _ in 0..200 {
+        lo = adapt_speciation_threshold(lo, 1, 24);
+    }
+    assert_eq!(lo, crate::SPECIATION_THRESHOLD_MIN);
+}
+
+#[test]
+fn kin_key_young_parent_shares_family_old_parent_refounds() {
+    let mut rng = StdRng::seed_from_u64(9);
+    let mut grandmother = Cell::random(&mut rng, crate::WORLD_HALF, 1, 0, 1);
+    assert_eq!(grandmother.kin_key, 1, "founders key on their own id");
+    grandmother.age = crate::KIN_KEY_GRACE_TICKS; // old enough to refound
+    let family = grandmother.kin_key_for_offspring();
+    assert_eq!(family, 1);
+    assert_eq!(grandmother.kin_key, 1);
+
+    let mut mother = Cell::random(&mut rng, crate::WORLD_HALF, 1, 0, 2);
+    mother.kin_key = family;
+    mother.age = 0; // young: passes the family on
+    assert_eq!(mother.kin_key_for_offspring(), family);
+    assert_eq!(mother.kin_key, family, "young parent keeps its family");
+
+    mother.age = crate::KIN_KEY_GRACE_TICKS + 1;
+    assert_eq!(
+        mother.kin_key_for_offspring(),
+        2,
+        "old parent founds its own family"
+    );
+    assert_eq!(
+        mother.kin_key, 2,
+        "and re-keys itself so it never eats its daughters"
+    );
+}
+
+#[test]
+fn found_new_lineage_resets_genealogy_to_own_id() {
+    let mut rng = StdRng::seed_from_u64(3);
+    let mut c = Cell::random(&mut rng, crate::WORLD_HALF, 7, 0, 42);
+    c.kin_key = 7;
+    crate::sim::found_new_lineage(&mut c, 120);
+    assert_eq!(c.lineage_id, 42);
+    assert_eq!(c.lineage_birth_gen, 120);
+    assert_eq!(c.kin_key, 42);
+}
+
+#[test]
+fn lineage_tax_is_relative_to_population_mean() {
+    use crate::sim::reproduce_threshold;
+    let cap = 1000.0;
+    // One surviving lineage: f = 1 for everyone, population mean penalty
+    // 1 + α, so the normalized term must be exactly neutral.
+    let alpha = crate::LINEAGE_DIVERSITY_ALPHA;
+    let norm_single = 1.0 + alpha;
+    let single = reproduce_threshold(150.0, 1.0, norm_single, 0.0, 1.0, 50.0, cap);
+    let neutral = reproduce_threshold(150.0, 0.0, 1.0, 0.0, 1.0, 50.0, cap);
+    assert!((single - neutral).abs() < 1e-4, "{single} vs {neutral}");
+    // Two lineages 0.9 / 0.1: the dominant one pays more than the rare one,
+    // and the population-weighted mean of the factors is 1.
+    let norm = 1.0 + alpha * (0.9f32.powi(3) + 0.1f32.powi(3));
+    let dominant = reproduce_threshold(150.0, 0.9, norm, 0.0, 1.0, 50.0, cap);
+    let rare = reproduce_threshold(150.0, 0.1, norm, 0.0, 1.0, 50.0, cap);
+    assert!(dominant > neutral && rare < neutral);
+    let mean_factor = 0.9 * (1.0 + alpha * 0.81) / norm + 0.1 * (1.0 + alpha * 0.01) / norm;
+    assert!((mean_factor - 1.0).abs() < 1e-5, "{mean_factor}");
 }

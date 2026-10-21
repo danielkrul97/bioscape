@@ -284,6 +284,7 @@ pub(super) fn god_mode_handle_action(
             let lineage_id = cell_id;
             let mut cell =
                 Cell::random(&mut rng, half, lineage_id, world.clock.generation, cell_id);
+            bioscape::sim::found_new_lineage(&mut cell, world.clock.generation);
             cell.position = [world_pos.x, world_pos.y, world_pos.z];
             if world.spawn_cell(cell) {
                 info!("god-mode: population now {}", world.cells.len());

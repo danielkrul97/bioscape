@@ -261,6 +261,50 @@ fn count_unmatched(innovation: u32, cutoff: u32, excess: &mut u32, disjoint: &mu
     }
 }
 
+/// Sorted, innovation-unique keys of the *functional* gene set: enabled links
+/// whose endpoints both lie on an input→output path. Disabled splits and
+/// dead-end add_link bloat (which only ever accumulate — there is no remove
+/// mutation) therefore cannot found or separate a species. Returns
+/// `(len, max_innovation)`; `len` doubles as the normalising gene count.
+pub fn functional_link_keys_sorted(
+    cppn: &Cppn,
+    out: &mut [LinkKey; CPPN_MAX_LINKS],
+) -> (usize, u32) {
+    let (from_in, to_out) = cppn.path_masks();
+    let mut order = [(0u32, 0u16); CPPN_MAX_LINKS];
+    let mut n = 0usize;
+    for (slot, l) in cppn.links.iter().take(cppn.num_links as usize).enumerate() {
+        if let Some(l) = l {
+            order[n] = (l.innovation, slot as u16);
+            n += 1;
+        }
+    }
+    order[..n].sort_unstable();
+    let mut len = 0usize;
+    let mut max_inv = 0u32;
+    for i in 0..n {
+        let (inv, slot) = order[i];
+        if i + 1 < n && order[i + 1].0 == inv {
+            continue; // a later link with the same innovation overrides this one
+        }
+        let l = cppn.links[slot as usize]
+            .as_ref()
+            .expect("slot was collected from a Some link above");
+        if !Cppn::link_on_path(l, &from_in, &to_out) {
+            continue;
+        }
+        out[len] = LinkKey {
+            innovation: inv,
+            from: l.from,
+            to: l.to,
+            weight: l.weight,
+        };
+        len += 1;
+        max_inv = max_inv.max(inv);
+    }
+    (len, max_inv)
+}
+
 /// NEAT compatibility distance over two sorted key slices — see
 /// [`Cppn::compatibility_distance`] for the formula. `a_num` / `b_num` are the
 /// raw `num_links` counters, which normalise the gene terms exactly as before.
@@ -349,9 +393,12 @@ struct IndexSpan {
     max_innovation: u32,
 }
 
-/// Link keys of a whole population, built once per `classify_species` so the
-/// O(N × S) comparison loop never touches a `Cppn` again. Contiguous storage,
-/// one `Vec` for all cells.
+/// Functional link keys of a whole population, built once per
+/// `classify_species` so the O(N × S) comparison loop never touches a `Cppn`
+/// again. Contiguous storage, one `Vec` for all cells. Speciation runs over
+/// the functional gene set (`functional_link_keys_sorted`): the raw genome's
+/// bloat would both inflate the normaliser and let inert genes separate
+/// species.
 #[derive(Clone, Debug, Default)]
 pub struct CppnPopulationIndex {
     keys: Vec<LinkKey>,
@@ -364,11 +411,11 @@ impl CppnPopulationIndex {
         let mut spans: Vec<IndexSpan> = Vec::new();
         let mut buf = [LinkKey::ZERO; CPPN_MAX_LINKS];
         for c in cppns {
-            let (len, max_inv) = link_keys_sorted(c, &mut buf);
+            let (len, max_inv) = functional_link_keys_sorted(c, &mut buf);
             spans.push(IndexSpan {
                 start: keys.len() as u32,
                 len: len as u16,
-                num_links: c.num_links,
+                num_links: len as u16,
                 max_innovation: max_inv,
             });
             keys.extend_from_slice(&buf[..len]);
@@ -833,6 +880,98 @@ impl Cppn {
     /// Innovation numbers are per-lineage, so two links only match when
     /// the innovation AND the `(from, to)` pair agree; a same-numbered link
     /// with different endpoints counts as disjoint/excess on both sides.
+    /// Node ids reachable from an input over enabled links, and node ids from
+    /// which an output is reachable. A gene is functional when both hold for
+    /// both endpoints.
+    pub fn path_masks(&self) -> ([bool; CPPN_MAX_NODES], [bool; CPPN_MAX_NODES]) {
+        let mut from_in = [false; CPPN_MAX_NODES];
+        let mut to_out = [false; CPPN_MAX_NODES];
+        for i in 0..CPPN_INPUTS {
+            if let Some(n) = self.nodes[i] {
+                if (n.id as usize) < CPPN_MAX_NODES {
+                    from_in[n.id as usize] = true;
+                }
+            }
+        }
+        for o in 0..CPPN_OUTPUTS {
+            if let Some(n) = self.nodes[CPPN_INPUTS + o] {
+                if (n.id as usize) < CPPN_MAX_NODES {
+                    to_out[n.id as usize] = true;
+                }
+            }
+        }
+        loop {
+            let mut changed = false;
+            for l in self.iter_links() {
+                if !l.enabled {
+                    continue;
+                }
+                let (f, t) = (l.from as usize, l.to as usize);
+                if f >= CPPN_MAX_NODES || t >= CPPN_MAX_NODES {
+                    continue;
+                }
+                if from_in[f] && !from_in[t] {
+                    from_in[t] = true;
+                    changed = true;
+                }
+                if to_out[t] && !to_out[f] {
+                    to_out[f] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        (from_in, to_out)
+    }
+
+    #[inline]
+    fn link_on_path(
+        l: &CppnLink,
+        from_in: &[bool; CPPN_MAX_NODES],
+        to_out: &[bool; CPPN_MAX_NODES],
+    ) -> bool {
+        let (f, t) = (l.from as usize, l.to as usize);
+        l.enabled
+            && f < CPPN_MAX_NODES
+            && t < CPPN_MAX_NODES
+            && from_in[f]
+            && to_out[f]
+            && from_in[t]
+            && to_out[t]
+    }
+
+    /// Enabled links whose both endpoints lie on an input→output path.
+    pub fn functional_link_count(&self) -> u32 {
+        let (from_in, to_out) = self.path_masks();
+        self.iter_links()
+            .filter(|l| Self::link_on_path(l, &from_in, &to_out))
+            .count() as u32
+    }
+
+    /// Nodes on an enabled input→output path — the de-bloated counterpart
+    /// to `num_nodes`.
+    pub fn functional_node_count(&self) -> u32 {
+        let (from_in, to_out) = self.path_masks();
+        self.iter_nodes()
+            .filter(|n| {
+                let id = n.id as usize;
+                id < CPPN_MAX_NODES && from_in[id] && to_out[id]
+            })
+            .count() as u32
+    }
+
+    /// Compatibility distance over the functional gene set only — what
+    /// `classify_species` uses. See `functional_link_keys_sorted`.
+    pub fn functional_compatibility_distance(a: &Cppn, b: &Cppn) -> f32 {
+        let mut ka = [LinkKey::ZERO; CPPN_MAX_LINKS];
+        let mut kb = [LinkKey::ZERO; CPPN_MAX_LINKS];
+        let (la, ma) = functional_link_keys_sorted(a, &mut ka);
+        let (lb, mb) = functional_link_keys_sorted(b, &mut kb);
+        compatibility_distance_keys(&ka[..la], ma, la as u16, &kb[..lb], mb, lb as u16)
+    }
+
     pub fn compatibility_distance(a: &Cppn, b: &Cppn) -> f32 {
         // Allocation-free: both key sets live on the stack. Hot loops that
         // compare one genome against many should use `CppnPopulationIndex`

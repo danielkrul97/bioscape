@@ -116,6 +116,8 @@ pub struct Checkpoint {
     pub maze: Option<(MazeDifficulty, u64)>,
     pub maze_seed_step: u64,
     pub maze_base_seed: u64,
+    /// Adaptive speciation threshold (see `SPECIES_TARGET`).
+    pub speciation_threshold: f32,
 }
 
 /// Sprint 43: per-fáze accumulator (mikrosekundy). World::tick zvyšuje každou
@@ -281,6 +283,9 @@ pub struct World {
     // = pre-sweep behavior (BOND_FOOD_SHARE_FRAC, no kin filter).
     pub share_frac: f32,
     pub kin_filter: bool,
+    /// Current CPPN speciation threshold, adapted every generation toward
+    /// `SPECIES_TARGET` species (`adapt_speciation_threshold`).
+    pub speciation_threshold: f32,
     // Runtime multiplikátory pro intra-species predation experiment sweep.
     // Default 1.0 = baseline behavior. Násobí se na site of use.
     pub predation_gain_mult: f32,
@@ -618,6 +623,7 @@ impl World {
             first_live_event_idx: 0,
             share_frac: crate::BOND_FOOD_SHARE_FRAC,
             kin_filter: false,
+            speciation_threshold: crate::CPPN_SPECIATION_THRESHOLD,
             predation_gain_mult: 1.0,
             predation_drain_mult: 1.0,
             food_factor_mult: 1.0,
@@ -940,6 +946,7 @@ impl World {
             maze: self.obstacles.as_ref().map(|o| (o.difficulty, o.seed)),
             maze_seed_step: self.maze_seed_step,
             maze_base_seed: self.maze_base_seed,
+            speciation_threshold: self.speciation_threshold,
         };
         let mut f = std::fs::File::create(path)?;
         f.write_all(CHECKPOINT_MAGIC)?;
@@ -1066,6 +1073,7 @@ impl World {
             first_live_event_idx: 0,
             share_frac: crate::BOND_FOOD_SHARE_FRAC,
             kin_filter: false,
+            speciation_threshold: chk.speciation_threshold,
             predation_gain_mult: 1.0,
             predation_drain_mult: 1.0,
             food_factor_mult: 1.0,
@@ -1160,7 +1168,7 @@ impl World {
     /// is all the fitness-sharing gate (S205) and the `species_count` diagnostic
     /// need. Reads cppns, writes only `species_id`; touches nothing the sim
     /// integrates, so the simulation stays byte-identical to pre-S204.
-    pub fn classify_species(&mut self) {
+    pub fn classify_species(&mut self) -> usize {
         let t0 = Instant::now();
         let n = self.cells.len();
         // Index every genome once (sorted, innovation-unique link keys); from
@@ -1169,7 +1177,7 @@ impl World {
         // as before — only the cost per generation drops from seconds to
         // milliseconds at hundreds of species.
         let index = crate::CppnPopulationIndex::build(self.cells.iter().map(|c| &c.genome.cppn));
-        let thr = crate::CPPN_SPECIATION_THRESHOLD;
+        let thr = self.speciation_threshold;
         // Representative of each species = index of its founding cell.
         let mut reps: Vec<usize> = Vec::new();
         // Exact shortcut: a genome identical (for the metric) to an already
@@ -1218,6 +1226,7 @@ impl World {
                 self.clock.generation
             );
         }
+        reps.len()
     }
 
     /// Sprint 206: fold the live population into the MAP-Elites archive. For
@@ -1382,7 +1391,12 @@ impl World {
             // Sprint 204: re-cluster into CPPN-compatibility species before this
             // tick's reproduce reads `species_id` (S205 fitness sharing) and the
             // per-gen CSV write counts species. O(N × species), once per gen.
-            self.classify_species();
+            let species = self.classify_species();
+            self.speciation_threshold = adapt_speciation_threshold(
+                self.speciation_threshold,
+                species,
+                crate::SPECIES_TARGET,
+            );
             // Sprint 206: refresh the MAP-Elites archive before this tick's
             // reproduce reads it for stepping-stone reinjection.
             self.update_elite_archive();
@@ -4207,7 +4221,7 @@ impl World {
                     cell.energy += harvested;
                     bonds_copy = cell.bonds;
                     donor_state = cell.cell_state;
-                    donor_lineage = cell.lineage_id;
+                    donor_lineage = cell.kin_key;
                     donor_altruism = cell.genome.altruism_share_frac;
                 }
                 // Sprint 80: donor's cell_state modulates share fraction.
@@ -4231,7 +4245,7 @@ impl World {
                         if let Some(bond) = bond_opt {
                             if let Some(&partner_idx) = id_to_idx.get(&bond.other_cell_id) {
                                 if self.kin_filter
-                                    && self.cells[partner_idx].lineage_id != donor_lineage
+                                    && self.cells[partner_idx].kin_key != donor_lineage
                                 {
                                     continue;
                                 }
@@ -4851,8 +4865,8 @@ impl World {
         // Population-mean lineage penalty: dividing by it keeps the term a
         // *relative* crowding tax, so a single surviving lineage pays 1× (not
         // 1 + α) and the gate stays neutral once genealogy has coalesced.
-        let lineage_norm = 1.0
-            + crate::LINEAGE_DIVERSITY_ALPHA * freq.values().map(|f| f * f * f).sum::<f32>();
+        let lineage_norm =
+            1.0 + crate::LINEAGE_DIVERSITY_ALPHA * freq.values().map(|f| f * f * f).sum::<f32>();
         self.cells
             .iter()
             .enumerate()
@@ -4886,6 +4900,7 @@ impl World {
         matings: &[(usize, usize)],
         rng: &mut impl Rng,
     ) -> Vec<Cell> {
+        let generation = self.clock.generation;
         // Wave K: skip the per-pair `download_brain_at` round-trip — mating
         // only touches `Genome.cppn` (`make_mating_child_no_brain`), so the
         // parent brain isn't actually read here. CPU `Cell.genome.brain`
@@ -4956,6 +4971,11 @@ impl World {
                 let pick = rng.random_range(0..elite_pool.len());
                 child.genome = elite_pool[pick].mutate_no_brain(rng, &crate::MUTATION_CONFIG);
                 child.phenotype = crate::Phenotype::from_genome(&child.genome);
+                // An archived genome re-entering the population is a new
+                // founder: it starts its own lineage and family, so the
+                // genealogy counter keeps reflecting innovation events
+                // instead of decaying to the last surviving founder.
+                found_new_lineage(&mut child, generation);
             }
             children.push(child);
         }
@@ -5139,11 +5159,42 @@ pub fn reproduce_threshold(
     capacity: f32,
 ) -> f32 {
     (reproduce_at_energy
-        * ((1.0 + crate::LINEAGE_DIVERSITY_ALPHA * lineage_freq * lineage_freq) / lineage_norm.max(1.0))
+        * ((1.0 + crate::LINEAGE_DIVERSITY_ALPHA * lineage_freq * lineage_freq)
+            / lineage_norm.max(1.0))
         * species_fitness_share_scale(crate::FITNESS_SHARE_PRESSURE, species_freq)
         * novelty_reproduce_scale(crate::NOVELTY_BONUS_WEIGHT, behavior_freq))
     .min(capacity - crate::REPRODUCE_BIRTH_SAFETY_MARGIN)
     .max(birth_energy + crate::REPRODUCE_BIRTH_SAFETY_MARGIN)
+}
+
+/// NEAT dynamic compatibility threshold: nudge it up when the population
+/// splits into too many species, down when too few, leave it alone inside
+/// the target band. Multiplicative steps keep the adjustment scale-free as
+/// genome distances grow with CPPN size.
+pub fn adapt_speciation_threshold(current: f32, species: usize, target: usize) -> f32 {
+    let target = target.max(1) as f32;
+    let hi = target * (1.0 + crate::SPECIES_TARGET_BAND);
+    let lo = target * (1.0 - crate::SPECIES_TARGET_BAND);
+    let species = species as f32;
+    let next = if species > hi {
+        current * (1.0 + crate::SPECIATION_THRESHOLD_STEP)
+    } else if species < lo {
+        current * (1.0 - crate::SPECIATION_THRESHOLD_STEP)
+    } else {
+        current
+    };
+    next.clamp(
+        crate::SPECIATION_THRESHOLD_MIN,
+        crate::SPECIATION_THRESHOLD_MAX,
+    )
+}
+
+/// Make `child` the founder of a fresh lineage and family (elite reinjection,
+/// god-mode spawns): genealogy ids become its own `cell_id`.
+pub fn found_new_lineage(child: &mut Cell, generation: u64) {
+    child.lineage_id = child.cell_id;
+    child.lineage_birth_gen = generation;
+    child.kin_key = child.cell_id;
 }
 
 /// Sprint 208: utilization-weighted brain metabolism cost for one cell. Sums
