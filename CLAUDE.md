@@ -4,7 +4,7 @@ Cílem výzkumného projektu Bioscape je vytvořit simulaci evoluce, abych pocho
 
 **Architektura:**
 
-- **Engine:** Bevy 0.18 (ECS, 3D rendering přes wgpu — orbit Camera3d, StandardMaterial, sphere mesh + non-uniform scale pro ellipsoid těla). `default-features = false` plus ručně vybraný feature set bez `bevy_gilrs` a `audio` — projekt nepotřebuje gamepad a Bevy built-in audio.
+- **Engine:** Bevy 0.20 (ECS, 3D rendering přes wgpu 30 — orbit Camera3d s úzkou perspektivou, `ExtendedMaterial<StandardMaterial, BioMaterialExt>` + WESL shader `assets/shaders/bio_material.wesl`, sphere mesh + non-uniform scale pro ellipsoid těla). Bevy 0.20 nemá naga_oil: shadery jsou `.wesl` s `import bevy_pbr::render::…;`, per-instance data jdou přes `MeshTag` (viz `src/renderer/visual/tag.rs`). `default-features = false` plus ručně vybraný feature set bez `bevy_gilrs` a `audio` — projekt nepotřebuje gamepad a Bevy built-in audio.
 - **Audio sonifikace vibrací:** renderer-only modul `src/renderer/audio.rs` (Bevy plugin) za Cargo feature `audio` (default on). Otevírá vlastní `cpal` output stream a sonifikuje `VibrationResource` na pozici kamery přes `fundsp` procedurální graph (pink noise → SVF lowpass → stereo pan). Headless ho nikdy nepoužívá. Pro CI / boxy bez `libasound2-dev`: `cargo build --no-default-features --bin headless`. F8 toggle on/off za běhu.
 - **Split kódu:**
   - `src/lib.rs` — sim type definitions (`Cell`, `Genome`, `Bond`, `Spike`, …) + `params/*` `pub const` parametry + `MUTATION_CONFIG` / `PHYSICS_CONFIG`. **Single source of truth** pro renderer i headless — uploaduje se přímo do GPU bufferů. Nové tuneables patří sem.

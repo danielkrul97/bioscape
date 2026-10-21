@@ -26,7 +26,6 @@ pub(super) const DIAG_RENDER_OVERHEAD: DiagnosticPath =
     DiagnosticPath::const_new("sim/render_overhead_ms");
 
 // Renderer-only knobs. Sim parameters live in `bioscape` (lib.rs).
-pub(super) const DEATH_FADE_TICKS: u32 = 30;
 /// Wall-clock budget for sim ticks within one frame. Once spent, the rest of
 /// the fixed-timestep overstep is discarded, so a slow tick never stacks
 /// several catch-up ticks (3 at 1× speed, thousands at the 1000× preset)
@@ -39,29 +38,35 @@ pub(super) const SIM_BUDGET_MS_PER_FRAME: f64 = 40.0;
 #[allow(dead_code)]
 pub(super) const GRID_CELL_SIZE: f32 = 100.0;
 pub(super) const CAMERA_ZOOM_STEP: f32 = 0.1;
-// Sprint 36: orbit Camera3d s ORTHOGRAPHIC projection. Distance je fixní;
-// "zoom" modifikuje ortho scale (= world units per pixel), takže větší zoom
-// out neudělá black void kolem scény (na rozdíl od perspective). Cells stále
-// vypadají jako 3D body díky lighting + tilted angle, jen bez perspective
-// foreshortening.
-/// Fixní vzdálenost camera od target. Pro ortho neovlivňuje velikost cells,
-/// jen znear/zfar clipping plane positioning. 3000 dává dostatek depth bufferu.
-pub(super) const CAMERA_OFFSET_DISTANCE: f32 = 3000.0;
+// Orbit Camera3d with a narrow PERSPECTIVE projection. "Zoom" scales the
+// camera distance, so the feel stays the "scale" zoom of the old orthographic
+// camera while perspective adds a depth cue the darkfield look needs.
+/// Camera→target distance at zoom scale 1.0. With the 26° FOV the visible
+/// height at the initial scale 1.2 is ~1330 world units, i.e. the whole
+/// 1080-unit world plus margin, matching the old ortho framing.
+pub(super) const CAMERA_OFFSET_DISTANCE: f32 = 2400.0;
+pub(super) const CAMERA_FOV_RADIANS: f32 = 26.0_f32 * std::f32::consts::PI / 180.0;
+pub(super) const CAMERA_NEAR: f32 = 1.0;
+/// Far plane covers the deepest zoom-out plus the full world depth.
+pub(super) const CAMERA_FAR: f32 = CAMERA_OFFSET_DISTANCE * CAMERA_SCALE_MAX * 2.5;
+/// Fog starts a bit behind the orbit target and swallows cells well past it,
+/// tracking the camera distance so zoom never fogs the whole scene.
+pub(super) const FOG_START_BEHIND_TARGET: f32 = 150.0;
+pub(super) const FOG_END_BEHIND_TARGET: f32 = 1400.0;
 pub(super) const CAMERA_PITCH_INITIAL: f32 = 0.95; // ~55° from xy plane
-/// Ortho scale (Bevy `OrthographicProjection.scale`): 1 world unit = 1 / scale
-/// pixelů. Initial 1.2 dává mírný margin kolem world bounds (1920×1080 přesně
-/// padne při scale=1.0, +20 % je rezerva pro tilted view).
+/// Zoom factor: camera distance = CAMERA_OFFSET_DISTANCE × scale. Initial
+/// 1.2 gives a small margin around the world bounds; smaller = closer.
 pub(super) const CAMERA_SCALE_INITIAL: f32 = 1.2;
-pub(super) const CAMERA_SCALE_MIN: f32 = 0.2; // hluboký zoom in (~6× větší cells)
-pub(super) const CAMERA_SCALE_MAX: f32 = 2.0; // limit zoom out — vždy dohlédne ke kraji world
-/// Pitch clamp tight near ±π/2 — `looking_at` s up vektorem +Z degeneruje při
-/// pohledu kolmo dolů. 0.05 rad ≈ 2.9° margin.
+pub(super) const CAMERA_SCALE_MIN: f32 = 0.05; // deep zoom in: one cell fills ~1/5 of the view
+pub(super) const CAMERA_SCALE_MAX: f32 = 2.0; // zoom-out limit — world edge stays in view
+/// Pitch clamp tight near ±π/2 — `looking_at` with up vector +Z degenerates
+/// when looking straight down. 0.05 rad ≈ 2.9° margin.
 pub(super) const CAMERA_PITCH_MIN: f32 = 0.05;
 pub(super) const CAMERA_PITCH_MAX: f32 = std::f32::consts::FRAC_PI_2 - 0.05;
-/// Mouse drag → orbit angle delta. Tuned pro 1080p screen — full screen drag
-/// = ~π rotace.
+/// Mouse drag → orbit angle delta. Tuned for a 1080p screen — full screen
+/// drag = ~π rotation.
 pub(super) const ORBIT_SENSITIVITY: f32 = 0.005;
 
-/// Sprint 91: shader asset path pro `BioMaterialExt`. Loaded přes AssetServer
-/// při startu, hot-reload v dev mode.
+/// Shader asset path for `BioMaterialExt` (vertex + fragment). Loaded via
+/// AssetServer at startup, hot-reloaded in dev mode.
 pub(super) const BIO_SHADER_PATH: &str = "shaders/bio_material.wesl";

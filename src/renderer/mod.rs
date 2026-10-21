@@ -20,6 +20,7 @@ mod setup;
 mod sim_config;
 mod stats;
 mod systems;
+mod visual;
 mod world_map;
 
 use camera::*;
@@ -33,6 +34,7 @@ use screencast::*;
 use setup::*;
 use stats::*;
 use systems::*;
+use visual::*;
 
 use diagnostics::{advance_clock, report_frame_diagnostics, sim_view_stale, tick_end, tick_start};
 
@@ -48,6 +50,10 @@ pub fn run() {
     // attributes their cost.
     let no_vsync = std::env::var("BIOSCAPE_NO_VSYNC").is_ok();
     let no_gizmos = std::env::var("BIOSCAPE_NO_GIZMOS").is_ok();
+    // NO_FOOD / NO_SNOW skip the food and marine-snow entities so an A/B run
+    // can attribute their render cost.
+    let no_food = std::env::var("BIOSCAPE_NO_FOOD").is_ok();
+    let no_snow = std::env::var("BIOSCAPE_NO_SNOW").is_ok();
     // Sprint 97 follow-up: in-process screencast (Bevy `Screenshot` API).
     // CLI: `--screencast=<dir>[,fps,duration_secs]` — fps default 1, duration
     // default 300s (= 5 min). PNG sequence; assemble s ffmpeg ven.
@@ -113,13 +119,12 @@ pub fn run() {
     app.init_resource::<gizmos::ShowVibration>()
         .init_resource::<ShowWhiskers>()
         .init_resource::<TickCounter>()
-        // Sprint 36: clear color matchnut s HIGH richness color z `world_map_image`.
-        // Sprint 88: white → ocean blue. Match s DistanceFog color tak aby
-        // fog-fadeout splynul s pozadím (no harsh edges).
-        // Sprint 88.1: bumped up — pre-fix bylo příliš tmavé, scéna prakticky
-        // black. Medium ocean blue drží underwater feel ale zachová viditelnost.
-        .insert_resource(ClearColor(Color::srgb(0.08, 0.18, 0.30)))
-        .init_resource::<AdhesionMaterials>()
+        // Darkfield background; must match the DistanceFog color in `setup`
+        // so fogged cells dissolve into it without an edge.
+        .insert_resource(ClearColor(Color::srgb(0.02, 0.031, 0.059)))
+        .init_resource::<BridgePool>()
+        .init_resource::<FoodPool>()
+        .init_resource::<LysisPool>()
         .init_resource::<OrbitCamera>()
         .insert_resource(Time::<Fixed>::from_hz(FIXED_TIMESTEP_HZ as f64))
         .insert_resource(Clock(SimClock::new(
@@ -151,28 +156,28 @@ pub fn run() {
         //   tick_start  → frame-timing diagnostic open
         //   advance_clock  → renderer's SimClock resource (used by some UI)
         //   sim_tick  → world.tick(&mut rng), all S133-S172 plasticity
-        //   tick_death_fade  → visual fade-out animation pro Dying entities
         //   tick_end  → frame-timing diagnostic close
         .add_systems(
             FixedUpdate,
-            (
-                tick_start,
-                advance_clock,
-                sim_tick,
-                tick_death_fade,
-                tick_end,
-            )
-                .chain(),
+            (tick_start, advance_clock, sim_tick, tick_end).chain(),
         )
         // The visual mirror of `world.cells` runs once per frame (not once
         // per tick: with 2-3 catch-up ticks per frame only the last copy was
         // ever drawn) and only when the sim state it mirrors changed.
         .add_systems(
             Update,
-            (sync_simworld_to_cellentity, sync_transforms, sync_spikes)
+            (
+                sync_simworld_to_cellentity,
+                sync_transforms,
+                sync_spikes,
+                sync_organelles,
+                sync_bridges,
+            )
                 .chain()
                 .run_if(sim_view_stale),
         )
+        // Ambient motion runs every frame regardless of sim progress.
+        .add_systems(Update, animate_lysis)
         .add_systems(
             Update,
             (
@@ -210,12 +215,22 @@ pub fn run() {
                 .before(camera_orbit_input),
         )
         .add_systems(Update, restart_simulation);
+    if !no_food {
+        app.add_systems(
+            Update,
+            sync_food
+                .after(sync_simworld_to_cellentity)
+                .run_if(sim_view_stale),
+        );
+    }
+    if !no_snow {
+        app.add_systems(Update, drift_snow);
+        app.add_systems(Startup, spawn_snow_field.after(setup));
+    }
     if !no_gizmos {
         app.add_systems(
             Update,
             (
-                draw_bond_gizmos,
-                draw_cell_state_gizmos,
                 draw_vibration_gizmos,
                 draw_hazard_pulse_gizmos,
                 draw_whiskers,

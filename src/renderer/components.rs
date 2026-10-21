@@ -1,5 +1,11 @@
 use bevy::prelude::*;
-use bioscape::{Cell, Phenotype, MAX_BONDS_PER_CELL, WHISKER_COUNT};
+use bioscape::{Cell, Phenotype, MAX_BONDS_PER_CELL, TICKS_PER_GENERATION, WHISKER_COUNT};
+
+/// Cells older than this many generations render with full granule density.
+const AGE_SATURATION_GENERATIONS: f32 = 3.0;
+/// `vision_radius` range mapped onto the stigma size (genome init 20..80).
+const VISION_FRAC_MIN: f32 = 20.0;
+const VISION_FRAC_SPAN: f32 = 60.0;
 
 /// The handful of `Cell` fields the renderer draws (~320 B). Mirroring the
 /// whole 46 KB `Cell` (two brain matrices + their traces + the CPPN) into
@@ -15,10 +21,18 @@ pub(super) struct CellView {
     pub(super) phenotype: Phenotype,
     pub(super) bond_partners: [Option<u64>; MAX_BONDS_PER_CELL],
     pub(super) last_whisker_distances: [f32; WHISKER_COUNT],
+    /// energy / reproduce_at_energy, clamped: 1.0 = about to divide.
+    pub(super) energy_frac: f32,
+    pub(super) age_frac: f32,
+    pub(super) vision_frac: f32,
+    pub(super) carnivore: f32,
+    pub(super) shell: f32,
 }
 
 impl From<&Cell> for CellView {
     fn from(c: &Cell) -> Self {
+        let reproduce_at = c.genome.reproduce_at_energy.max(1.0);
+        let age_saturation = AGE_SATURATION_GENERATIONS * TICKS_PER_GENERATION as f32;
         Self {
             position: c.position,
             heading: c.heading,
@@ -29,17 +43,25 @@ impl From<&Cell> for CellView {
             phenotype: c.phenotype,
             bond_partners: c.bonds.map(|b| b.map(|b| b.other_cell_id)),
             last_whisker_distances: c.last_whisker_distances,
+            energy_frac: unit(c.energy / reproduce_at),
+            age_frac: unit(c.age as f32 / age_saturation),
+            vision_frac: unit((c.genome.vision_radius - VISION_FRAC_MIN) / VISION_FRAC_SPAN),
+            carnivore: unit(c.genome.carnivore_score),
+            shell: unit(c.phenotype.shell_thickness),
         }
+    }
+}
+
+fn unit(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
     }
 }
 
 #[derive(Component)]
 pub(super) struct CellEntity(pub(super) CellView);
-
-#[derive(Component)]
-pub(super) struct Dying {
-    pub(super) ticks_left: u32,
-}
 
 /// Marker for entities that have been swap-removed from the alive population
 /// and parked in `CellEntityPool::free_cells` awaiting recycle. The
@@ -50,13 +72,45 @@ pub(super) struct Dying {
 #[derive(Component)]
 pub(super) struct Pooled;
 
-/// Decorative spike rendered as a top-level entity tracking its owner cell.
+/// Bristle rendered as a top-level entity tracking its owner cell.
 /// Avoids ChildOf scale composition with the parent ellipsoid. `slot` selects
 /// which Phenotype.spikes[k] drives the transform.
 #[derive(Component)]
 pub(super) struct SpikeEntity {
     pub(super) owner: Entity,
     pub(super) slot: u8,
+}
+
+/// Child entities of a membrane: both live in the parent's scaled frame and
+/// are counter-scaled by `visual::spawn` so they stay round.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Organelle {
+    Nucleus,
+    Stigma,
+}
+
+#[derive(Component, Clone, Copy)]
+pub(super) struct CellOrganelles {
+    pub(super) nucleus: Entity,
+    pub(super) stigma: Entity,
+}
+
+#[derive(Component)]
+pub(super) struct BridgeEntity;
+
+#[derive(Component)]
+pub(super) struct FoodEntity;
+
+#[derive(Component)]
+pub(super) struct SnowEntity {
+    pub(super) drift: Vec3,
+}
+
+/// Membrane left behind by a dead cell; `visual::lysis` drives it.
+#[derive(Component, Clone, Copy)]
+pub(super) struct LysisGhost {
+    pub(super) progress: f32,
+    pub(super) base_scale: Vec3,
 }
 
 #[derive(Component)]
@@ -82,13 +136,4 @@ pub(super) struct GenerationEnded {
 #[derive(Message, Debug, Clone, Copy)]
 pub(super) struct EpochEnded {
     pub(super) epoch: u64,
-}
-
-/// Sprint 69: snapshot row pro bond gizmo rendering.
-#[derive(Clone, Copy)]
-pub(super) struct BondSnapshot {
-    pub(super) cell_id: u64,
-    pub(super) start: Vec3,
-    pub(super) color: Color,
-    pub(super) partners: [Option<u64>; bioscape::MAX_BONDS_PER_CELL],
 }

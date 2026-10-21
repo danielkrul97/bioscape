@@ -2,23 +2,22 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bioscape::{
     EventCalendar, MazeDifficulty, ShockScheduleConfig, SimClock, GENERATIONS_PER_EPOCH,
-    SPIKE_SLOTS, TICKS_PER_GENERATION, WORLD_HALF, WORLD_MAP_SEED,
+    TICKS_PER_GENERATION, WORLD_HALF, WORLD_MAP_SEED,
 };
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 
-use super::components::{
-    CellEntity, CellView, MazeWallEntity, SpikeEntity, StatsRoot, WorldMapOverlay,
-};
+use super::components::{CellEntity, MazeWallEntity, SpikeEntity, StatsRoot, WorldMapOverlay};
 use super::gizmos::ShowVibration;
 use super::godmode::{GodMenuRoot, GodMode, GodModeState};
-use super::material::{adhesion_material, cell_rotation, cell_scale, BioMaterial};
+use super::material::BioMaterials;
 use super::resources::{
-    AdhesionMaterials, CellEntityLookups, CellEntityPool, CellMesh, CellSlotMap, Clock,
-    ContactProgress, CoopFoodResource, EventCalendarResource, FoodDensityFactor, NextCellId,
-    SimRng, SimWorld, SpikeMaterial, SpikeMesh, TickCounter,
+    CellEntityLookups, CellEntityPool, CellMesh, CellSlotMap, Clock, ContactProgress,
+    CoopFoodResource, EventCalendarResource, FoodDensityFactor, NextCellId, SimRng, SimWorld,
+    TickCounter, VisualMeshes,
 };
 use super::sim_config::SimConfig;
+use super::visual::{spawn_cell_visual, CellVisualAssets};
 
 pub(super) fn speed_input(keys: Res<ButtonInput<KeyCode>>, mut time: ResMut<Time<Virtual>>) {
     if keys.just_pressed(KeyCode::Space) {
@@ -192,14 +191,12 @@ pub(super) fn toggle_maze_world(
 #[derive(SystemParam)]
 pub(super) struct RestartAssets<'w> {
     pub(super) cell_mesh: Res<'w, CellMesh>,
-    pub(super) spike_mesh: Res<'w, SpikeMesh>,
-    pub(super) spike_material: Res<'w, SpikeMaterial>,
+    pub(super) visual_meshes: Res<'w, VisualMeshes>,
+    pub(super) materials: Res<'w, BioMaterials>,
 }
 
 #[derive(SystemParam)]
 pub(super) struct RestartRegistries<'w> {
-    pub(super) adhesion_materials: ResMut<'w, AdhesionMaterials>,
-    pub(super) bio_materials: ResMut<'w, Assets<BioMaterial>>,
     pub(super) slot_map: ResMut<'w, CellSlotMap>,
     pub(super) pool: ResMut<'w, CellEntityPool>,
     pub(super) next_id: ResMut<'w, NextCellId>,
@@ -313,34 +310,13 @@ pub(super) fn restart_simulation(
 
     registries.next_id.0 = new_world.cells.len() as u64;
 
+    let visual_assets = CellVisualAssets {
+        cell_mesh: &assets.cell_mesh.0,
+        bristle_mesh: &assets.visual_meshes.bristle,
+        materials: &assets.materials,
+    };
     for cell in &new_world.cells {
-        let mat = adhesion_material(
-            &mut registries.adhesion_materials,
-            &mut registries.bio_materials,
-            cell.genome.adhesion_type,
-        );
-        let entity = commands
-            .spawn((
-                CellEntity(CellView::from(cell)),
-                Mesh3d(assets.cell_mesh.0.clone()),
-                MeshMaterial3d(mat),
-                Transform::from_xyz(cell.position[0], cell.position[1], cell.position[2])
-                    .with_rotation(cell_rotation(cell.heading, cell.pitch))
-                    .with_scale(cell_scale(&cell.phenotype)),
-            ))
-            .id();
-        for slot in 0..SPIKE_SLOTS as u8 {
-            commands.spawn((
-                SpikeEntity {
-                    owner: entity,
-                    slot,
-                },
-                Mesh3d(assets.spike_mesh.0.clone()),
-                MeshMaterial3d(assets.spike_material.0.clone()),
-                Transform::default(),
-                Visibility::Hidden,
-            ));
-        }
+        let entity = spawn_cell_visual(&mut commands, &visual_assets, cell);
         registries.slot_map.allocate(entity);
     }
 

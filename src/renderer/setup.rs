@@ -1,35 +1,52 @@
 use bevy::camera::Hdr;
 use bevy::image::Image;
-use bevy::pbr::{DistanceFog, FogFalloff};
+use bevy::pbr::DistanceFog;
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use bevy::render::view::Tonemapping;
 use bioscape::{
-    Cell, EventCalendar, ShockScheduleConfig, WorldMap, CELL_RADIUS, INITIAL_CELLS, SPIKE_SLOTS,
-    WORLD_HALF, WORLD_MAP_BASE_RES, WORLD_MAP_BASE_RES_Z, WORLD_MAP_RES, WORLD_MAP_RES_Z,
-    WORLD_MAP_SEED,
+    Cell, EventCalendar, ShockScheduleConfig, WorldMap, CELL_RADIUS, INITIAL_CELLS, WORLD_HALF,
+    WORLD_MAP_BASE_RES, WORLD_MAP_BASE_RES_Z, WORLD_MAP_RES, WORLD_MAP_RES_Z, WORLD_MAP_SEED,
 };
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 use std::time::Duration;
 
-use super::components::{CellEntity, CellView, SpikeEntity, StatsRoot, StatsText, WorldMapOverlay};
-use super::config::CAMERA_OFFSET_DISTANCE;
-use super::material::{adhesion_material, cell_rotation, cell_scale, BioMaterial};
+use super::camera::fog_falloff_for_distance;
+use super::components::{StatsRoot, StatsText, WorldMapOverlay};
+use super::config::{CAMERA_FAR, CAMERA_FOV_RADIANS, CAMERA_NEAR};
+use super::material::BioMaterials;
+use super::material::{create_bio_materials, BioMaterial};
 use super::resources::{
-    AdhesionMaterials, CellMesh, CellSlotMap, EventCalendarResource, OrbitCamera, SimRng, SimWorld,
-    SpikeMaterial, SpikeMesh, WorldExtent,
+    CellMesh, CellSlotMap, EventCalendarResource, OrbitCamera, SimRng, SimWorld, VisualMeshes,
+    WorldExtent,
 };
 use super::sim_config::{SimConfig, CONFIG_FILENAME};
+use super::visual::meshes::bristle_mesh;
+use super::visual::tag::{VisualTag, KIND_FLOOR};
+use super::visual::{spawn_cell_visual, spawn_snow, CellVisualAssets};
 use super::world_map::world_map_image;
+
+/// Floor plane size as a multiple of the world extent.
+const FLOOR_WORLD_MULTIPLE: f32 = 3.0;
+
+/// Stretch UVs around (0.5, 0.5) so the texture's unit square still covers
+/// exactly the world when the plane itself is `factor` times larger.
+fn scale_uvs_about_center(mesh: &mut Mesh, factor: f32) {
+    use bevy::mesh::VertexAttributeValues;
+    if let Some(VertexAttributeValues::Float32x2(uvs)) = mesh.attribute_mut(Mesh::ATTRIBUTE_UV_0) {
+        for uv in uvs.iter_mut() {
+            uv[0] = (uv[0] - 0.5) * factor + 0.5;
+            uv[1] = (uv[1] - 0.5) * factor + 0.5;
+        }
+    }
+}
 
 pub(super) fn setup(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
     mut bio_materials: ResMut<Assets<BioMaterial>>,
     mut images: ResMut<Assets<Image>>,
-    mut adhesion_materials: ResMut<AdhesionMaterials>,
     mut window: Single<&mut Window>,
 ) {
     window.set_maximized(true);
@@ -117,41 +134,38 @@ pub(super) fn setup(
         commands.insert_resource(SimRng(sim_rng));
     }
 
-    // Sprint 36: Camera3d s orthographic projection — "scale" zoom feel bez
-    // perspective void okolo scény. `IsDefaultUiCamera` marker říká
-    // bevy_ui_render ať použije tuto kameru pro UI.
-    // Near/far explicitně dimenzované na CAMERA_OFFSET_DISTANCE — default_3d()
-    // má far ~1000, ale camera je 3000 od target, takže by scéna padla za far
-    // plane a vše by bylo culled.
+    // Camera3d with a narrow perspective projection: zoom scales the orbit
+    // distance (see `OrbitCamera`), so it keeps the "scale" feel of the old
+    // orthographic camera while perspective adds the depth cue the darkfield
+    // look relies on. `IsDefaultUiCamera` tells bevy_ui_render to use it.
     //
-    // Sprint 88: HDR + Bloom + Tonemapping + DistanceFog atmospheric pass.
-    // HDR backbuffer dovolí emissive > 1.0 (cell glow), Bloom rozšíří
-    // bright pixels na soft halos, Tonemapping namapuje HDR rozsah na sRGB.
-    // DistanceFog přidá deep-ocean blue tint na vzdálené objekty (ortho má
-    // limited depth differentiation, ale fade k floor overlay je signifikantní).
-    let initial_orbit = OrbitCamera::default();
+    // HDR + mild Bloom + TonyMcMapface + distance fog. The pigment palette is
+    // no longer fully saturated, so the filmic tonemapper's highlight
+    // desaturation is welcome (Reinhard was kept before only to preserve
+    // saturated primaries). Fog color must match `ClearColor`.
+    let initial_orbit = OrbitCamera::from_env_or_default();
+    // The resource drives the transform every frame, so it must carry the
+    // same initial view as the camera entity.
+    commands.insert_resource(initial_orbit);
     commands.spawn((
         Camera3d::default(),
         Hdr,
-        // Sprint 88.2: TonyMcMapface → AcesFitted (increased saturation), pak
-        // S88.3: AcesFitted → Reinhard. ACES desaturuje brights („brights
-        // desaturate across the spectrum"); Reinhard je jediný tonemapper, kde
-        // „bright primaries and secondaries don't desaturate at all". Tradeoff:
-        // lots of hue shifting v brights (nepatrné posuny barev), ale pro
-        // 8 distinct adhesion hues je full saturation > hue purity.
-        Tonemapping::Reinhard,
-        Bloom::NATURAL,
+        Tonemapping::TonyMcMapface,
+        Bloom {
+            intensity: 0.08,
+            ..Bloom::NATURAL
+        },
         DistanceFog {
-            color: Color::srgb(0.08, 0.18, 0.30),
-            falloff: FogFalloff::ExponentialSquared { density: 0.0002 },
+            color: Color::srgb(0.02, 0.031, 0.059),
+            falloff: fog_falloff_for_distance(initial_orbit.distance()),
             ..default()
         },
         IsDefaultUiCamera,
-        Projection::Orthographic(OrthographicProjection {
-            scale: initial_orbit.scale,
-            near: 0.1,
-            far: CAMERA_OFFSET_DISTANCE * 3.0,
-            ..OrthographicProjection::default_3d()
+        Projection::Perspective(PerspectiveProjection {
+            fov: CAMERA_FOV_RADIANS,
+            near: CAMERA_NEAR,
+            far: CAMERA_FAR,
+            ..default()
         }),
         initial_orbit.transform(),
     ));
@@ -193,86 +207,61 @@ pub(super) fn setup(
         WORLD_MAP_SEED,
     );
 
-    // Sprint 36: WorldMap overlay jako ground plane na z=-half_z-5 (pod cells).
-    // Texture je grayscale richness; v 3D pohledu funguje jako "podlaha" světa.
+    // Sediment floor at z = -half_z - 5 (below every cell). The richness map
+    // feeds the shader as `base_color_texture`; the shader tints it and adds
+    // slow caustics.
     let overlay_image_handle = images.add(world_map_image(&world_map));
-    let overlay_material = materials.add(StandardMaterial {
-        base_color_texture: Some(overlay_image_handle),
-        unlit: true,
-        ..default()
-    });
-    let overlay_mesh = meshes.add(Plane3d::default().mesh().size(2.0 * half[0], 2.0 * half[1]));
+    let bio = create_bio_materials(&mut bio_materials, overlay_image_handle);
+    // Three worlds wide so the plane's own rim stays hidden behind the fog;
+    // the shader fades richness past the world edge. The texture must still
+    // map 1:1 onto the world, hence the UV scale on the plane.
+    let mut floor_mesh = Plane3d::default()
+        .mesh()
+        .size(
+            2.0 * half[0] * FLOOR_WORLD_MULTIPLE,
+            2.0 * half[1] * FLOOR_WORLD_MULTIPLE,
+        )
+        .build();
+    scale_uvs_about_center(&mut floor_mesh, FLOOR_WORLD_MULTIPLE);
+    let overlay_mesh = meshes.add(floor_mesh);
     commands.spawn((
         Mesh3d(overlay_mesh),
-        MeshMaterial3d(overlay_material),
+        MeshMaterial3d(bio.floor.clone()),
+        VisualTag::new(KIND_FLOOR).mesh_tag(),
         Transform::from_xyz(0.0, 0.0, -half[2] - 5.0)
-            // Plane3d defaultně leží v xz; rotujem do xy aby normála ukazovala +z.
+            // Plane3d lies in xz by default; rotate into xy so the normal is +z.
             .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
         WorldMapOverlay,
     ));
 
-    // Sprint 36: cell mesh = unit-radius sphere, scale aplikuje ellipsoid
-    // (length × width × height) per cell.
-    let cell_mesh_handle = meshes.add(Sphere::new(CELL_RADIUS).mesh().ico(2).unwrap());
-    // Spike mesh: unit cone (radius=1, height=1) v Bevy default orientation —
-    // apex +Y, base v origin. Sync system škáluje na (thickness, length, thickness)
-    // a rotuje tak, aby Y axis aligned se spike_direction.
-    let spike_mesh_handle = meshes.add(
-        Cone {
-            radius: 1.0,
-            height: 1.0,
-        }
-        .mesh(),
-    );
-    let spike_material = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.85, 0.10, 0.10),
-        perceptual_roughness: 0.4,
-        metallic: 0.6,
-        ..default()
-    });
+    // Cell mesh = unit sphere of radius CELL_RADIUS; per-cell scale makes the
+    // ellipsoid (length × width × height). The same mesh, counter-scaled, is
+    // the nucleus and the stigma.
+    let cell_mesh_handle = meshes.add(Sphere::new(CELL_RADIUS).mesh().ico(3).unwrap());
+    let visual_meshes = VisualMeshes {
+        bristle: meshes.add(bristle_mesh()),
+        bridge: meshes.add(Cylinder::new(1.0, 1.0).mesh().resolution(14)),
+        food: meshes.add(Sphere::new(1.0).mesh().ico(2).unwrap()),
+        snow: meshes.add(Sphere::new(1.0).mesh().ico(1).unwrap()),
+    };
     let mut rng = rand::rng();
-    let mut initial_cells: Vec<Cell> = Vec::with_capacity(INITIAL_CELLS);
     let mut slot_map = CellSlotMap::default();
+    let assets = CellVisualAssets {
+        cell_mesh: &cell_mesh_handle,
+        bristle_mesh: &visual_meshes.bristle,
+        materials: &bio,
+    };
     for i in 0..INITIAL_CELLS {
-        // Sprint 66: cell_id == lineage_id pro initial pop (1:1 mapping). Po
-        // mating se cell_id čerpá z `NextCellId` resource counteru.
+        // cell_id == lineage_id for the initial population (1:1 mapping).
         let cell = Cell::random(&mut rng, half, i as u64, 0, i as u64);
-        let mat = adhesion_material(
-            &mut adhesion_materials,
-            &mut bio_materials,
-            cell.genome.adhesion_type,
-        );
-        let entity = commands
-            .spawn((
-                CellEntity(CellView::from(&cell)),
-                Mesh3d(cell_mesh_handle.clone()),
-                MeshMaterial3d(mat),
-                Transform::from_xyz(cell.position[0], cell.position[1], cell.position[2])
-                    .with_rotation(cell_rotation(cell.heading, cell.pitch))
-                    .with_scale(cell_scale(&cell.phenotype)),
-            ))
-            .id();
-        for slot in 0..SPIKE_SLOTS as u8 {
-            commands.spawn((
-                SpikeEntity {
-                    owner: entity,
-                    slot,
-                },
-                Mesh3d(spike_mesh_handle.clone()),
-                MeshMaterial3d(spike_material.clone()),
-                Transform::default(),
-                Visibility::Hidden,
-            ));
-        }
+        let entity = spawn_cell_visual(&mut commands, &assets, &cell);
         slot_map.allocate(entity);
-        initial_cells.push(cell);
     }
 
     commands.insert_resource(slot_map);
-    let _ = initial_cells;
     commands.insert_resource(CellMesh(cell_mesh_handle));
-    commands.insert_resource(SpikeMesh(spike_mesh_handle));
-    commands.insert_resource(SpikeMaterial(spike_material));
+    commands.insert_resource(visual_meshes);
+    commands.insert_resource(bio);
 
     commands.insert_resource(EventCalendarResource(event_calendar));
     commands.insert_resource(config);
@@ -317,4 +306,14 @@ pub(super) fn setup_stats_overlay(mut commands: Commands) {
             },
         )],
     ));
+}
+
+/// Marine snow lives outside `setup` so `BIOSCAPE_NO_SNOW` can leave it out.
+pub(super) fn spawn_snow_field(
+    mut commands: Commands,
+    meshes: Res<VisualMeshes>,
+    materials: Res<BioMaterials>,
+) {
+    let mut rng = rand::rng();
+    spawn_snow(&mut commands, &meshes, &materials, &mut rng);
 }

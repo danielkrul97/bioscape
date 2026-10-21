@@ -2,7 +2,7 @@ use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::prelude::*;
 use rustc_hash::FxHashSet;
 
-use super::components::{EpochEnded, GenerationEnded, StatsRoot, StatsText};
+use super::components::{EpochEnded, GenerationEnded, LysisGhost, StatsRoot, StatsText};
 use super::resources::{Clock, FoodDensityFactor, SimWorld};
 
 /// Wall-clock cadence for the stats overlay refresh. The per-cell reduction
@@ -33,6 +33,7 @@ pub(super) fn update_stats_overlay(
     text: Single<&mut Text, With<StatsText>>,
     stats_root: Single<&Node, With<StatsRoot>>,
     mut lineages_scratch: Local<FxHashSet<u64>>,
+    ghosts: Query<&Visibility, With<LysisGhost>>,
     mut refresh_accum: Local<f32>,
 ) {
     // Hidden overlay → nothing reads the reduction or the vibration shadow;
@@ -182,9 +183,11 @@ pub(super) fn update_stats_overlay(
     let flops_per_sec = flops_per_tick as f64 * effective_tps;
     let gflops = flops_per_sec / 1e9;
 
+    let lysis_active = ghosts.iter().filter(|v| **v != Visibility::Hidden).count();
+
     let mut text = text.into_inner();
     text.0 = format!(
-        "tick     {}\ngen      {}\nepoch    {}\nspeed    {}\ncells    {}\nfood     {}\ndensity  {:.2}\nfps      {:.0}\ngflops   {:.2}\nspd_avg  {:.1}\nspd_dev  {:.2}\nvis_avg  {:.1}\nvis_dev  {:.2}\ntrn_avg  {:.2}\nlen_avg  {:.2}\nwid_avg  {:.2}\nasp_avg  {:.2}\nasp_dev  {:.2}\nspk_avg  {:.2}\nspk_max  {:.2}\ne_avg    {:.1}\nlineages {}\noldest   {}\nvib_emit {:.3}\nvib_amp  {:.4}\nvib_grad {:.5}",
+        "tick     {}\ngen      {}\nepoch    {}\nspeed    {}\ncells    {}\nfood     {}\ndensity  {:.2}\nfps      {:.0}\ngflops   {:.2}\nspd_avg  {:.1}\nspd_dev  {:.2}\nvis_avg  {:.1}\nvis_dev  {:.2}\ntrn_avg  {:.2}\nlen_avg  {:.2}\nwid_avg  {:.2}\nasp_avg  {:.2}\nasp_dev  {:.2}\nspk_avg  {:.2}\nspk_max  {:.2}\ne_avg    {:.1}\nlineages {}\noldest   {}\nlysis    {}\nvib_emit {:.3}\nvib_amp  {:.4}\nvib_grad {:.5}",
         clock.0.tick,
         clock.0.generation,
         clock.0.epoch,
@@ -208,6 +211,7 @@ pub(super) fn update_stats_overlay(
         e_avg,
         lineage_count,
         oldest_age,
+        lysis_active,
         vib_emit_avg,
         vib_amp_avg,
         vib_grad_avg,

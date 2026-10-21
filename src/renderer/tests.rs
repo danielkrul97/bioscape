@@ -1,8 +1,10 @@
 use super::config::{
     CAMERA_OFFSET_DISTANCE, CAMERA_PITCH_INITIAL, CAMERA_PITCH_MAX, CAMERA_PITCH_MIN,
-    CAMERA_SCALE_INITIAL,
+    CAMERA_SCALE_INITIAL, CAMERA_SCALE_MAX, CAMERA_SCALE_MIN,
 };
 use super::resources::WorldExtent;
+use super::visual::pigment::PIGMENTS;
+use super::visual::tag::*;
 use super::world_map::{food_multiplier, hazard_drain};
 use super::*;
 use bioscape::{
@@ -14,33 +16,6 @@ const FLT_EPS: f32 = 1e-5;
 
 fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
     (a - b).abs() <= eps
-}
-
-#[test]
-fn adhesion_hue_covers_eight_bins() {
-    let mut seen = std::collections::BTreeSet::new();
-    for ty in 0u8..8 {
-        let h = adhesion_hue(ty);
-        assert!(h >= 0.0 && h < 360.0);
-        seen.insert((h * 1000.0) as i32);
-    }
-    assert_eq!(seen.len(), 8);
-}
-
-#[test]
-fn adhesion_hue_is_modular_on_8() {
-    for ty in 0u8..8 {
-        assert!(approx_eq(adhesion_hue(ty), adhesion_hue(ty + 8), FLT_EPS));
-        assert!(approx_eq(adhesion_hue(ty), adhesion_hue(ty + 16), FLT_EPS));
-    }
-}
-
-#[test]
-fn adhesion_hue_step_is_45_deg() {
-    for ty in 0u8..7 {
-        let delta = adhesion_hue(ty + 1) - adhesion_hue(ty);
-        assert!(approx_eq(delta, 45.0, 1e-3));
-    }
 }
 
 #[test]
@@ -161,31 +136,6 @@ fn orbit_camera_default_uses_initial_constants() {
 }
 
 #[test]
-fn orbit_camera_transform_keeps_distance_constant() {
-    let mut cam = OrbitCamera::default();
-    cam.target = Vec3::new(10.0, 20.0, 0.0);
-    let yaws = [-2.0_f32, -0.5, 0.0, 0.7, 1.5];
-    let pitches = [
-        CAMERA_PITCH_MIN,
-        0.5,
-        CAMERA_PITCH_INITIAL,
-        CAMERA_PITCH_MAX,
-    ];
-    for &yaw in &yaws {
-        for &pitch in &pitches {
-            cam.yaw = yaw;
-            cam.pitch = pitch;
-            let t = cam.transform();
-            let d = (t.translation - cam.target).length();
-            assert!(
-                (d - CAMERA_OFFSET_DISTANCE).abs() < 0.5,
-                "yaw={yaw} pitch={pitch} d={d}"
-            );
-        }
-    }
-}
-
-#[test]
 fn cell_slot_map_allocate_returns_dense_slots() {
     let mut map = CellSlotMap::default();
     let e0 = Entity::from_raw_u32(1).unwrap();
@@ -237,13 +187,6 @@ fn cell_slot_map_release_unknown_entity_is_none() {
     map.allocate(e0);
     assert_eq!(map.release(unknown), None);
     assert_eq!(map.len(), 1);
-}
-
-#[test]
-fn adhesion_materials_default_is_eight_empty_slots() {
-    let cache: AdhesionMaterials = AdhesionMaterials::default();
-    assert_eq!(cache.0.len(), 8);
-    assert!(cache.0.iter().all(|h| h.is_none()));
 }
 
 #[test]
@@ -336,4 +279,179 @@ fn advance_clock_writes_generation_ended_message() {
     assert_eq!(resource_clock.0.generation, 1);
     let msgs = app.world().resource::<Messages<GenerationEnded>>();
     assert_eq!(msgs.len(), 1);
+}
+
+const BIO_SHADER_SRC: &str = include_str!("../../assets/shaders/bio_material.wesl");
+
+fn shader_const(name: &str) -> Option<String> {
+    BIO_SHADER_SRC.lines().find_map(|line| {
+        let line = line.trim();
+        let rest = line.strip_prefix(&format!("const {name}:"))?;
+        let value = rest.split('=').nth(1)?.trim().trim_end_matches(';').trim();
+        Some(value.to_string())
+    })
+}
+
+#[test]
+fn shader_cell_radius_matches_sim_constant() {
+    let value: f32 = shader_const("CELL_RADIUS")
+        .expect("CELL_RADIUS const in shader")
+        .parse()
+        .expect("numeric CELL_RADIUS");
+    assert!(approx_eq(value, bioscape::CELL_RADIUS, FLT_EPS));
+}
+
+#[test]
+fn shader_world_half_matches_sim_constant() {
+    let x: f32 = shader_const("WORLD_HALF_X").unwrap().parse().unwrap();
+    let y: f32 = shader_const("WORLD_HALF_Y").unwrap().parse().unwrap();
+    assert!(approx_eq(x, bioscape::WORLD_HALF[0], FLT_EPS));
+    assert!(approx_eq(y, bioscape::WORLD_HALF[1], FLT_EPS));
+}
+
+#[test]
+fn shader_tag_layout_matches_rust_packing() {
+    // Each field's shift as the shader reads it must agree with `VisualTag`.
+    let probes = [
+        (
+            "energy",
+            "unpack6(tag, 8u)",
+            VisualTag {
+                energy: 1.0,
+                ..VisualTag::new(0)
+            },
+            63u32 << 8,
+        ),
+        (
+            "shell",
+            "unpack6(tag, 14u)",
+            VisualTag {
+                shell: 1.0,
+                ..VisualTag::new(0)
+            },
+            63u32 << 14,
+        ),
+        (
+            "state",
+            "unpack4(tag, 20u)",
+            VisualTag {
+                state: 1.0,
+                ..VisualTag::new(0)
+            },
+            15u32 << 20,
+        ),
+        (
+            "age",
+            "unpack4(tag, 24u)",
+            VisualTag {
+                age: 1.0,
+                ..VisualTag::new(0)
+            },
+            15u32 << 24,
+        ),
+        (
+            "dying",
+            "unpack4(tag, 28u)",
+            VisualTag {
+                dying: 1.0,
+                ..VisualTag::new(0)
+            },
+            15u32 << 28,
+        ),
+    ];
+    for (name, shader_expr, tag, expected) in probes {
+        assert!(
+            BIO_SHADER_SRC.contains(shader_expr),
+            "shader reads {name} via `{shader_expr}`"
+        );
+        assert_eq!(tag.pack(), expected, "rust packing of {name}");
+    }
+    assert!(
+        BIO_SHADER_SRC.contains("(tag >> 4u) & 15u"),
+        "pigment shift"
+    );
+    for (kind_name, kind) in [
+        ("KIND_MEMBRANE", KIND_MEMBRANE),
+        ("KIND_NUCLEUS", KIND_NUCLEUS),
+        ("KIND_STIGMA", KIND_STIGMA),
+        ("KIND_BRISTLE", KIND_BRISTLE),
+        ("KIND_BRIDGE", KIND_BRIDGE),
+        ("KIND_FOOD_PLANT", KIND_FOOD_PLANT),
+        ("KIND_FOOD_CARRION", KIND_FOOD_CARRION),
+        ("KIND_SNOW", KIND_SNOW),
+        ("KIND_FLOOR", KIND_FLOOR),
+    ] {
+        let value: u32 = shader_const(kind_name)
+            .unwrap_or_else(|| panic!("{kind_name} in shader"))
+            .trim_end_matches('u')
+            .parse()
+            .unwrap();
+        assert_eq!(value, kind, "{kind_name}");
+    }
+}
+
+#[test]
+fn shader_pigment_tables_match_rust_palette() {
+    for (i, p) in PIGMENTS.iter().enumerate() {
+        for hex in [p.base, p.nucleus, p.rim] {
+            let r = ((hex >> 16) & 0xFF) as f32 / 255.0;
+            let g = ((hex >> 8) & 0xFF) as f32 / 255.0;
+            let b = (hex & 0xFF) as f32 / 255.0;
+            let needle = format!("vec3<f32>({:.4}, {:.4}, {:.4})", r, g, b);
+            let needle = needle.replace(".0000", ".0").replace("1.0000", "1.0");
+            assert!(
+                BIO_SHADER_SRC.contains(&needle),
+                "pigment {} ({}) color {hex:06x} missing from shader as {needle}",
+                i,
+                p.name
+            );
+        }
+    }
+}
+
+#[test]
+fn orbit_camera_distance_scales_with_zoom() {
+    let mut cam = OrbitCamera::default();
+    cam.target = Vec3::new(10.0, 20.0, 0.0);
+    for &scale in &[
+        CAMERA_SCALE_MIN,
+        0.7,
+        CAMERA_SCALE_INITIAL,
+        CAMERA_SCALE_MAX,
+    ] {
+        cam.scale = scale;
+        for &yaw in &[-2.0_f32, 0.0, 1.5] {
+            for &pitch in &[CAMERA_PITCH_MIN, CAMERA_PITCH_INITIAL, CAMERA_PITCH_MAX] {
+                cam.yaw = yaw;
+                cam.pitch = pitch;
+                let d = (cam.transform().translation - cam.target).length();
+                assert!(
+                    (d - CAMERA_OFFSET_DISTANCE * scale).abs() < 0.5,
+                    "scale={scale} yaw={yaw} pitch={pitch} d={d}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cell_view_fractions_are_unit_range() {
+    use bioscape::{Cell, WORLD_HALF};
+    use rand::SeedableRng;
+    let mut rng = rand::rngs::StdRng::seed_from_u64(11);
+    for i in 0..50 {
+        let mut cell = Cell::random(&mut rng, WORLD_HALF, i, 0, i);
+        cell.energy = (i as f32) * 10.0;
+        cell.age = (i as u64) * 1000;
+        let v = CellView::from(&cell);
+        for f in [
+            v.energy_frac,
+            v.age_frac,
+            v.vision_frac,
+            v.carnivore,
+            v.shell,
+        ] {
+            assert!((0.0..=1.0).contains(&f), "{f}");
+        }
+    }
 }

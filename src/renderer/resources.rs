@@ -4,8 +4,7 @@ use rustc_hash::FxHashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use super::config::{CAMERA_PITCH_INITIAL, CAMERA_SCALE_INITIAL};
-use super::material::BioMaterial;
+use super::config::{CAMERA_OFFSET_DISTANCE, CAMERA_PITCH_INITIAL, CAMERA_SCALE_INITIAL};
 
 #[derive(Resource, Default)]
 pub(super) struct TickCounter {
@@ -179,36 +178,24 @@ impl CellSlotMap {
 #[derive(Resource)]
 pub(super) struct CellMesh(pub(super) Handle<Mesh>);
 
-#[derive(Resource)]
-pub(super) struct SpikeMesh(pub(super) Handle<Mesh>);
+/// Shared unit meshes for the non-cell visuals; instances scale them.
+#[derive(Resource, Clone)]
+pub(super) struct VisualMeshes {
+    pub(super) bristle: Handle<Mesh>,
+    pub(super) bridge: Handle<Mesh>,
+    pub(super) food: Handle<Mesh>,
+    pub(super) snow: Handle<Mesh>,
+}
 
-#[derive(Resource)]
-pub(super) struct SpikeMaterial(pub(super) Handle<StandardMaterial>);
-
-/// Sprint 36: per-lineage material cache. Lineage hue → handle do
-/// `Assets<StandardMaterial>`. Bevy automaticky deduplikuje stejné materialy
-/// na renderer instances draw call.
-///
-/// Sprint 69: keyovaný podle `adhesion_type` (0..ADHESION_TYPE_COUNT) místo
-/// `lineage_id`. 8 distinct hues = vidíš "tribes" na první pohled, jakmile
-/// začne Steinberg sorting (same-type cells gravitují k sobě). Pre-Sprint 69
-/// se barvilo podle lineage_hue (random hue per linii) — ten signal byl
-/// užitečný pro fyzickou separaci, ale přebíjel adhesion clustering. Lineage
-/// info zůstává v HUD + CSV `lineages` count.
-#[derive(Resource, Default)]
-pub(super) struct AdhesionMaterials(pub(super) [Option<Handle<BioMaterial>>; 8]);
-
-/// Sprint 36 orbit camera state. Camera obíhá kolem `target` ve sférických
-/// souřadnicích (yaw + pitch). Distance camera→target je fixní
-/// `CAMERA_OFFSET_DISTANCE`; "zoom" modifikuje `scale` (orthographic projection
-/// scale). Yaw = rotace kolem world Z, pitch = elevace nad xy plochou
-/// (0 = horizon, π/2 = top-down).
+/// Orbit camera state. The camera circles `target` in spherical coordinates
+/// (yaw = rotation around world Z, pitch = elevation above the xy plane:
+/// 0 = horizon, π/2 = top-down) at distance `CAMERA_OFFSET_DISTANCE × scale`.
 #[derive(Resource, Debug, Clone, Copy)]
 pub(super) struct OrbitCamera {
     pub(super) target: Vec3,
     pub(super) yaw: f32,
     pub(super) pitch: f32,
-    /// Orthographic scale (world units per pixel). Menší = zoom in.
+    /// Zoom factor on the camera distance. Smaller = closer.
     pub(super) scale: f32,
 }
 
@@ -224,13 +211,46 @@ impl Default for OrbitCamera {
 }
 
 impl OrbitCamera {
+    /// `BIOSCAPE_CAMERA=<scale>[,<yaw>,<pitch>[,<x>,<y>]]` overrides the
+    /// initial view (screenshot runs on Xvfb can't scroll or drag).
+    pub(super) fn from_env_or_default() -> Self {
+        let mut cam = Self::default();
+        if let Ok(spec) = std::env::var("BIOSCAPE_CAMERA") {
+            let parts: Vec<f32> = spec
+                .split(',')
+                .filter_map(|p| p.trim().parse().ok())
+                .collect();
+            if let Some(&scale) = parts.first() {
+                cam.scale = scale.clamp(
+                    super::config::CAMERA_SCALE_MIN,
+                    super::config::CAMERA_SCALE_MAX,
+                );
+            }
+            if parts.len() >= 3 {
+                cam.yaw = parts[1];
+                cam.pitch = parts[2].clamp(
+                    super::config::CAMERA_PITCH_MIN,
+                    super::config::CAMERA_PITCH_MAX,
+                );
+            }
+            if parts.len() >= 5 {
+                cam.target = Vec3::new(parts[3], parts[4], 0.0);
+            }
+        }
+        cam
+    }
+
+    pub(super) fn distance(&self) -> f32 {
+        CAMERA_OFFSET_DISTANCE * self.scale
+    }
+
     pub(super) fn transform(&self) -> Transform {
         let cos_p = self.pitch.cos();
         let offset = Vec3::new(
             -self.yaw.sin() * cos_p,
             -self.yaw.cos() * cos_p,
             self.pitch.sin(),
-        ) * super::config::CAMERA_OFFSET_DISTANCE;
+        ) * self.distance();
         let pos = self.target + offset;
         Transform::from_translation(pos).looking_at(self.target, Vec3::Z)
     }
