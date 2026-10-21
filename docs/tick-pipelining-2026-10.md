@@ -65,10 +65,18 @@ run-to-run. Legacy cesta je bit-identická s binárkou před změnou.
 | Legacy (`BIOSCAPE_TICK_PIPELINE=0`) vs binárka před změnou, seed 1 × 8 gen | bit-identické CSV (liší se jen `ticks_per_sec`) |
 | Fused 2× stejný seed, 8 gen | bit-identické CSV (liší se jen `ticks_per_sec`) |
 | Shoda per-tick fyziky legacy vs fused (200 buněk, 30 tiků) | pozice zakladatelů ±0,004 jednotky až do první diskrétní události; energie ±2 %; populace ±5 % |
-| Rychlost headless (8 gen, GPU sdílená s testy) | legacy 51 → fused 80 tiků/s (orientační; čisté měření doplnit) |
+| Rychlost headless, GPU volná, seed 1 × 8 gen, průměr gen 4–8 | base (před změnou) 76,5; legacy 77,1; fused 78,3 / 79,8 tiků/s → fused/legacy ×1,02–1,04 (celý běh: 84 → 86–88 tiků/s) |
 | A/B 3 seedy × 30 gen, průměr gen 10–30 (legacy / fused) | cells 1498 / 1499; food 5453 / 5433; predace 5053 / 4662 (rozptyl seedů 3377–6139); bonds_formed 3362 / 2761; energie 51,8 / 49,3; porody 833 / 800; flank 0,50 / 0,50 |
 | Kontrola `bonds_formed` z identického startu, 6 seedů × 3 gen (součet fused/legacy) | gen 1: 0,92; gen 2: 1,06; gen 3: 0,89 — po seedech oběma směry, tedy drift, ne systematický efekt |
-| Renderer tiků/s legacy vs fused | doplnit |
+| Renderer tiků/s legacy vs fused (Xvfb, 100×, gen 2–4, binárka před upgradem; GPU sdílená s druhým rendererem na ploše, util ~97 %) | legacy 25,7 → fused 27,2 tiků/s (×1,06) |
+
+## Výsledek
+Fused tik je korektní (determinismus, parita, agregáty v šumu), ale zrychlení je malé:
+headless ×1,02–1,04, renderer ×1,06. Premisa návrhu (GPU stojí během CPU fází a při
+4–5 čekáních) se nepotvrdila jako dominantní: tik je GPU-bound (~13 ms GPU práce z
+~13 ms tiku), synchronizační latence byla řádově pod 1 ms. Další výkon je v kernelech
+(viz níže), ne v orchestraci. Fused cesta zůstává default, protože je jednodušší
+(jeden wait, žádné re-uploady pozic) a otevírá cestu k překrytí s dalšími CPU fázemi.
 
 ## Otevřené body
 - Overlap v headless je jen s CSV/statistikou generace; skutečné překrytí CPU post-fáze
