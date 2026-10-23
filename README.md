@@ -10,6 +10,21 @@ Build an open-ended system in which meaningful behavior evolves on its own from 
 2. How do bodies and brains arise from cells?
 3. How does intelligence arise from brains?
 
+## Validity notice
+
+Results measured before the October 2026 audit ([`docs/logic-audit-2026-10.md`](docs/logic-audit-2026-10.md)) come from defective physics. The fixes landed on `main` in commit 6651f8b (2026-10-21). Do not compare pre-audit baselines with new runs. Sections marked `[pre-audit]` are kept for history only.
+
+| Audit finding (HIGH) | README section it changes |
+|---|---|
+| #1 World seam blocks all interactions (GPU spatial hash only, introduced 2026-05-09) | Current behavior (2026-05-09), only if its runs used the then-optional GPU path (the README does not say) |
+| #2 `body_dims` stride in `step.wgsl` (introduced in S187, after both README measurements) | — (no README number depends on it) |
+| #3 GPU CPPN decoder skips init jitter (introduced in S191, after both README measurements) | — (no README number depends on it) |
+| #4 Innate output biases applied only in a test constructor | Current behavior (2026-05-09): its CPPN brains had no innate thrust, pheromone or bond bias; the bond numbers are hit most directly |
+| #5 `mutate_activation` mutates CPPN outputs | Current behavior (2026-05-09): every brain-driven number, e.g. attack output share and predation events |
+| #6 Negative field deposits dropped (thermal "cool" patches lost) | — (no README number depends on it) |
+| #7 Spike attack bonus counts dormant spike slots (introduced in S187, after both README measurements) | — (no README number depends on it) |
+| #8 CSV `vib_*` columns one generation stale | — (no README number depends on it) |
+
 ## Architecture
 
 - **Language:** Rust, GPU-only compute
@@ -76,14 +91,16 @@ A scientific-context survey for the project (in Czech, accessible to laypeople t
 
 120+ sprints. Full 3D simulation: ellipsoid morphology (length × width × height + spike), 3D motion (yaw + pitch), gravity with buoyancy, intra-cell predation with attack-gate + gradient exposure based on bond count, mating via pheromone signaling, food clustering in the world map, hazard zones, thermal field (vertical gradient + diurnal/seasonal oscillation, per-cell `thermal_optimum` gene), multi-trophic food (plant / carrion + evolutionary `carnivore_score`), recurrent brain (21 sensory + recurrent inputs × NEAT-grown hidden × 10 outputs, Elman feedback), HyperNEAT CPPN templates, cluster-shared brain pooling across bonded peers (proto-distributed cognition), persistent spring bonds → tissue regime, bistable cell-state, periodic environmental shocks (HazardPulse / ClimateShift / FoodCrash). Headless harness for deterministic batch experiments, 3D renderer with orbit camera (HDR + bloom + fog + procedural bio-textures).
 
-**Performance decade 111–120** delivered **~9× ticks/s @ 2,500 cells**
+**Performance decade 111–120 (historical, CPU build, 2026-05-07)** delivered **~9× ticks/s @ 2,500 cells**
 via target-cpu=native (S111), SIMD brain forward (S112, 2.1×), Bevy
 rayon parallelization (S113, 4.6× per phase), SIMD field diffusion (S117,
 4×), plus PGO infrastructure (S119, opt-in). Baseline on i5-12400F
 (12 threads, target-cpu=native, lto=fat): 1k cells = 2,994 ticks/s,
 2.5k = 1,408, 5k = 598. Detail: [`docs/sprints/111-120-perf.md`](docs/sprints/111-120-perf.md).
 
-**Decade 128–137 (renderer-side perf)** continues: per-system scratch
+The simulation is GPU-only since the `cpu-removal` plan. These numbers do not apply to the current build.
+
+**Decade 128–137 (renderer-side perf, historical, 2026-05-07)** continues: per-system scratch
 reuse in hot loops (Local + persistent Resources, ~30–40 alloc/tick →
 0), GPU full pipeline default-on in the renderer (replaces the
 fragmented S132 path), `eat_food` solo-skip via the sensor cache.
@@ -94,7 +111,7 @@ entirely. Detail: [`docs/cpu-removal.md`](docs/cpu-removal.md).
 
 Detailed sprint-by-sprint status: [`docs/sprints/`](docs/sprints/).
 
-## Current behavior (2026-05-09)
+## Current behavior (2026-05-09) [pre-audit]
 
 After macropredator (Hunter) removal and a parameter sweep that retuned the cell-on-cell regime — scarcer plants (`WORLD_UNITS_PER_FOOD` 2600 → 6500), ×2 predation drain, ×1.5 predation gain, bond food share 1.3 → 2.5 — 30-gen headless runs across 7 seeds show a **bistable system**:
 
@@ -103,7 +120,9 @@ After macropredator (Hunter) removal and a parameter sweep that retuned the cell
 
 Spikes are present but modest (`spike_total_length_avg` 0.4–0.9). Long-run dynamics (>50 gen) and the renderer-side replay are not yet validated.
 
-## Emergent behaviors
+## Emergent behaviors [pre-audit]
+
+Measured at sprint 86, before 120+ sprints and before the audit. Remeasure before you cite.
 
 Measured empirically — three 300-generation headless runs (seeds 0, 1, 42) plus a 5-minute renderer screencast (`screenshots/screencast.mp4`), **at the sprint-86 code state**. Subsequent sprints (87+: thermal sensor + per-cell optimum gene, Hunter brain + evolution, multi-trophic food, gradient hunter exposure, cluster-shared brain pooling, NEAT-style brain growth) changed selection pressure substantially — these findings would need remeasurement against the current code. What selection actually produces, none of it directly coded. Each entry includes a biological analogy.
 
@@ -135,6 +154,12 @@ Measured empirically — three 300-generation headless runs (seeds 0, 1, 42) plu
 12. **Cell-state goes fully selfish** — Sprint 80 `state_avg` drops 0.06 → 0.01 → 0.00; `altruist_frac` follows. The bistable system is bimodal early (`state_dev` ≈ 0.18, both attractors populated) and collapses onto the selfish attractor by gen 200. The 30-generation smoke that showed altruist dominance was a **transient**. *Tragedy of the commons / cheater takeover in microbial communities — without enforcement, free-riders out-compete cooperators every time.*
 
 **Reading these results:** the simulation reliably reproduces predator-driven simplifying dynamics — diversity collapse, signal saturation, sensor abandonment, cooperation breakdown. Mechanisms aimed at multicellularity (food-sharing, phenotypic memory) work as transients but do not yet hold a tissue regime against long-run hunter pressure. The one cooperative-looking pattern that *does* persist — same-type spatial clustering — comes for free from physics, not from any of the explicit cooperation machinery. That gap is the open research question.
+
+### Remeasure
+
+- 3 seeds (0, 1, 42) × 300 gen on post-audit `main`.
+- Replace findings 1–12 with the new numbers, or remove a finding that does not reproduce.
+- Record the commit hash with the numbers.
 
 ## License
 
