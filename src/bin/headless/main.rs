@@ -146,6 +146,11 @@ struct Cli {
     /// the gene, so the RNG stream matches an unlocked run until births differ.
     #[arg(long, value_name = "X")]
     sexual_pref_lock: Option<f32>,
+
+    /// Override `BRAIN_COST_PER_UTIL` (energy per unit of hidden-neuron
+    /// utilization per second); 0 disables the brain metabolism cost.
+    #[arg(long, value_name = "X")]
+    brain_cost_per_util: Option<f32>,
 }
 
 fn parse_maze_lenient(s: &str) -> MazeDifficulty {
@@ -368,6 +373,13 @@ fn main() {
     }
     if let Some(v) = food_mult_override {
         world.food_factor_mult = v;
+    }
+    if let Some(x) = cli.brain_cost_per_util {
+        world.brain_cost_per_util = x.max(0.0);
+        eprintln!(
+            "info: brain_cost_per_util = {:.4}",
+            world.brain_cost_per_util
+        );
     }
     if let Some(x) = cli.sexual_pref_lock {
         world.set_sexual_pref_lock(Some(x));

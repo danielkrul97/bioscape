@@ -374,6 +374,8 @@ pub struct World {
     /// progress; `price_terms` holds the last closed window.
     pub price_window: PriceWindow,
     pub price_terms: [PriceTerms; PRICE_TRAITS],
+    /// Runtime `BRAIN_COST_PER_UTIL` (headless `--brain-cost-per-util`).
+    pub brain_cost_per_util: f32,
 }
 
 /// Traits decomposed by `PriceWindow`, in `PRICE_TRAITS` order.
@@ -674,6 +676,7 @@ impl World {
             xover_count_gen: 0,
             price_window: PriceWindow::default(),
             price_terms: [PriceTerms::default(); PRICE_TRAITS],
+            brain_cost_per_util: crate::BRAIN_COST_PER_UTIL,
         };
         // Fitness sharing reads `species_id` from tick 1; without this the whole
         // founder generation is one pseudo-species at maximum share penalty.
@@ -1132,6 +1135,7 @@ impl World {
             xover_count_gen: 0,
             price_window: PriceWindow::default(),
             price_terms: [PriceTerms::default(); PRICE_TRAITS],
+            brain_cost_per_util: crate::BRAIN_COST_PER_UTIL,
         };
         world.price_window = world.open_price_window();
         Ok(world)
@@ -1315,7 +1319,7 @@ impl World {
                 &cell.last_hidden,
                 cell.genome.brain.hidden_n as usize,
                 crate::BRAIN_UTIL_EPSILON,
-                crate::BRAIN_COST_PER_UTIL,
+                self.brain_cost_per_util,
                 dt,
             );
             cell.energy -= cost;
