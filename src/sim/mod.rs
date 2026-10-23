@@ -8,6 +8,7 @@
 //! (CSV logging, checkpoint serialization, ECS rendering, UI) stay
 //! in the respective binary crates.
 
+pub mod price;
 pub mod world;
 
 pub use world::*;

@@ -125,10 +125,22 @@ pub fn make_mating_child_no_brain(
     rng: &mut impl Rng,
     cell_id: u64,
 ) -> Cell {
+    make_mating_child_no_brain_with_homology(parent_a, parent_b, rng, cell_id).0
+}
+
+/// `make_mating_child_no_brain` plus the CPPN crossover homology census,
+/// taken before mutation so mutation-born links don't count as excess.
+pub fn make_mating_child_no_brain_with_homology(
+    parent_a: &Cell,
+    parent_b: &Cell,
+    rng: &mut impl Rng,
+    cell_id: u64,
+) -> (Cell, CrossoverHomology) {
     // RNG draw order zachovává pre-refactor sekvenci: crossover/mutate FIRST,
     // pak direction. Změna pořadí by porušila CSV identity / reproducibility.
-    let child_genome = Genome::crossover(&parent_a.genome, &parent_b.genome, rng)
-        .mutate_no_brain(rng, &MUTATION_CONFIG);
+    let (crossed, homology) =
+        Genome::crossover_with_homology(&parent_a.genome, &parent_b.genome, rng);
+    let child_genome = crossed.mutate_no_brain(rng, &MUTATION_CONFIG);
     let direction = rng.random_range(0.0..TAU);
     // Sprint 70: cluster-aware jitter. Draw vždycky (i když ho nepoužijeme)
     // — RNG draw order pak zůstane consistent napříč all children, ne jen
@@ -164,7 +176,7 @@ pub fn make_mating_child_no_brain(
         None => mid_pos,
     };
     let child_phenotype = Phenotype::from_genome(&child_genome);
-    Cell {
+    let child = Cell {
         position: pos,
         velocity: [
             direction.cos() * child_genome.max_speed,
@@ -223,7 +235,8 @@ pub fn make_mating_child_no_brain(
         // Sprint 204: inherit the parent's species so newborns don't read as a
         // spurious species-0 between gen-boundary reclassifications.
         species_id: parent_a.species_id,
-    }
+    };
+    (child, homology)
 }
 
 /// S213: asexual (clonal) division — one parent produces a mutated copy of

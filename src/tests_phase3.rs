@@ -509,6 +509,68 @@ fn cppn_crossover_next_innovation_above_max() {
     }
 }
 
+#[test]
+fn cppn_crossover_counts_matched_links() {
+    let mut rng = StdRng::seed_from_u64(81);
+    let a = Cppn::random(&mut rng);
+    let mut b = a;
+    for _ in 0..3 {
+        b.mutate_add_node(&mut rng);
+    }
+    assert!(b.num_links > a.num_links);
+    let (c, h) = Cppn::crossover_with_homology(&a, &b, &mut rng);
+    assert_eq!(h.matched, a.num_links as u32);
+    assert_eq!(h.disjoint, 0);
+    assert_eq!(h.excess, (b.num_links - a.num_links) as u32);
+    assert_eq!(h.links(), c.num_links as u32);
+}
+
+#[test]
+fn cppn_crossover_innovation_collision_is_not_matched() {
+    let mut rng = StdRng::seed_from_u64(83);
+    let base = Cppn::random(&mut rng);
+    let push = |c: &mut Cppn, innovation: u32, from: u32, to: u32| {
+        c.links[c.num_links as usize] = Some(CppnLink {
+            innovation,
+            from,
+            to,
+            weight: 0.1,
+            enabled: true,
+        });
+        c.num_links += 1;
+        c.next_innovation = c.next_innovation.max(innovation + 1);
+    };
+    let inv = base.next_innovation;
+    let (mut a, mut b) = (base, base);
+    // Same innovation number, different endpoints: independent lineages
+    // numbering their own innovations.
+    push(&mut a, inv, 0, CPPN_INPUTS as u32);
+    push(&mut b, inv, 1, CPPN_INPUTS as u32 + 1);
+    push(&mut b, inv + 1, 2, CPPN_INPUTS as u32);
+    let (c, h) = Cppn::crossover_with_homology(&a, &b, &mut rng);
+    assert_eq!(h.matched, base.num_links as u32);
+    assert_eq!(h.disjoint, 1, "colliding innovation {inv}");
+    assert_eq!(h.excess, 1);
+    assert_eq!(h.links(), c.num_links as u32);
+}
+
+#[test]
+fn cppn_crossover_with_homology_keeps_rng_stream() {
+    let mut rng = StdRng::seed_from_u64(85);
+    let a = Cppn::random(&mut rng);
+    let mut b = a;
+    for _ in 0..4 {
+        b.mutate_add_node(&mut rng);
+        b.mutate_add_link(&mut rng, 0.5);
+    }
+    let mut r1 = StdRng::seed_from_u64(9);
+    let mut r2 = StdRng::seed_from_u64(9);
+    let plain = Cppn::crossover(&a, &b, &mut r1);
+    let (counted, _) = Cppn::crossover_with_homology(&a, &b, &mut r2);
+    assert_eq!(format!("{plain:?}"), format!("{counted:?}"));
+    assert_eq!(r1.random::<u64>(), r2.random::<u64>());
+}
+
 // ─── compatibility_distance ─────────────────────────────────────────────────
 
 #[test]

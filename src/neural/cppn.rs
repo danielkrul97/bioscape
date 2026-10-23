@@ -482,6 +482,44 @@ impl CppnPopulationIndex {
     }
 }
 
+/// Classification of a crossover child's links against its two parents, with
+/// the same excess/disjoint cutoff as `compatibility_distance`. A link is
+/// `matched` only when both parents carry its innovation with the same
+/// endpoints — innovation numbers are per-lineage, so a shared number alone
+/// does not make two links homologous.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CrossoverHomology {
+    pub matched: u32,
+    pub disjoint: u32,
+    pub excess: u32,
+}
+
+impl CrossoverHomology {
+    pub fn of(a: &Cppn, b: &Cppn, child: &Cppn) -> Self {
+        let ends = |c: &Cppn| -> rustc_hash::FxHashMap<u32, (u32, u32)> {
+            c.iter_links()
+                .map(|l| (l.innovation, (l.from, l.to)))
+                .collect()
+        };
+        let (ea, eb) = (ends(a), ends(b));
+        let max_inv = |c: &Cppn| c.iter_links().map(|l| l.innovation).max().unwrap_or(0);
+        let cutoff = max_inv(a).min(max_inv(b));
+        let mut h = Self::default();
+        for l in child.iter_links() {
+            match (ea.get(&l.innovation), eb.get(&l.innovation)) {
+                (Some(x), Some(y)) if x == y => h.matched += 1,
+                _ if l.innovation > cutoff => h.excess += 1,
+                _ => h.disjoint += 1,
+            }
+        }
+        h
+    }
+
+    pub fn links(&self) -> u32 {
+        self.matched + self.disjoint + self.excess
+    }
+}
+
 impl Cppn {
     /// Active nodes iterator (skip None slots).
     pub fn iter_nodes(&self) -> impl Iterator<Item = &CppnNode> {
@@ -1041,6 +1079,16 @@ impl Cppn {
     /// inconsistent layers. The merged link set is repaired into a DAG and
     /// the layers are re-derived before the child is returned.
     pub fn crossover(a: &Cppn, b: &Cppn, rng: &mut impl Rng) -> Cppn {
+        Self::crossover_with_homology(a, b, rng).0
+    }
+
+    /// `crossover` plus the homology census of the child's links. Same RNG
+    /// draws as `crossover`.
+    pub fn crossover_with_homology(
+        a: &Cppn,
+        b: &Cppn,
+        rng: &mut impl Rng,
+    ) -> (Cppn, CrossoverHomology) {
         let mut nodes_map: rustc_hash::FxHashMap<u32, CppnNode> = rustc_hash::FxHashMap::default();
         for n in a.iter_nodes() {
             nodes_map.insert(n.id, *n);
@@ -1101,7 +1149,8 @@ impl Cppn {
             out.push_link(l);
         }
         out.recompute_layers();
-        out
+        let homology = CrossoverHomology::of(a, b, &out);
+        (out, homology)
     }
 
     /// Filters a merged, innovation-sorted link list down to a DAG over this

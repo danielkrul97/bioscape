@@ -877,8 +877,17 @@ impl Genome {
     /// (or an explicit `Brain::from_cppn(&genome.cppn)` for non-chained
     /// callers) to fill the brain. Doubles the speed of `make_mating_child`.
     pub fn crossover(a: &Genome, b: &Genome, rng: &mut impl Rng) -> Genome {
-        let child_cppn = Cppn::crossover(&a.cppn, &b.cppn, rng);
-        Genome {
+        Self::crossover_with_homology(a, b, rng).0
+    }
+
+    /// `crossover` plus the CPPN link homology census (`CrossoverHomology`).
+    pub fn crossover_with_homology(
+        a: &Genome,
+        b: &Genome,
+        rng: &mut impl Rng,
+    ) -> (Genome, CrossoverHomology) {
+        let (child_cppn, homology) = Cppn::crossover_with_homology(&a.cppn, &b.cppn, rng);
+        let genome = Genome {
             max_speed: if rng.random::<bool>() {
                 a.max_speed
             } else {
@@ -1165,7 +1174,8 @@ impl Genome {
                 w
             },
         }
-        .clamp_birth_energy()
+        .clamp_birth_energy();
+        (genome, homology)
     }
 }
 

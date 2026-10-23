@@ -281,6 +281,7 @@ fn empty_and_populated_rows_have_same_column_count() {
         .split(',')
         .count();
     assert_eq!(n_full, n_empty);
+    assert_eq!(n_full, CSV_HEADER.split(',').count());
 }
 
 #[test]

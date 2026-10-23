@@ -6,6 +6,7 @@
 //! Logs per-generation stats (cell_count, mean/dev for max_speed/vision/body_size,
 //! food count, density factor) to CSV. Reproducible: same seed → identical run.
 
+use super::price::{PriceTerms, PriceWindow, PRICE_TRAITS};
 use crate::{
     gpu::{
         generate_curl_flow_field, BrainGpu, BrownianGpu, CellsGpu, CollisionGpu, CppnGpu,
@@ -360,6 +361,27 @@ pub struct World {
     /// `brain_act_gpu_full`. Gates the Izhikevich / STDP dispatches, which are
     /// per-lane no-ops for perceptron cells.
     pub izhikevich_count: usize,
+    /// Pins `sexual_pref` on every cell and newborn (sex-vs-division A/B arms).
+    /// Set through `set_sexual_pref_lock` so the live population follows.
+    pub sexual_pref_lock: Option<f32>,
+    /// Per-gen CPPN crossover homology census over matings whose child keeps
+    /// the crossover genome (division self-crosses are trivially homologous,
+    /// elite reinjections discard the crossover).
+    pub xover_matched_gen: u64,
+    pub xover_links_gen: u64,
+    pub xover_count_gen: u64,
+    /// Price decomposition of `price_traits` for the generation window in
+    /// progress; `price_terms` holds the last closed window.
+    pub price_window: PriceWindow,
+    pub price_terms: [PriceTerms; PRICE_TRAITS],
+}
+
+/// Traits decomposed by `PriceWindow`, in `PRICE_TRAITS` order.
+pub fn price_traits(c: &Cell) -> [f64; PRICE_TRAITS] {
+    [
+        c.genome.brain.hidden_n as f64,
+        c.genome.cppn.num_nodes as f64,
+    ]
 }
 
 // `GpuFullScratch` přesunut do `crate::gpu::scratch` (lib) — sdílen mezi
@@ -646,10 +668,17 @@ impl World {
             pending_tick: None,
             swap_pairs_scratch: Vec::new(),
             izhikevich_count: 0,
+            sexual_pref_lock: None,
+            xover_matched_gen: 0,
+            xover_links_gen: 0,
+            xover_count_gen: 0,
+            price_window: PriceWindow::default(),
+            price_terms: [PriceTerms::default(); PRICE_TRAITS],
         };
         // Fitness sharing reads `species_id` from tick 1; without this the whole
         // founder generation is one pseudo-species at maximum share penalty.
         world.classify_species();
+        world.price_window = world.open_price_window();
         world
     }
 
@@ -1015,7 +1044,7 @@ impl World {
         let vibration_mask = obstacles.as_ref().map(|o| {
             o.mask_for_grid([VIBRATION_GRID_RES, VIBRATION_GRID_RES, VIBRATION_GRID_RES_Z])
         });
-        Ok(Self {
+        let mut world = Self {
             cells: chk.cells,
             foods: chk.foods,
             coop_foods: Vec::new(),
@@ -1097,7 +1126,15 @@ impl World {
             pending_tick: None,
             swap_pairs_scratch: Vec::new(),
             izhikevich_count: 0,
-        })
+            sexual_pref_lock: None,
+            xover_matched_gen: 0,
+            xover_links_gen: 0,
+            xover_count_gen: 0,
+            price_window: PriceWindow::default(),
+            price_terms: [PriceTerms::default(); PRICE_TRAITS],
+        };
+        world.price_window = world.open_price_window();
+        Ok(world)
     }
 
     /// Rebuild `active_hazard_events` / `active_climate_events` from the
@@ -1227,6 +1264,21 @@ impl World {
             );
         }
         reps.len()
+    }
+
+    fn open_price_window(&self) -> PriceWindow {
+        PriceWindow::open(self.cells.iter().map(|c| (c.cell_id, price_traits(c))))
+    }
+
+    /// Pin (or release) `sexual_pref` for the whole population, effective
+    /// immediately for live cells and for every later birth.
+    pub fn set_sexual_pref_lock(&mut self, lock: Option<f32>) {
+        self.sexual_pref_lock = lock.map(|x| x.clamp(0.0, 1.0));
+        if let Some(x) = self.sexual_pref_lock {
+            for c in &mut self.cells {
+                c.genome.sexual_pref = x;
+            }
+        }
     }
 
     /// Sprint 206: fold the live population into the MAP-Elites archive. For
@@ -1400,6 +1452,10 @@ impl World {
             // Sprint 206: refresh the MAP-Elites archive before this tick's
             // reproduce reads it for stepping-stone reinjection.
             self.update_elite_archive();
+            self.price_terms = self
+                .price_window
+                .close(self.cells.iter().map(|c| (c.cell_id, price_traits(c))));
+            self.price_window = self.open_price_window();
         }
 
         self.update_fields(dt);
@@ -4610,6 +4666,21 @@ impl World {
         to_spawn.extend(division_children);
         let n_births = to_spawn.len();
         self.births_gen += n_births as u64;
+        if let Some(x) = self.sexual_pref_lock {
+            for child in &mut to_spawn {
+                child.genome.sexual_pref = x;
+            }
+        }
+        let birth_parents = matings
+            .iter()
+            .copied()
+            .chain(asexual.iter().map(|&p| (p, p)));
+        for (child, (a, b)) in to_spawn.iter().zip(birth_parents) {
+            let (za, zb) = (price_traits(&self.cells[a]), price_traits(&self.cells[b]));
+            let mid = std::array::from_fn(|k| 0.5 * (za[k] + zb[k]));
+            self.price_window
+                .record_birth(child.cell_id, mid, price_traits(child));
+        }
 
         // Sprint 135: credit both parents with `MateSignalAccepted` before
         // appending children — parent indices and GPU trace slots are still
@@ -4956,10 +5027,13 @@ impl World {
             cell_a.reproduce_cooldown_ticks = MATING_COOLDOWN_TICKS;
             cell_b.reproduce_cooldown_ticks = MATING_COOLDOWN_TICKS;
             let kin_key = cell_a.kin_key_for_offspring();
-            let mut child = if use_gpu_cppn {
-                crate::make_mating_child_no_brain(cell_a, cell_b, rng, child_ids[i])
+            let (mut child, homology) = if use_gpu_cppn {
+                crate::make_mating_child_no_brain_with_homology(cell_a, cell_b, rng, child_ids[i])
             } else {
-                crate::make_mating_child(cell_a, cell_b, rng, child_ids[i])
+                (
+                    crate::make_mating_child(cell_a, cell_b, rng, child_ids[i]),
+                    crate::CrossoverHomology::default(),
+                )
             };
             child.kin_key = kin_key;
             // Sprint 206: stepping-stone reinjection — a fraction of births
@@ -4976,6 +5050,10 @@ impl World {
                 // genealogy counter keeps reflecting innovation events
                 // instead of decaying to the last surviving founder.
                 found_new_lineage(&mut child, generation);
+            } else {
+                self.xover_matched_gen += homology.matched as u64;
+                self.xover_links_gen += homology.links() as u64;
+                self.xover_count_gen += 1;
             }
             children.push(child);
         }

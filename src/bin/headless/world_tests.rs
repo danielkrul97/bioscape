@@ -1662,3 +1662,69 @@ fn fused_and_legacy_paths_agree_on_population_aggregates_early() {
         "worst founder position gap after 30 ticks: {worst_pos}"
     );
 }
+
+// ============================================================================
+// Sex-vs-division lock + Price decomposition
+// ============================================================================
+
+fn run_generations(world: &mut World, rng: &mut StdRng, gens: u64) {
+    let target = world.clock.generation + gens;
+    while world.clock.generation < target {
+        world.tick(rng);
+    }
+}
+
+#[test]
+fn sexual_pref_lock_sets_init_and_children() {
+    let mut rng = StdRng::seed_from_u64(31);
+    let mut world = small_world(31, 300, 600);
+    world.set_sexual_pref_lock(Some(1.0));
+    let founders: std::collections::HashSet<u64> = world.cells.iter().map(|c| c.cell_id).collect();
+    run_generations(&mut world, &mut rng, 2);
+    assert!(world.births_gen > 0 && world.xover_count_gen > 0);
+    assert!(world.cells.iter().any(|c| !founders.contains(&c.cell_id)));
+    assert!(world.cells.iter().all(|c| c.genome.sexual_pref == 1.0));
+}
+
+#[test]
+fn sexual_pref_lock_zero_is_division_only() {
+    let mut rng = StdRng::seed_from_u64(33);
+    let mut world = small_world(33, 300, 600);
+    world.set_sexual_pref_lock(Some(0.0));
+    run_generations(&mut world, &mut rng, 1);
+    assert!(world.births_gen > 0);
+    assert_eq!(world.xover_count_gen, 0);
+    assert!(world.cells.iter().all(|c| c.genome.sexual_pref == 0.0));
+}
+
+#[test]
+fn price_terms_sum_to_world_generation_mean_change() {
+    use bioscape::sim::price::PRICE_TRAITS;
+    use bioscape::sim::price_traits;
+    let mut rng = StdRng::seed_from_u64(37);
+    let mut world = small_world(37, 300, 600);
+    let mean_k = |cells: &[[f64; PRICE_TRAITS]], k: usize| {
+        cells.iter().map(|v| v[k]).sum::<f64>() / cells.len() as f64
+    };
+    let open: Vec<_> = world.cells.iter().map(price_traits).collect();
+    let at_close = loop {
+        let snapshot: Vec<_> = world.cells.iter().map(price_traits).collect();
+        if world.tick(&mut rng).is_some() {
+            break snapshot;
+        }
+    };
+    assert!(world.births_gen > 0);
+    for k in 0..PRICE_TRAITS {
+        let delta = mean_k(&at_close, k) - mean_k(&open, k);
+        let total = world.price_terms[k].total();
+        assert!(
+            (total - delta).abs() < 1e-9,
+            "trait {k}: {:?} sums to {total}, Δ mean {delta}",
+            world.price_terms[k]
+        );
+    }
+    assert!(
+        world.price_terms[1].trans > 0.0,
+        "add-node mutations grow CPPNs at birth"
+    );
+}
