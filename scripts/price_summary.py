@@ -28,6 +28,42 @@ LABELS = {'sel_surv': 'sel_surv (survival selection)', 'sel_repro': 'sel_repro (
 BLOCK = 10
 
 
+def _betacf(a, b, x):
+    qab, qap, qam = a + b, a + 1.0, a - 1.0
+    c, d = 1.0, 1.0 - qab * x / qap
+    d = 1.0 / (d if abs(d) > 1e-300 else 1e-300)
+    h = d
+    for m in range(1, 300):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        d = 1.0 / (d if abs(d) > 1e-300 else 1e-300)
+        c = 1.0 + aa / c if abs(c) > 1e-300 else 1e300
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        d = 1.0 / (d if abs(d) > 1e-300 else 1e-300)
+        c = 1.0 + aa / c if abs(c) > 1e-300 else 1e300
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < 3e-14:
+            break
+    return h
+
+
+def t_p_two_sided(t, df):
+    """Two-sided Student-t p-value via the regularized incomplete beta."""
+    x = df / (df + t * t)
+    a, b = df / 2.0, 0.5
+    if x <= 0.0:
+        return 0.0
+    lbeta = math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
+    front = math.exp(lbeta + a * math.log(x) + b * math.log(1.0 - x))
+    if x < (a + 1.0) / (a + b + 2.0):
+        return front * _betacf(a, b, x) / a
+    return 1.0 - front * _betacf(b, a, 1.0 - x) / b
+
+
 def num(s):
     try:
         v = float(s)
@@ -137,6 +173,25 @@ def cross_seed(runs, trait):
           f'   (pooled over {n} seed-gens)')
     print(f'  sign consistency: mean sel > 0 in {sum(v > 0 for v in seed_sel)}/{len(seed_sel)} seeds;'
           f' mean trans <= 0 in {sum(v <= 0 for v in seed_trans)}/{len(seed_trans)} seeds')
+    # Seed-gens are autocorrelated within a run, so significance is judged on
+    # one mean per seed, not on the pooled generations.
+    per_term = {
+        'sel_surv': [mean([r[1] for r in run['terms']]) for run in runs if run['terms']],
+        'sel_repro': [mean([r[2] for r in run['terms']]) for run in runs if run['terms']],
+        'sel': seed_sel,
+        'trans': seed_trans,
+    }
+    print('  one-sample t of per-seed means vs 0 (df = seeds − 1):')
+    for name, vals in per_term.items():
+        if len(vals) < 2:
+            print(f'    {name:>9}: n/a (needs ≥ 2 seeds)')
+            continue
+        m, sd = mean(vals), statistics.stdev(vals)
+        if sd == 0:
+            print(f'    {name:>9}: mean {f(m)}, sd 0')
+            continue
+        t = m / (sd / math.sqrt(len(vals)))
+        print(f'    {name:>9}: mean {f(m)} ± {sd:.5f} (sd), t = {t:+.2f}, p = {t_p_two_sided(t, len(vals) - 1):.3f}')
     series = {}
     for g in sorted(by_gen):
         vals = by_gen[g]
