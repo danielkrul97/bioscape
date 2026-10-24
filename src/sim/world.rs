@@ -370,6 +370,7 @@ pub struct World {
     pub xover_matched_gen: u64,
     pub xover_links_gen: u64,
     pub xover_count_gen: u64,
+    pub reinject_count_gen: u64,
     /// Price decomposition of `price_traits` for the generation window in
     /// progress; `price_terms` holds the last closed window.
     pub price_window: PriceWindow,
@@ -674,6 +675,7 @@ impl World {
             xover_matched_gen: 0,
             xover_links_gen: 0,
             xover_count_gen: 0,
+            reinject_count_gen: 0,
             price_window: PriceWindow::default(),
             price_terms: [PriceTerms::default(); PRICE_TRAITS],
             brain_cost_per_util: crate::BRAIN_COST_PER_UTIL,
@@ -1133,6 +1135,7 @@ impl World {
             xover_matched_gen: 0,
             xover_links_gen: 0,
             xover_count_gen: 0,
+            reinject_count_gen: 0,
             price_window: PriceWindow::default(),
             price_terms: [PriceTerms::default(); PRICE_TRAITS],
             brain_cost_per_util: crate::BRAIN_COST_PER_UTIL,
@@ -4661,13 +4664,14 @@ impl World {
         let mating_r2 = self.mating_radius * self.mating_radius;
         let matings = crate::pair_fertile(&sexual, mating_r2, budget, WORLD_HALF);
         let child_start = self.cells.len();
-        let mut to_spawn = self.spawn_children_from_matings(&matings, rng);
+        let (mut to_spawn, mut reinjected) = self.spawn_children_from_matings(&matings, rng);
         let n_matings = to_spawn.len();
         // S213: asexual divisions fill the remaining birth budget.
         let division_budget = budget.saturating_sub(to_spawn.len());
         let (division_children, division_parents) =
             self.spawn_children_from_divisions(&asexual, division_budget, rng);
         to_spawn.extend(division_children);
+        reinjected.resize(to_spawn.len(), false);
         let n_births = to_spawn.len();
         self.births_gen += n_births as u64;
         if let Some(x) = self.sexual_pref_lock {
@@ -4679,11 +4683,11 @@ impl World {
             .iter()
             .copied()
             .chain(asexual.iter().map(|&p| (p, p)));
-        for (child, (a, b)) in to_spawn.iter().zip(birth_parents) {
+        for ((child, (a, b)), &elite) in to_spawn.iter().zip(birth_parents).zip(&reinjected) {
             let (za, zb) = (price_traits(&self.cells[a]), price_traits(&self.cells[b]));
             let mid = std::array::from_fn(|k| 0.5 * (za[k] + zb[k]));
             self.price_window
-                .record_birth(child.cell_id, mid, price_traits(child));
+                .record_birth(child.cell_id, mid, price_traits(child), elite);
         }
 
         // Sprint 135: credit both parents with `MateSignalAccepted` before
@@ -4974,7 +4978,7 @@ impl World {
         &mut self,
         matings: &[(usize, usize)],
         rng: &mut impl Rng,
-    ) -> Vec<Cell> {
+    ) -> (Vec<Cell>, Vec<bool>) {
         let generation = self.clock.generation;
         // Wave K: skip the per-pair `download_brain_at` round-trip — mating
         // only touches `Genome.cppn` (`make_mating_child_no_brain`), so the
@@ -5010,6 +5014,7 @@ impl World {
             keys.iter().map(|k| self.elite_archive[k].0).collect()
         };
         let mut children = Vec::with_capacity(matings.len());
+        let mut reinjected = Vec::with_capacity(matings.len());
         for (i, &(a, b)) in matings.iter().enumerate() {
             let (lo, hi) = if a < b { (a, b) } else { (b, a) };
             let (left, right) = self.cells.split_at_mut(hi);
@@ -5045,7 +5050,9 @@ impl World {
             // result. The replaced genome rides the normal birth path, so the
             // GPU CPPN dispatch materialises its brain weights identically; the
             // placeholder brain carries the elite's hidden_n.
-            if !elite_pool.is_empty() && rng.random::<f32>() < crate::ELITE_REINJECT_FRACTION {
+            let elite =
+                !elite_pool.is_empty() && rng.random::<f32>() < crate::ELITE_REINJECT_FRACTION;
+            if elite {
                 let pick = rng.random_range(0..elite_pool.len());
                 child.genome = elite_pool[pick].mutate_no_brain(rng, &crate::MUTATION_CONFIG);
                 child.phenotype = crate::Phenotype::from_genome(&child.genome);
@@ -5054,14 +5061,16 @@ impl World {
                 // genealogy counter keeps reflecting innovation events
                 // instead of decaying to the last surviving founder.
                 found_new_lineage(&mut child, generation);
+                self.reinject_count_gen += 1;
             } else {
                 self.xover_matched_gen += homology.matched as u64;
                 self.xover_links_gen += homology.links() as u64;
                 self.xover_count_gen += 1;
             }
             children.push(child);
+            reinjected.push(elite);
         }
-        children
+        (children, reinjected)
     }
 
     fn die_and_drop_carrion(&mut self, rng: &mut impl Rng) {

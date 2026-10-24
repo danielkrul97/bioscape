@@ -18,6 +18,8 @@ pub struct PriceTerms {
     /// Transmission bias: child at birth vs its (mid-)parent (mutation,
     /// crossover, elite reinjection).
     pub trans: f64,
+    /// The elite-reinjection share of `trans` (already counted in it).
+    pub trans_reinject: f64,
 }
 
 impl PriceTerms {
@@ -31,6 +33,8 @@ pub struct PriceBirth {
     /// Mid-parent value for a mating, the parent's value for a division.
     pub parent: f64,
     pub child: f64,
+    /// The child adopted an archived elite genome instead of the crossover.
+    pub reinjected: bool,
 }
 
 fn mean(xs: impl Iterator<Item = f64>) -> Option<f64> {
@@ -68,10 +72,16 @@ pub fn price_decompose(
             ..PriceTerms::default()
         };
     };
+    let reinject_shift: f64 = births
+        .iter()
+        .filter(|b| b.reinjected)
+        .map(|b| b.child - b.parent)
+        .sum();
     PriceTerms {
         sel_surv: adult + f_child * (z_alive - z_born),
         sel_repro: f_child * (z_parent - z_start),
         trans: f_child * (z_born - z_parent),
+        trans_reinject: f_child * reinject_shift / births.len() as f64,
     }
 }
 
@@ -99,10 +109,12 @@ impl PriceWindow {
         child_id: u64,
         parent: [f64; PRICE_TRAITS],
         child: [f64; PRICE_TRAITS],
+        reinjected: bool,
     ) {
         let births = std::array::from_fn(|k| PriceBirth {
             parent: parent[k],
             child: child[k],
+            reinjected,
         });
         self.births.push((child_id, births));
     }
@@ -152,18 +164,22 @@ mod tests {
             PriceBirth {
                 parent: 27.0,
                 child: 28.0,
+                reinjected: false,
             },
             PriceBirth {
                 parent: 30.0,
                 child: 29.0,
+                reinjected: false,
             },
             PriceBirth {
                 parent: 25.0,
                 child: 25.0,
+                reinjected: false,
             },
             PriceBirth {
                 parent: 21.0,
                 child: 20.0,
+                reinjected: false,
             },
         ];
         // The last two newborns died within the window.
@@ -181,6 +197,7 @@ mod tests {
         let births = [PriceBirth {
             parent: 24.0,
             child: 24.0,
+            reinjected: false,
         }; 3];
         let t = price_decompose(&[24.0; 6], &[24.0; 4], &births, &[24.0; 2]);
         assert_eq!(t, PriceTerms::default());
@@ -193,8 +210,7 @@ mod tests {
             t,
             PriceTerms {
                 sel_surv: 5.0,
-                sel_repro: 0.0,
-                trans: 0.0
+                ..PriceTerms::default()
             }
         );
     }
@@ -202,8 +218,8 @@ mod tests {
     #[test]
     fn price_window_tracks_cells_by_id() {
         let mut w = PriceWindow::open([(1, [10.0, 5.0]), (2, [20.0, 7.0])].into_iter());
-        w.record_birth(3, [20.0, 7.0], [21.0, 9.0]);
-        w.record_birth(4, [20.0, 7.0], [19.0, 6.0]);
+        w.record_birth(3, [20.0, 7.0], [21.0, 9.0], false);
+        w.record_birth(4, [20.0, 7.0], [19.0, 6.0], true);
         // Cell 1 died, child 4 died, cell 99 is an unrelated spawn.
         let end = [(2, [20.0, 7.0]), (3, [21.0, 9.0]), (99, [1000.0, 1000.0])];
         let terms = w.close(end.into_iter());
@@ -218,5 +234,9 @@ mod tests {
         }
         assert!((terms[0].trans - 0.0).abs() < 1e-12);
         assert!((terms[1].trans - 0.25).abs() < 1e-12);
+        // Child 4 (reinjected) sits 1 below its parent on both traits; half
+        // the births, half the end population.
+        assert!((terms[0].trans_reinject + 0.25).abs() < 1e-12);
+        assert!((terms[1].trans_reinject + 0.25).abs() < 1e-12);
     }
 }

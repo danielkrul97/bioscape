@@ -565,6 +565,7 @@ fn main() {
             world.xover_matched_gen = 0;
             world.xover_links_gen = 0;
             world.xover_count_gen = 0;
+            world.reinject_count_gen = 0;
             world.fertile_ticks_gen = 0;
             world.predation_events_gen = 0;
             // Sprint 66: bond formation/break per-gen counters.
