@@ -633,6 +633,24 @@ v kódu jako net přínos** (řeší půlku diverzitního stropu bez ztráty
 complexity-ratchetu, protože sex si populace stejně z velké části udrží).
 Kandidát na vlastní desítku 213+ (co-evoluce reprodukčního režimu s nikou).
 
+### Post-audit rerun (Sprint 219, 2026-10-24)
+
+Výsledek výše vznikl před auditem 2026-10 (#15: lokální innovation čísla
+kolidovala, crossover mohl párovat nehomologní linky) a na jednom seedu × 40 gen.
+Rerun na main 99a2217: FACULT / SEX (`--sexual-pref-lock 1.0`) / DIV (`0.0`)
+× seedy 1–5 × 100 gen (`docs/sprints/213-222-visual-v2.md`, S219, S220).
+
+- **Bod 1 platí co do směru, ne co do příčiny.** `cppn_nodes_avg` g30: SEX
+  42,5 ± 7,3 > FACULT 29,6 ± 2,9 > DIV 12,4 ± 1,1 (mezera SEX−DIV > 2 sd, i v
+  g100). Ale crossover dědí disjunktní/excess geny od obou rodičů, homologie
+  linků ve fázi růstu je jen ~0,50, přenosový bias při porodu je 10× vyšší než u
+  dělení (+0,16 vs +0,015 uzlu/gen) a `brain_w1_rank` / `hidden_n` se mezi
+  rameny neliší. Je to akumulace struktury, ne doložené kombinování užitečných
+  inovací (Fisher–Muller).
+- **Bod 2 neplatí.** Entropie i carnivore niche jsou SEX ≥ FACULT > DIV.
+- **Bod 3 neplatí.** `sexual_pref` ve FACULT roste 0,60 → 0,81 za 100 gen,
+  neosciluje kolem 0,4–0,5.
+
 ## Architektonické invarianty desítky
 
 - **GPU-first zachován:** S207/S208/S210 sahají do shaderů (`food_spawn`,
