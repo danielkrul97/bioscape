@@ -4,13 +4,14 @@
 // pro paralelizaci a SIMD úvahy bez reaktor-level setup.
 use bioscape::{
     populate_brain_inputs, Brain, BrainSensors, Cell, Genome, PhysicsConfig, SmellField, WorldMap,
-    BRAIN_INPUTS, PHEROMONE_DECAY, PHEROMONE_DIFFUSION, PHYSICS_CONFIG, SMELL_DECAY,
-    SMELL_DIFFUSION, SMELL_GRID_RES, SMELL_GRID_RES_Z, WORLD_MAP_BASE_RES, WORLD_MAP_BASE_RES_Z,
-    WORLD_MAP_RES, WORLD_MAP_RES_Z,
+    BRAIN_INPUTS, LATERAL_INHIBITION_ALPHA, PHEROMONE_DECAY, PHEROMONE_DIFFUSION, PHYSICS_CONFIG,
+    SMELL_DECAY, SMELL_DIFFUSION, SMELL_GRID_RES, SMELL_GRID_RES_Z, WORLD_MAP_BASE_RES,
+    WORLD_MAP_BASE_RES_Z, WORLD_MAP_RES, WORLD_MAP_RES_Z,
 };
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use rand::rngs::StdRng;
 use rand::SeedableRng;
+use std::hint::black_box;
 
 const WORLD_HALF: [f32; 3] = [960.0, 540.0, 20.0];
 
@@ -67,7 +68,7 @@ fn bench_brain_forward(c: &mut Criterion) {
     let inputs = make_inputs();
     let mut group = c.benchmark_group("brain_forward");
     group.bench_function("single", |b| {
-        b.iter(|| black_box(brain.forward_with_state(black_box(&inputs))))
+        b.iter(|| black_box(brain.forward_with_state(black_box(&inputs), LATERAL_INHIBITION_ALPHA)))
     });
     // Batch — prozkoumat per-cell amortizaci (1000 cells × 1 forward).
     for n in [200usize, 500, 1000] {
@@ -76,7 +77,8 @@ fn bench_brain_forward(c: &mut Criterion) {
             b.iter(|| {
                 let mut acc = 0.0_f32;
                 for _ in 0..n {
-                    let (_h, o) = brain.forward_with_state(black_box(&inputs));
+                    let (_h, o) =
+                        brain.forward_with_state(black_box(&inputs), LATERAL_INHIBITION_ALPHA);
                     acc += o[0];
                 }
                 black_box(acc)

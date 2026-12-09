@@ -27,6 +27,7 @@ pub fn dummy_brain() -> Brain {
 
 pub fn dummy_genome() -> Genome {
     Genome {
+        align_gain: 0.0,
         max_speed: 60.0,
         color_hue: 0.0,
         vision_radius: 40.0,
@@ -68,6 +69,7 @@ pub fn dummy_genome() -> Genome {
 
 pub fn zero_cfg() -> MutationConfig {
     MutationConfig {
+        sigma_align_gain: 0.0,
         sigma_speed: 0.0,
         sigma_hue: 0.0,
         sigma_vision: 0.0,

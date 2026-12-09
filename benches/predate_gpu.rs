@@ -5,22 +5,25 @@
 // Spuštění: `cargo bench --bench predate_gpu`. Pokud na hostu není GPU adapter,
 // bench se skipne za běhu (runtime guard přes `GpuContext::new()`).
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
+use std::hint::black_box;
 
 mod gpu_bench {
     use super::*;
     use bioscape::gpu::{GpuContext, PredateGpu, PredateParamsGpu, SpatialHashGpu};
     use bioscape::{
-        ATTACK_THRESHOLD, CELL_RADIUS, DILUTION_K, HERD_RADIUS, PREDATION_DRAIN_PER_TICK,
-        PREDATION_GAIN_PER_TICK, SIZE_RATIO_THRESHOLD, SPIKE_DOT_THRESHOLD, SPIKE_PREDATION_BONUS,
+        ATTACK_THRESHOLD, CELL_RADIUS, DEFENSE_FLOOR, DILUTION_K, HERD_RADIUS, MAX_BONDS_PER_CELL,
+        PACK_FLANK_BONUS, PACK_FLANK_MIN_COS, PREDATION_DRAIN_PER_TICK, PREDATION_GAIN_PER_TICK,
+        SIZE_RATIO_THRESHOLD, SPIKE_DEFENSE_GAIN, SPIKE_DOT_THRESHOLD, SPIKE_PREDATION_BONUS,
         SPIKE_SLOTS,
     };
     use rand::rngs::StdRng;
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt, SeedableRng};
+    use wgpu::util::DeviceExt;
 
     struct Fixture {
         positions: Vec<[f32; 3]>,
-        eff_radii: Vec<f32>,
+        bodies: Vec<[f32; 4]>,
         headings: Vec<f32>,
         pitches: Vec<f32>,
         spikes_packed: Vec<[f32; 4]>,
@@ -39,7 +42,12 @@ mod gpu_bench {
                 ]
             })
             .collect();
-        let eff_radii: Vec<f32> = (0..n).map(|_| rng.random_range(0.7_f32..1.3)).collect();
+        let bodies: Vec<[f32; 4]> = (0..n)
+            .map(|_| {
+                let r = rng.random_range(0.7_f32..1.3);
+                [r, r, r, 0.0]
+            })
+            .collect();
         let headings: Vec<f32> = (0..n)
             .map(|_| rng.random_range(0.0_f32..core::f32::consts::TAU))
             .collect();
@@ -69,7 +77,7 @@ mod gpu_bench {
         let attack_signals: Vec<f32> = (0..n).map(|_| rng.random_range(0.3_f32..1.5)).collect();
         Fixture {
             positions,
-            eff_radii,
+            bodies,
             headings,
             pitches,
             spikes_packed,
@@ -97,55 +105,61 @@ mod gpu_bench {
                 SpatialHashGpu::with_context(&ctx, n, cell_size, world_half).expect("hash init");
             let _ = hash.rebuild(&fixture_full.positions);
             let mut pred = PredateGpu::with_context(&ctx, n).expect("predate init");
+            let attack_gates = vec![ATTACK_THRESHOLD; n];
+            let size_ratios = vec![SIZE_RATIO_THRESHOLD; n];
+            let defense_pool = vec![0.0_f32; n];
+            let lineage_ids: Vec<u32> = (0..n as u32).collect();
+            let bond_buf = ctx
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("bench-no-bonds"),
+                    contents: bytemuck::cast_slice(&vec![-1_i32; n * MAX_BONDS_PER_CELL]),
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
             let params = PredateParamsGpu {
                 cell_size,
                 cell_radius_const: CELL_RADIUS,
-                size_ratio_threshold: SIZE_RATIO_THRESHOLD,
+                defense_floor: DEFENSE_FLOOR,
                 herd_radius_sq: HERD_RADIUS * HERD_RADIUS,
-                attack_threshold: ATTACK_THRESHOLD,
+                spike_defense: SPIKE_DEFENSE_GAIN,
                 predation_gain: PREDATION_GAIN_PER_TICK,
                 predation_drain: PREDATION_DRAIN_PER_TICK,
                 spike_dot_threshold: SPIKE_DOT_THRESHOLD,
                 spike_bonus: SPIKE_PREDATION_BONUS,
                 dilution_k: DILUTION_K,
+                bonds_per_cell: MAX_BONDS_PER_CELL as u32,
                 world_half_x: world_half[0],
                 world_half_y: world_half[1],
+                flank_bonus: PACK_FLANK_BONUS,
+                flank_min_cos: PACK_FLANK_MIN_COS,
                 ..PredateParamsGpu::default()
             };
 
-            group.bench_with_input(BenchmarkId::new("full_multispike", n), &n, |b, &_n| {
-                b.iter(|| {
-                    let res = pred.compute(
-                        black_box(&fixture_full.positions),
-                        black_box(&fixture_full.eff_radii),
-                        black_box(&fixture_full.headings),
-                        black_box(&fixture_full.pitches),
-                        black_box(&fixture_full.spikes_packed),
-                        black_box(&fixture_full.spike_counts),
-                        black_box(&fixture_full.attack_signals),
-                        &hash,
-                        params,
-                    );
-                    black_box(res);
+            for (name, fixture) in [
+                ("full_multispike", &fixture_full),
+                ("zero_spike_baseline", &fixture_zero),
+            ] {
+                group.bench_with_input(BenchmarkId::new(name, n), &n, |b, &_n| {
+                    b.iter(|| {
+                        black_box(pred.compute(
+                            black_box(&fixture.positions),
+                            black_box(&fixture.bodies),
+                            black_box(&fixture.headings),
+                            black_box(&fixture.pitches),
+                            black_box(&fixture.spikes_packed),
+                            black_box(&fixture.spike_counts),
+                            black_box(&fixture.attack_signals),
+                            &attack_gates,
+                            &size_ratios,
+                            &defense_pool,
+                            &lineage_ids,
+                            &hash,
+                            &bond_buf,
+                            params,
+                        ))
+                    });
                 });
-            });
-
-            group.bench_with_input(BenchmarkId::new("zero_spike_baseline", n), &n, |b, &_n| {
-                b.iter(|| {
-                    let res = pred.compute(
-                        black_box(&fixture_zero.positions),
-                        black_box(&fixture_zero.eff_radii),
-                        black_box(&fixture_zero.headings),
-                        black_box(&fixture_zero.pitches),
-                        black_box(&fixture_zero.spikes_packed),
-                        black_box(&fixture_zero.spike_counts),
-                        black_box(&fixture_zero.attack_signals),
-                        &hash,
-                        params,
-                    );
-                    black_box(res);
-                });
-            });
+            }
         }
         group.finish();
     }

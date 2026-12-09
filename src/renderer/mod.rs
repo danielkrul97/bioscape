@@ -14,6 +14,7 @@ mod godmode;
 mod input;
 mod inspector;
 mod material;
+mod mcp;
 mod resources;
 mod screencast;
 mod setup;
@@ -50,10 +51,9 @@ pub fn run() {
     // attributes their cost.
     let no_vsync = std::env::var("BIOSCAPE_NO_VSYNC").is_ok();
     let no_gizmos = std::env::var("BIOSCAPE_NO_GIZMOS").is_ok();
-    // NO_FOOD / NO_SNOW skip the food and marine-snow entities so an A/B run
-    // can attribute their render cost.
+    // NO_FOOD starts with food hidden (never spawned until `F` shows it), so
+    // an A/B run can attribute its render cost.
     let no_food = std::env::var("BIOSCAPE_NO_FOOD").is_ok();
-    let no_snow = std::env::var("BIOSCAPE_NO_SNOW").is_ok();
     // Sprint 97 follow-up: in-process screencast (Bevy `Screenshot` API).
     // CLI: `--screencast=<dir>[,fps,duration_secs]` — fps default 1, duration
     // default 300s (= 5 min). PNG sequence; assemble s ffmpeg ven.
@@ -77,6 +77,20 @@ pub fn run() {
             }
         });
 
+    // MCP control plane for agents (Claude Code): on by default on
+    // 127.0.0.1:7433; `--mcp-port=N` / `BIOSCAPE_MCP_PORT` move it,
+    // `--no-mcp` / `BIOSCAPE_MCP=off` disable it.
+    let mcp_disabled = std::env::args().any(|a| a == "--no-mcp")
+        || matches!(
+            std::env::var("BIOSCAPE_MCP").ok().as_deref(),
+            Some("0") | Some("off") | Some("false")
+        );
+    let mcp_port = (!mcp_disabled).then(|| {
+        std::env::args()
+            .find_map(|a| a.strip_prefix("--mcp-port=").and_then(|s| s.parse().ok()))
+            .unwrap_or_else(bioscape::mcp::port_from_env)
+    });
+
     let mut app = App::new();
     app.add_plugins(DefaultPlugins.set(WindowPlugin {
         primary_window: Some(Window {
@@ -98,6 +112,7 @@ pub fn run() {
     // Sprint 187: Cell inspector — picking + gizmo outline + egui dialog
     // + JSON export. Pulls in `EguiPlugin` automatically.
     app.add_plugins(inspector::InspectorPlugin);
+    app.add_plugins(mcp::McpPlugin { port: mcp_port });
 
     #[cfg(feature = "audio")]
     app.add_plugins(audio::BioscapeAudioPlugin);
@@ -139,6 +154,9 @@ pub fn run() {
         .init_resource::<ContactProgress>()
         .init_resource::<CoopFoodResource>()
         .init_resource::<GodMode>()
+        .init_resource::<UiRequests>()
+        .init_resource::<CameraFollow>()
+        .init_resource::<GenHistory>()
         .add_message::<GenerationEnded>()
         .add_message::<EpochEnded>()
         .add_systems(
@@ -199,7 +217,8 @@ pub fn run() {
                 screencast_capture,
             ),
         )
-        .add_systems(Update, toggle_whiskers)
+        .add_systems(Update, (toggle_whiskers, toggle_food))
+        .insert_resource(ShowFood(!no_food))
         // God-mode pipeline runs before camera input so RMB orbit suppression
         // takes effect on the same tick as the press. Order inside the chain:
         // handle button hits first, then run the RMB state machine, then close
@@ -216,18 +235,12 @@ pub fn run() {
                 .before(camera_orbit_input),
         )
         .add_systems(Update, restart_simulation);
-    if !no_food {
-        app.add_systems(
-            Update,
-            sync_food
-                .after(sync_simworld_to_cellentity)
-                .run_if(sim_view_stale),
-        );
-    }
-    if !no_snow {
-        app.add_systems(Update, drift_snow);
-        app.add_systems(Startup, spawn_snow_field.after(setup));
-    }
+    app.add_systems(
+        Update,
+        sync_food
+            .after(sync_simworld_to_cellentity)
+            .run_if(sim_view_stale.or_else(resource_changed::<ShowFood>)),
+    );
     if !no_gizmos {
         app.add_systems(
             Update,

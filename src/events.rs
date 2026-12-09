@@ -1,5 +1,5 @@
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
 
 use crate::*;
@@ -332,6 +332,42 @@ pub fn climate_shock_offset(
         total += event.intensity * ramp * mask * CLIMATE_SHIFT_MAX_OFFSET;
     }
     total
+}
+
+/// Localized ClimateShift slots in the GPU step uniform.
+pub const CLIMATE_GPU_LOCAL_SLOTS: usize = 4;
+
+/// ClimateShift terms for the GPU step uniform; `step.wgsl` rebuilds
+/// `climate_shock_offset` from them per cell. Returns the summed offset of
+/// global events plus localized events as `[cx, cy, radius, peak_offset]`.
+pub fn climate_shock_gpu_terms(
+    events: &[ShockEvent],
+    generation: u64,
+) -> (f32, u32, [[f32; 4]; CLIMATE_GPU_LOCAL_SLOTS]) {
+    let mut global = 0.0_f32;
+    let mut local = [[0.0_f32; 4]; CLIMATE_GPU_LOCAL_SLOTS];
+    let mut n_local = 0usize;
+    for event in events {
+        if event.kind != ShockKind::ClimateShift {
+            continue;
+        }
+        let ramp = shock_ramp_factor(event, generation);
+        if ramp <= 0.0 {
+            continue;
+        }
+        let peak = event.intensity * ramp * CLIMATE_SHIFT_MAX_OFFSET;
+        match (event.center_xy, event.radius) {
+            (Some(c), Some(r)) if r > 0.0 => {
+                // shortcut: overlapping localized shocks beyond the slot count are dropped; raise CLIMATE_GPU_LOCAL_SLOTS if schedules overlap more.
+                if n_local < CLIMATE_GPU_LOCAL_SLOTS {
+                    local[n_local] = [c[0], c[1], r, peak];
+                    n_local += 1;
+                }
+            }
+            _ => global += peak,
+        }
+    }
+    (global, n_local as u32, local)
 }
 
 /// Peak fractional drop a single FoodCrash applies. With intensity=1 and

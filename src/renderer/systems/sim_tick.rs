@@ -6,18 +6,21 @@
 //! but their writes are immediately clobbered.
 
 use bevy::prelude::*;
-use bioscape::N_PHEROMONE_CHANNELS;
 use rustc_hash::FxHashSet;
 
 use super::super::components::{CellEntity, CellView, Pooled};
 use super::super::material::BioMaterials;
 use super::super::resources::{
-    CellEntityPool, CellMesh, CellSlotMap, SimRng, SimWorld, VisualMeshes,
+    CellEntityPool, CellMesh, CellSlotMap, GenHistory, SimRng, SimWorld, VisualMeshes,
 };
 use super::super::visual::lysis::{spawn_lysis_ghost, LysisPool};
 use super::super::visual::{recycle_cell_visual, spawn_cell_visual, CellVisualAssets};
 
-pub(crate) fn sim_tick(mut sim_world: ResMut<SimWorld>, mut sim_rng: ResMut<SimRng>) {
+pub(crate) fn sim_tick(
+    mut sim_world: ResMut<SimWorld>,
+    mut sim_rng: ResMut<SimRng>,
+    mut history: ResMut<GenHistory>,
+) {
     let rng = &mut sim_rng.0;
     // Split-phase fused tick: finish the chain submitted last FixedUpdate,
     // then submit this tick's chain and return, so the GPU computes it while
@@ -39,32 +42,20 @@ pub(crate) fn sim_tick(mut sim_world: ResMut<SimWorld>, mut sim_rng: ResMut<SimR
     // stats overlay surfaces. Without this they accumulate indefinitely
     // and `bonds_formed_gen`, `predation_events_gen`, `ph_burst_score`,
     // … keep climbing instead of reflecting per-gen activity.
-    if gen_ended.is_some() {
-        let world = &mut sim_world.0;
-        world.births_gen = 0;
-        world.deaths_gen = 0;
-        world.fertile_ticks_gen = 0;
-        world.predation_events_gen = 0;
-        world.bonds_formed_gen = 0;
-        world.bonds_broken_gen = 0;
-        world.bonded_attacks_gen = 0;
-        world.solo_attacks_gen = 0;
-        world.bonded_attack_gain_sum_gen = 0.0;
-        world.solo_attack_gain_sum_gen = 0.0;
-        world.swarm_attacks_gen = 0;
-        world.pack_attacks_gen = 0;
-        world.flank_attacks_gen = 0;
-        world.attack_victims_gen = 0;
-        world.coop_food_solved_gen = 0;
-        world.coop_food_failed_gen = 0;
-        world.coop_food_arrivals_sum_gen = 0;
-        world.coop_food_events_gen = 0;
-        world.goal_zone_ticks_gen = 0;
-        world.goal_unique_reachers_gen.clear();
-        for cell in &mut world.cells {
-            cell.burst_accum = [0.0; N_PHEROMONE_CHANNELS];
-        }
+    if let Some(generation) = gen_ended {
+        finish_generation(&mut sim_world.0, &mut history, generation);
     }
+}
+
+/// Generation-boundary bookkeeping shared with the MCP `step` tool: record
+/// the finished generation's flows before zeroing them.
+pub(crate) fn finish_generation(
+    world: &mut bioscape::sim::World,
+    history: &mut GenHistory,
+    generation: u64,
+) {
+    history.record(world, generation);
+    world.reset_generation_counters();
 }
 
 /// Lifecycle-aware sync with entity pooling (S185/S195) and lysis ghosts.
@@ -108,7 +99,7 @@ pub(crate) fn sync_simworld_to_cellentity(
         }
     }
     for view in dead_views.iter() {
-        spawn_lysis_ghost(&mut commands, &mut lysis_pool, &cell_mesh, &materials, view);
+        spawn_lysis_ghost(&mut commands, &mut lysis_pool, &cell_mesh, &visual_meshes, &materials, view);
     }
 
     if current_len > target_len {
@@ -125,7 +116,7 @@ pub(crate) fn sync_simworld_to_cellentity(
     } else if current_len < target_len {
         let assets = CellVisualAssets {
             cell_mesh: &cell_mesh.0,
-            bristle_mesh: &visual_meshes.bristle,
+            meshes: &visual_meshes,
             materials: &materials,
         };
         for slot in current_len..target_len {

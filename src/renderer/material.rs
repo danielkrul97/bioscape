@@ -33,7 +33,7 @@ pub(super) type BioMaterial = ExtendedMaterial<StandardMaterial, BioMaterialExt>
 /// flag) for unlit materials; the shader never calls the PBR lighting.
 #[derive(Resource, Clone)]
 pub(super) struct BioMaterials {
-    /// Membranes, bristles, bridges, food, snow, lysis ghosts.
+    /// Membranes, bristles, bridges, food, lysis ghosts.
     pub(super) blend: Handle<BioMaterial>,
     /// Nucleus and stigma.
     pub(super) opaque: Handle<BioMaterial>,

@@ -10,7 +10,7 @@ use rustc_hash::FxHashMap;
 use super::super::components::{BridgeEntity, CellEntity, Pooled};
 use super::super::material::BioMaterials;
 use super::super::resources::VisualMeshes;
-use super::tag::{VisualTag, KIND_BRIDGE};
+use super::tag::{seed_frac, VisualTag, KIND_BRIDGE};
 
 /// Bridge radius as a fraction of the smaller partner's smallest axis.
 const BRIDGE_RADIUS_FRAC: f32 = 0.34;
@@ -31,6 +31,8 @@ pub(crate) struct BridgeSegment {
     pub(crate) end: Vec3,
     pub(crate) radius: f32,
     pub(crate) pigment: u8,
+    /// Pulse phase; keyed to the pair so pool reordering never jumps it.
+    pub(crate) seed: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -38,8 +40,7 @@ pub(crate) struct BondEnd {
     pub(crate) position: Vec3,
     pub(crate) min_axis: f32,
     pub(crate) pigment: u8,
-    pub(crate) phenotype: bioscape::Phenotype,
-    pub(crate) heading: f32,
+    pub(crate) body: bioscape::Footprint,
 }
 
 /// Segments for every bond pair, each once (`lower id < higher id`), skipping
@@ -70,8 +71,8 @@ pub(crate) fn bridge_segments(
             let n = delta / dist;
             // Trim to the gap between the two ellipsoid surfaces (plus a small
             // embed) so the neck does not run through the bodies.
-            let reach_a = a.phenotype.support(n.to_array(), a.heading) * CELL_RADIUS;
-            let reach_b = b.phenotype.support((-n).to_array(), b.heading) * CELL_RADIUS;
+            let reach_a = a.body.support(n.to_array()) * CELL_RADIUS;
+            let reach_b = b.body.support((-n).to_array()) * CELL_RADIUS;
             let radius = BRIDGE_RADIUS_FRAC * a.min_axis.min(b.min_axis) * CELL_RADIUS;
             let embed = BRIDGE_EMBED * radius;
             let mut start_t = (reach_a - embed).max(0.0);
@@ -87,6 +88,7 @@ pub(crate) fn bridge_segments(
                 end: a.position + n * end_t,
                 radius,
                 pigment: a.pigment,
+                seed: seed_frac(id ^ partner.rotate_left(32)),
             });
         }
     }
@@ -125,8 +127,7 @@ pub(crate) fn sync_bridges(
                     position: Vec3::from_array(v.position),
                     min_axis: axes.min_element(),
                     pigment: v.adhesion_type,
-                    phenotype: v.phenotype,
-                    heading: v.heading,
+                    body: bioscape::Footprint::new(v.heading, v.pitch, &v.phenotype),
                 },
                 v.bond_partners,
             ),
@@ -137,6 +138,7 @@ pub(crate) fn sync_bridges(
     for (i, seg) in segments.iter().enumerate() {
         let tag = VisualTag {
             pigment: seg.pigment,
+            age: seg.seed,
             ..VisualTag::new(KIND_BRIDGE)
         }
         .mesh_tag();
@@ -176,15 +178,7 @@ mod tests {
             position: Vec3::new(x, y, 0.0),
             min_axis: 1.0,
             pigment,
-            phenotype: bioscape::Phenotype {
-                body_length: 1.0,
-                body_width: 1.0,
-                body_height: 1.0,
-                spikes: [bioscape::Spike::ZERO; bioscape::SPIKE_SLOTS],
-                spike_count: 0,
-                shell_thickness: 0.0,
-            },
-            heading: 0.0,
+            body: bioscape::Footprint::sphere(1.0),
         }
     }
 
@@ -256,6 +250,7 @@ mod tests {
             end: Vec3::new(0.0, 0.0, 8.0),
             radius: 1.5,
             pigment: 0,
+            seed: 0.0,
         };
         let t = bridge_transform(&seg);
         assert!((t.translation - Vec3::new(0.0, 0.0, 4.0)).length() < 1e-5);

@@ -6,7 +6,7 @@
 use crate::test_helpers::*;
 use crate::*;
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 
 // ─── ActivationFn variants ──────────────────────────────────────────────────
 
@@ -793,7 +793,7 @@ fn redqueen_penalizes_common_defense_more_than_rare() {
 }
 
 #[test]
-fn redqueen_diet_bonus_favors_carnivore_when_prey_abundant() {
+fn redqueen_pass_pays_no_diet_bonus() {
     let mut rng = StdRng::seed_from_u64(10);
     let mut world = crate::sim::World::new(
         &mut rng,
@@ -803,7 +803,7 @@ fn redqueen_diet_bonus_favors_carnivore_when_prey_abundant() {
         10,
         EventCalendar::default(),
     );
-    // Uniform defence (no penalty differential) + one carnivore among herbivores.
+    // Uniform defence, so only a diet term could tell the two apart.
     for (i, c) in world.cells.iter_mut().enumerate() {
         c.genome.defense_contribution = 0.0;
         c.genome.carnivore_score = if i == 0 { 0.8 } else { 0.0 };
@@ -812,10 +812,8 @@ fn redqueen_diet_bonus_favors_carnivore_when_prey_abundant() {
     world.apply_redqueen_pressure(1.0);
     let carnivore = world.cells[0].energy;
     let herbivore = world.cells[1].energy;
-    assert!(
-        carnivore > herbivore,
-        "rare carnivore {carnivore} should out-gain herbivore {herbivore}"
-    );
+    assert_eq!(carnivore, herbivore, "carnivory must not earn unpaid energy");
+    assert!(carnivore < 100.0);
 }
 
 // ─── ripening food (Sprint 209) ─────────────────────────────────────────────

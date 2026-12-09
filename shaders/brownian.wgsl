@@ -4,9 +4,8 @@
 // has_z != 0).
 //
 // Sprint 202: Brownian impulse scaled by 1/sqrt(mass) — small cells get
-// more wobble, large cells stay still. Matches the equipartition theorem
-// for thermal motion (⟨½mv²⟩ = ½kT → ⟨v²⟩ ∝ 1/m), where larger inertia
-// damps the same heat-bath kick into a smaller velocity excursion.
+// more wobble, large cells stay still. Not true equipartition: drag here is
+// mass-free, so the steady ⟨v²⟩ does not come out ∝ 1/m.
 //
 // Deterministic per-cell: same seed → same sequence across runs
 // (part of Sprint 48 GPU determinism goal for stochastic phases).

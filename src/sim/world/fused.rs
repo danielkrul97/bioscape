@@ -13,6 +13,8 @@
 //!   seeds are drawn before the chain (same draw order relative to the other
 //!   RNG consumers, so the two paths stay independently deterministic but are
 //!   not bit-identical to each other);
+//! - the regrowth spawn gate sees the resource field before this tick's eats
+//!   and regrowth step;
 //! - `apply_food_gravity` runs before the chain so both food hashes and the
 //!   CPU eat resolve index the same `foods`.
 
@@ -54,7 +56,7 @@ impl World {
 
     /// Drain an in-flight tick, if any, so the CPU state is consistent before
     /// anything mutates the world outside the tick loop.
-    pub fn finish_pending_tick(&mut self, rng: &mut impl Rng) -> Option<u64> {
+    pub fn finish_pending_tick(&mut self, rng: &mut impl RngExt) -> Option<u64> {
         if self.pending_tick.is_some() {
             self.tick_end(rng)
         } else {
@@ -64,7 +66,7 @@ impl World {
 
     /// Submit the whole tick's GPU chain. Returns with the GPU busy; call
     /// `tick_end` (same tick, any time later) to wait and apply the results.
-    pub fn tick_begin(&mut self, rng: &mut impl Rng) {
+    pub fn tick_begin(&mut self, rng: &mut impl RngExt) {
         assert!(
             self.pending_tick.is_none(),
             "tick_begin called with a tick already in flight"
@@ -146,7 +148,7 @@ impl World {
 
     /// Wait for the chain submitted by `tick_begin`, then run every CPU phase
     /// of the tick in the legacy order.
-    pub fn tick_end(&mut self, rng: &mut impl Rng) -> Option<u64> {
+    pub fn tick_end(&mut self, rng: &mut impl RngExt) -> Option<u64> {
         let pending = self
             .pending_tick
             .take()
@@ -167,6 +169,8 @@ impl World {
             spawn,
         } = pending;
         if n == 0 {
+            // The legacy path keeps regrowing an extinct world; match it.
+            self.step_resource_regrowth(dt);
             self.tick_epilogue(rng);
             return generation_ended;
         }
@@ -197,7 +201,9 @@ impl World {
         timed!(emit_pheromones, self.emit_pheromones(dt));
         timed!(apply_morph, self.apply_morph(dt));
         self.apply_brain_metabolism(dt);
+        self.apply_bond_alignment(dt);
         self.apply_redqueen_pressure(dt);
+        self.step_resource_regrowth(dt);
         timed!(apply_hazards, self.apply_hazards(dt));
         timed!(resolve_collisions, {
             self.reset_collision_scratch(n);
@@ -295,7 +301,7 @@ impl World {
             encoder,
             &gpu.cells,
             n,
-            &s.lt_eff_radii,
+            &s.lt_bodies,
             &s.lt_spikes_packed,
             &s.lt_spike_counts,
             &s.lt_attack_gates,
@@ -323,6 +329,9 @@ impl World {
         s.lt_max_axes
             .extend(cells.iter().map(|c| c.phenotype.max_axis()));
         gpu.food_spawn.seed_attempts(seeds);
+        if self.regrowth_enabled {
+            gpu.food_spawn.upload_regrowth(self.resource.as_slice());
+        }
         gpu.food_spawn.encode_from_cells(
             encoder,
             &gpu.cells,

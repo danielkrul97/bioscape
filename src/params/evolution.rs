@@ -59,8 +59,11 @@ pub const ELITE_VOL_CAP: f32 = 8.0;
 /// stepping-stone reinjection. Routed through the normal birth path so the GPU
 /// CPPN dispatch materialises the replaced genome identically. Kept low so
 /// reinjection seeds diversity without flooding the gene pool. 0.0 disables it
-/// (births stay pure crossover). Tuned in Sprint 212.
-pub const ELITE_REINJECT_FRACTION: f32 = 0.05;
+/// (births stay pure crossover). Tuned in Sprint 212; set to 0 in Sprint 221:
+/// the archive never refreshes, so reinjected genomes dragged `hidden_n` and
+/// CPPN size back toward early generations (S220) and, under the basal-drain
+/// metabolism below, suppressed turnover (5x100 A/B, `data/complexity_round3`).
+pub const ELITE_REINJECT_FRACTION: f32 = 0.0;
 
 // Sprint 207: patchy resource field. Food spawn is biased by a slowly drifting
 // analytic spatial pattern — fertile enclaves and barren deserts — so recurrent
@@ -73,7 +76,8 @@ pub const ELITE_REINJECT_FRACTION: f32 = 0.05;
 pub const FOOD_PATCH_CONTRAST: f32 = 0.7;
 
 /// Spatial frequency of the patch pattern (radians per world unit). ~0.006
-/// gives a handful of fertile/barren regions across the world's xy extent.
+/// gives a handful of fertile/barren regions across the world's xy extent;
+/// the spawn pass rounds it per axis to whole periods (`periodic_wavenumber`).
 pub const FOOD_PATCH_SCALE: f32 = 0.006;
 
 /// Drift speed of the pattern (radians per generation) — patches migrate so a
@@ -123,10 +127,28 @@ pub const KIN_KEY_GRACE_TICKS: u64 = crate::TICKS_PER_GENERATION;
 /// "silent"). `last_hidden` is a tanh output in [-1, 1].
 pub const BRAIN_UTIL_EPSILON: f32 = 0.1;
 
-/// Energy per unit of brain utilization per second. Kept small so the brain
-/// cost modulates rather than dominates host metabolism. 0.0 disables it
-/// (byte-identical to pre-S208). Tuned in Sprint 212 against `hidden_n_avg`.
-pub const BRAIN_COST_PER_UTIL: f32 = 0.05;
+/// Energy per unit of brain utilization per second. 0.0 disables it. Tuned to
+/// 0.05 in Sprint 212; set to 0 in Sprint 221 because the utilization cost was
+/// purging neurons (negative fecundity selection on `hidden_n`, S220) while its
+/// only useful side effect, driving population turnover, is now provided by
+/// `BASAL_DRAIN_PER_SEC`.
+pub const BRAIN_COST_PER_UTIL: f32 = 0.0;
+
+/// Brain-independent basal metabolism, energy per cell per second, drained in
+/// the same CPU pass as the brain cost. 0.8 matches the mean utilization cost
+/// a gen-70..100 population paid under `BRAIN_COST_PER_UTIL` 0.05, so the
+/// turnover that cost used to drive is preserved without the per-neuron
+/// penalty (Sprint 221: recurrent_io +28 %, spiking +42 %, births and
+/// behavioural entropy unchanged, 5/5 seeds).
+pub const BASAL_DRAIN_PER_SEC: f32 = 0.8;
+/// Median lifespan in generations under the age hazard; 0 switches it off.
+/// The hazard ignores energy, so a surplus cannot buy immortality.
+pub const LIFESPAN_MEDIAN_GENS: f32 = 0.0;
+/// Weibull shape of the age hazard; above 1 the death rate rises with age.
+pub const LIFESPAN_HAZARD_SHAPE: f32 = 4.0;
+/// Share of cells whose brain runs with the hidden layer off, to measure how
+/// many offspring its computation earns; 0 switches the assay off.
+pub const LESION_FRACTION: f32 = 0.0;
 
 // Sprint 209: single-cell multi-step "ripening" food (see `RipeningFood`). A
 // node a cell must process for several consecutive ticks before it pays out,
@@ -167,22 +189,6 @@ pub const REDQUEEN_PHENO_BINS: usize = 8;
 /// 0.0 disables it. Tuned in Sprint 212 against defence-trait oscillation.
 pub const REDQUEEN_FREQ_STRENGTH: f32 = 0.3;
 
-/// Sprint 212 tuning: diet-rarity bonus. The 100-gen validation showed the
-/// predation niche collapsing (`carnivore_avg` 0.25 → 0.04), starving the S210
-/// arms race of predators. A cell gains energy/sec ∝ its `carnivore_score` ×
-/// the herbivore (prey) fraction — so carnivory pays most when prey is abundant
-/// and self-limits as predators grow (negative frequency dependence on diet,
-/// the complement of the defence penalty). Sustains a predator niche instead of
-/// letting it go extinct. 0.0 disables it. Applied in `apply_redqueen_pressure`.
-///
-/// Sprint 212 tuning: 1.5 → 6.0. At 1.5 the bonus (∝ the already-collapsed
-/// carnivore_score) was too weak to bootstrap the niche — carnivory still
-/// crashed by gen 20. 6.0 quadruples the selection gradient on carnivore_score;
-/// still self-limiting (the prey_frac factor shrinks the bonus as predators
-/// crowd in), so worst case it oscillates rather than runs away.
-pub const CARNIVORE_RARITY_BONUS: f32 = 6.0;
-
-/// Sprint 212: `carnivore_score` below which a cell counts as "prey"
-/// (herbivore-leaning) when measuring prey abundance for the diet-rarity bonus
-/// above. Midpoint of the `[0, 1]` diet axis.
+/// `carnivore_score` at or above which a cell counts as a predator in the
+/// summary stats. Midpoint of the `[0, 1]` diet axis.
 pub const PREY_CARNIVORE_SPLIT: f32 = 0.5;

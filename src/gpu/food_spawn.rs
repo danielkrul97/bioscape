@@ -28,14 +28,23 @@ pub struct FoodSpawnParamsGpu {
     pub obstacle_nx: u32,
     pub obstacle_ny: u32,
     pub obstacle_nz: u32,
-    pub _pad0: u32,
+    /// Patch wavenumber along y; `food_patch_scale_x` is the x one. Both
+    /// come from `periodic_wavenumber` so the pattern is seamless on the torus.
+    pub food_patch_scale_y: f32,
     /// Sprint 207: current generation — drives the drifting patch pattern in
     /// `food_spawn.wgsl`. The remaining three mirror the `FOOD_PATCH_*`
     /// constants. Four added fields keep the struct 16-byte aligned (80 B).
     pub generation: u32,
     pub food_patch_contrast: f32,
-    pub food_patch_scale: f32,
+    pub food_patch_scale_x: f32,
     pub food_patch_drift: f32,
+    /// `1` gates spawn acceptance by the uploaded `ResourceField` (binding 10);
+    /// `0` skips the sample and its RNG draw entirely. Four fields keep the
+    /// struct 16-byte aligned (96 B).
+    pub regrowth_enabled: u32,
+    pub regrowth_nx: u32,
+    pub regrowth_ny: u32,
+    pub regrowth_cell_size: f32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -60,6 +69,8 @@ pub struct FoodSpawnGpu {
     xoshiro_buf: wgpu::Buffer,
     world_map_buf: wgpu::Buffer,
     obstacle_buf: wgpu::Buffer,
+    regrowth_buf: wgpu::Buffer,
+    regrowth_capacity: usize,
     candidates_buf: wgpu::Buffer,
     valid_mask_buf: wgpu::Buffer,
     candidates_rb: wgpu::Buffer,
@@ -81,6 +92,7 @@ impl FoodSpawnGpu {
         cell_capacity: usize,
         world_map_size: u64,
         obstacle_mask_size: u64,
+        regrowth_size: u64,
     ) -> Result<Self, String> {
         Self::with_device_inner(
             Arc::clone(&ctx.device),
@@ -89,6 +101,7 @@ impl FoodSpawnGpu {
             cell_capacity,
             world_map_size,
             obstacle_mask_size,
+            regrowth_size,
         )
     }
 
@@ -97,6 +110,7 @@ impl FoodSpawnGpu {
         cell_capacity: usize,
         world_map_size: u64,
         obstacle_mask_size: u64,
+        regrowth_size: u64,
     ) -> Result<Self, String> {
         let ctx = GpuContext::new()?;
         Self::with_device_inner(
@@ -106,6 +120,7 @@ impl FoodSpawnGpu {
             cell_capacity,
             world_map_size,
             obstacle_mask_size,
+            regrowth_size,
         )
     }
 
@@ -116,6 +131,7 @@ impl FoodSpawnGpu {
         cell_capacity: usize,
         world_map_size: u64,
         obstacle_mask_size: u64,
+        regrowth_size: u64,
     ) -> Result<Self, String> {
         assert!(capacity > 0, "food_spawn capacity must be > 0");
         assert!(cell_capacity > 0, "food_spawn cell capacity must be > 0");
@@ -124,9 +140,9 @@ impl FoodSpawnGpu {
             label: Some("food-spawn"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../../shaders/food_spawn.wgsl").into()),
         });
-        // 10 bindings: 1 uniform + 9 storage. Read-write: xoshiro (1),
+        // 11 bindings: 1 uniform + 10 storage. Read-write: xoshiro (1),
         // candidates (8), valid_mask (9). Read-only: everything else.
-        let entries: Vec<wgpu::BindGroupLayoutEntry> = (0..10)
+        let entries: Vec<wgpu::BindGroupLayoutEntry> = (0..11)
             .map(|i| {
                 let ty = if i == 0 {
                     wgpu::BufferBindingType::Uniform
@@ -192,6 +208,7 @@ impl FoodSpawnGpu {
         // least 4 bytes so the binding is valid even when unused.
         let mask_size = obstacle_mask_size.max(1) * 4;
         let obstacle_buf = mk("food-spawn-obstacle", mask_size, stor_dst);
+        let regrowth_buf = mk("food-spawn-regrowth", regrowth_size.max(1) * f, stor_dst);
         let candidates_buf = mk("food-spawn-candidates", k * 3 * f, stor_dst_src);
         let valid_mask_buf = mk("food-spawn-valid-mask", k * 4, stor_dst_src);
         let candidates_rb = mk("food-spawn-candidates-rb", k * 3 * f, read);
@@ -210,6 +227,8 @@ impl FoodSpawnGpu {
             xoshiro_buf,
             world_map_buf,
             obstacle_buf,
+            regrowth_buf,
+            regrowth_capacity: regrowth_size as usize,
             candidates_buf,
             valid_mask_buf,
             candidates_rb,
@@ -252,6 +271,20 @@ impl FoodSpawnGpu {
         }
         self.queue
             .write_buffer(&self.obstacle_buf, 0, bytemuck::cast_slice(mask));
+    }
+
+    /// Upload the `ResourceField` values (row-major `y * nx + x`). Only read
+    /// by the shader when `regrowth_enabled == 1`.
+    pub fn upload_regrowth(&self, field: &[f32]) {
+        assert!(
+            field.len() <= self.regrowth_capacity,
+            "food-spawn regrowth field overflow"
+        );
+        if field.is_empty() {
+            return;
+        }
+        self.queue
+            .write_buffer(&self.regrowth_buf, 0, bytemuck::cast_slice(field));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -380,6 +413,7 @@ impl FoodSpawnGpu {
                 cell_hash.sorted_buffer(),
                 &self.candidates_buf,
                 &self.valid_mask_buf,
+                &self.regrowth_buf,
             ],
         );
         {

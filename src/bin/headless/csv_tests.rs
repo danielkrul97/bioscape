@@ -348,3 +348,216 @@ fn write_events_sidecar_handles_empty_calendar_with_only_header() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn bond_to(other: u64) -> Option<bioscape::Bond> {
+    Some(bioscape::Bond {
+        other_cell_id: other,
+        stiffness: bioscape::BOND_STIFFNESS,
+        damping: bioscape::BOND_DAMPING,
+        age_ticks: 0,
+        apart_ticks: 0,
+    })
+}
+
+/// Three cells at 120° around the origin with tangential velocity ω × r.
+fn rotating_triangle_velocities(omega: f32, radius: f32) -> Vec<[f32; 3]> {
+    (0..3)
+        .map(|k| {
+            let a = k as f32 * std::f32::consts::TAU / 3.0;
+            let speed = omega * radius;
+            [-a.sin() * speed, a.cos() * speed, 0.0]
+        })
+        .collect()
+}
+
+#[test]
+fn mobility_ratio_is_zero_for_a_cluster_spinning_in_place() {
+    let v = rotating_triangle_velocities(2.0, 5.0);
+    let m = mobility_from_clusters(&v, &[0, 0, 0]);
+    assert!((m.speed_cell_avg - 10.0).abs() < 1e-4, "{m:?}");
+    assert!(m.speed_centroid_avg < 1e-4, "{m:?}");
+    assert!(m.cluster3_mobility_ratio < 1e-4, "{m:?}");
+}
+
+#[test]
+fn mobility_ratio_is_one_for_a_translating_cluster() {
+    let v = vec![[3.0, 4.0, 0.0]; 3];
+    let m = mobility_from_clusters(&v, &[2, 2, 2]);
+    assert!((m.speed_cell_avg - 5.0).abs() < 1e-9);
+    assert!((m.speed_centroid_avg - 5.0).abs() < 1e-9);
+    assert!((m.cluster3_mobility_ratio - 1.0).abs() < 1e-9);
+}
+
+#[test]
+fn mobility_spin_plus_drift_ratio_is_drift_over_member_speed() {
+    let v: Vec<[f32; 3]> = rotating_triangle_velocities(1.0, 3.0)
+        .into_iter()
+        .map(|s| [s[0] + 1.0, s[1], s[2]])
+        .collect();
+    let member_speed: f64 = v
+        .iter()
+        .map(|u| ((u[0] * u[0] + u[1] * u[1] + u[2] * u[2]) as f64).sqrt())
+        .sum::<f64>()
+        / 3.0;
+    let m = mobility_from_clusters(&v, &[0, 0, 0]);
+    assert!(
+        (m.cluster3_mobility_ratio - 1.0 / member_speed).abs() < 1e-5,
+        "{m:?}"
+    );
+    assert!(m.cluster3_mobility_ratio > 0.0 && m.cluster3_mobility_ratio < 1.0);
+}
+
+#[test]
+fn mobility_counts_singletons_in_centroid_avg_but_not_in_ratio() {
+    // Cells 0-2: spinning triangle; 3 and 4: free singletons moving at 2 and 4.
+    let mut v = rotating_triangle_velocities(1.0, 1.0);
+    v.push([2.0, 0.0, 0.0]);
+    v.push([0.0, 0.0, 4.0]);
+    let m = mobility_from_clusters(&v, &[0, 0, 0, 3, 4]);
+    assert!((m.speed_cell_avg - (3.0 + 2.0 + 4.0) / 5.0).abs() < 1e-5);
+    assert!((m.speed_centroid_avg - (2.0 + 4.0) / 5.0).abs() < 1e-5);
+    assert!(m.cluster3_mobility_ratio < 1e-5);
+    // Pairs are below the cluster-of-3 cut, so no ratio at all.
+    let pair = mobility_from_clusters(&[[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], &[0, 0]);
+    assert_eq!(pair.cluster3_mobility_ratio, 0.0);
+    assert_eq!(mobility_from_clusters(&[], &[]), Mobility::default());
+}
+
+#[test]
+fn bond_cluster_roots_group_bonded_cells_for_mobility() {
+    let v = rotating_triangle_velocities(1.0, 2.0);
+    let mut cells: Vec<Cell> = (0..4)
+        .map(|i| {
+            let mut c = base_cell();
+            c.cell_id = 10 + i as u64;
+            c.velocity = if i < 3 { v[i] } else { [0.0, 6.0, 0.0] };
+            c
+        })
+        .collect();
+    // Chain 10–11–12 (each bond stored on one side only), 13 alone.
+    cells[0].bonds[0] = bond_to(11);
+    cells[2].bonds[0] = bond_to(11);
+    let roots = bond_cluster_roots(&cells);
+    assert_eq!(roots[0], roots[1]);
+    assert_eq!(roots[1], roots[2]);
+    assert_ne!(roots[3], roots[0]);
+    assert_eq!(largest_bond_cluster(&roots), 3);
+    let velocities: Vec<[f32; 3]> = cells.iter().map(|c| c.velocity).collect();
+    let m = mobility_from_clusters(&velocities, &roots);
+    assert!(m.cluster3_mobility_ratio < 1e-5, "{m:?}");
+    assert!((m.speed_centroid_avg - 6.0 / 4.0).abs() < 1e-5, "{m:?}");
+}
+
+#[test]
+fn regrowth_columns_report_the_resource_field() {
+    let mut world = fresh_world(7);
+    world.resource.deplete([0.0, 0.0, 0.0], 0.9);
+    for empty in [false, true] {
+        if empty {
+            world.cells.clear();
+        }
+        let mut buf = Vec::new();
+        write_stats(&mut Cursor::new(&mut buf), &world, 0.0).unwrap();
+        let row = String::from_utf8(buf).unwrap();
+        let cols: Vec<&str> = row.trim_end().split(',').collect();
+        let header: Vec<&str> = CSV_HEADER.split(',').collect();
+        let col = |name: &str| -> f64 {
+            let i = header.iter().position(|h| *h == name).expect(name);
+            cols[i].parse().unwrap()
+        };
+        let n = world.resource.as_slice().len() as f64;
+        assert!((col("regrowth_min") - 0.1).abs() < 1e-3);
+        assert!((col("regrowth_depleted_frac") - 1.0 / n).abs() < 1e-4);
+        assert!((col("regrowth_avg") - (1.0 - 0.9 / n)).abs() < 1e-4);
+    }
+}
+
+/// `n` cells on a ring of `radius` in the xy plane, centred at `center`, with
+/// rigid tangential velocity ω × r plus `drift`.
+fn ring(n: usize, radius: f32, omega: f32, center: [f32; 3], drift: [f32; 3]) -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
+    (0..n)
+        .map(|k| {
+            let a = k as f32 * std::f32::consts::TAU / n as f32;
+            let pos = [center[0] + a.cos() * radius, center[1] + a.sin() * radius, center[2]];
+            let speed = omega * radius;
+            let vel = [-a.sin() * speed + drift[0], a.cos() * speed + drift[1], drift[2]];
+            (pos, vel)
+        })
+        .unzip()
+}
+
+#[test]
+fn mill_stats_flag_a_rigidly_spinning_big_cluster() {
+    let (p, v) = ring(8, 5.0, 2.0, [0.0, 0.0, 0.0], [0.0; 3]);
+    let m = mill_from_clusters(&p, &v, &[3; 8], [0.0; 3]);
+    assert_eq!(m.big_cluster_count, 1);
+    assert!((m.big_cells_frac - 1.0).abs() < 1e-9);
+    assert!((m.big_rot_coh - 1.0).abs() < 1e-4, "{m:?}");
+    assert!(m.big_trans_coh < 1e-4, "{m:?}");
+    assert!((m.largest_rot_coh - 1.0).abs() < 1e-4);
+    assert!((m.mill_cells_frac - 1.0).abs() < 1e-9, "{m:?}");
+}
+
+#[test]
+fn mill_stats_see_a_translating_big_cluster_as_no_mill() {
+    let (p, v) = ring(10, 5.0, 0.0, [0.0, 0.0, 0.0], [3.0, 4.0, 0.0]);
+    let m = mill_from_clusters(&p, &v, &[0; 10], [0.0; 3]);
+    assert_eq!(m.big_cluster_count, 1);
+    assert!(m.big_rot_coh < 1e-9, "{m:?}");
+    assert!((m.big_trans_coh - 1.0).abs() < 1e-9, "{m:?}");
+    assert_eq!(m.mill_cells_frac, 0.0);
+}
+
+#[test]
+fn mill_stats_unwrap_a_cluster_straddling_the_toroidal_seam() {
+    let half = 100.0_f32;
+    // Ring centred on the +x seam: half of it is stored at x ≈ -half.
+    let (mut p, v) = ring(12, 6.0, 1.0, [half, 0.0, 0.0], [0.0; 3]);
+    for q in &mut p {
+        if q[0] >= half {
+            q[0] -= 2.0 * half;
+        }
+    }
+    let wrapped = mill_from_clusters(&p, &v, &[0; 12], [half, half, 0.0]);
+    assert!((wrapped.big_rot_coh - 1.0).abs() < 1e-4, "{wrapped:?}");
+    let torn = mill_from_clusters(&p, &v, &[0; 12], [0.0; 3]);
+    assert!(torn.big_rot_coh < 0.9, "seam must matter: {torn:?}");
+}
+
+#[test]
+fn mill_stats_ignore_small_clusters_and_weight_big_ones_by_size() {
+    // Cluster A: 7-cell spinning ring (below the cut). Cluster B: 8-cell mill.
+    // Cluster C: 16-cell translating ring.
+    let (pa, va) = ring(7, 3.0, 1.0, [0.0, 0.0, 0.0], [0.0; 3]);
+    let (pb, vb) = ring(8, 3.0, 1.0, [50.0, 0.0, 0.0], [0.0; 3]);
+    let (pc, vc) = ring(16, 3.0, 0.0, [0.0, 50.0, 0.0], [1.0, 0.0, 0.0]);
+    let p: Vec<_> = pa.iter().chain(&pb).chain(&pc).copied().collect();
+    let v: Vec<_> = va.iter().chain(&vb).chain(&vc).copied().collect();
+    let mut labels = vec![0usize; 7];
+    labels.extend(std::iter::repeat(7).take(8));
+    labels.extend(std::iter::repeat(15).take(16));
+    let m = mill_from_clusters(&p, &v, &labels, [0.0; 3]);
+    assert_eq!(m.big_cluster_count, 2);
+    assert!((m.big_cells_frac - 24.0 / 31.0).abs() < 1e-9);
+    assert!((m.big_rot_coh - 8.0 / 24.0).abs() < 1e-4, "{m:?}");
+    assert!((m.big_trans_coh - 16.0 / 24.0).abs() < 1e-4, "{m:?}");
+    assert!(m.largest_rot_coh < 1e-9 && (m.largest_trans_coh - 1.0).abs() < 1e-9);
+    assert!((m.mill_cells_frac - 8.0 / 31.0).abs() < 1e-9, "{m:?}");
+    assert_eq!(mill_from_clusters(&[], &[], &[], [0.0; 3]), MillStats::default());
+}
+
+#[test]
+fn mill_stats_largest_tie_breaks_by_lowest_cluster_label() {
+    // Two equal-size big clusters: label 7 spins rigidly, label 2 translates.
+    let (ps, vs) = ring(8, 5.0, 2.0, [0.0, 0.0, 0.0], [0.0; 3]);
+    let (pt, vt) = ring(8, 5.0, 0.0, [200.0, 0.0, 0.0], [3.0, 0.0, 0.0]);
+    let p: Vec<[f32; 3]> = ps.iter().chain(&pt).copied().collect();
+    let v: Vec<[f32; 3]> = vs.iter().chain(&vt).copied().collect();
+    let mut labels = vec![7usize; 8];
+    labels.extend([2usize; 8]);
+    let m = mill_from_clusters(&p, &v, &labels, [0.0; 3]);
+    assert_eq!(m.big_cluster_count, 2);
+    // Label order, not insertion or hash order, decides the tie: 2 wins.
+    assert!(m.largest_trans_coh > 0.99, "{}", m.largest_trans_coh);
+    assert!(m.largest_rot_coh < 0.01, "{}", m.largest_rot_coh);
+}

@@ -33,11 +33,10 @@ struct CollisionParams {
     /// at pair formation in `bond_rest_cos`.
     bond_bend_stiffness: f32,
     bond_bend_damping: f32,
-    /// `dt/mass` ceiling for the bending impulse (`crate::DT_OVER_M_BEND_MAX`).
-    dt_over_m_bend_max: f32,
+    max_spike_length: f32,
     /// Per-bond `k·dt²·w` ceiling (`crate::BOND_SPRING_STABILITY_LIMIT`).
     bond_spring_limit: f32,
-    _pad0: u32,
+    max_body_axis: f32,
     _pad1: u32,
     _pad2: u32,
 }
@@ -98,6 +97,9 @@ pub struct CollisionGpu {
     /// Sprint 203: per-cell heading + body dims for the oriented-ellipsoid
     /// contact radius (`ellipsoid_support` in collision.wgsl).
     headings_buf: wgpu::Buffer,
+    /// Upload path only (the cells path binds `CellsGpu::pitch_buffer`):
+    /// zero until [`Self::upload_pitches`], i.e. level bodies.
+    pitches_buf: wgpu::Buffer,
     body_dims_buf: wgpu::Buffer,
     adhesion_types_buf: wgpu::Buffer,
     bond_partner_idx_buf: wgpu::Buffer,
@@ -112,6 +114,8 @@ pub struct CollisionGpu {
     bond_rest_cos_buf: wgpu::Buffer,
     contact_count_buf: wgpu::Buffer,
     contact_partners_buf: wgpu::Buffer,
+    contact_load_prev_buf: wgpu::Buffer,
+    contact_load_out_buf: wgpu::Buffer,
     deltas_buf: wgpu::Buffer,
     vel_deltas_buf: wgpu::Buffer,
     deltas_rb: wgpu::Buffer,
@@ -126,6 +130,9 @@ pub struct CollisionGpu {
     eff_radii_m: RowMirror,
     max_axes_m: RowMirror,
     body_dims_m: RowMirror,
+    /// `SPIKE_SLOTS` rods per cell, zero until [`Self::upload_spike_rods`].
+    spike_rods_buf: wgpu::Buffer,
+    spike_rods_m: RowMirror,
     adhesion_types_m: RowMirror,
     bond_partner_idx_m: RowMirror,
     bond_stiffness_m: RowMirror,
@@ -214,13 +221,19 @@ impl CollisionGpu {
         assert!(capacity > 0);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("collision"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../../shaders/collision.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("../../shaders/ellipsoid.wgsl"),
+                    include_str!("../../shaders/collision.wgsl")
+                )
+                .into(),
+            ),
         });
-        let entries: Vec<wgpu::BindGroupLayoutEntry> = (0..19)
+        let entries: Vec<wgpu::BindGroupLayoutEntry> = (0..23)
             .map(|i| {
                 let ty = if i == 0 {
                     wgpu::BufferBindingType::Uniform
-                } else if i == 6 || i == 8 || i == 13 || i == 14 {
+                } else if matches!(i, 6 | 8 | 13 | 14 | 20) {
                     wgpu::BufferBindingType::Storage { read_only: false }
                 } else {
                     wgpu::BufferBindingType::Storage { read_only: true }
@@ -328,6 +341,8 @@ impl CollisionGpu {
         let eff_radii_buf = mk("collision-eff-radii", n * f, stor_dst);
         let max_axes_buf = mk("collision-max-axes", n * f, stor_dst);
         let headings_buf = mk("collision-headings", n * f, stor_dst);
+        let pitches_buf = mk("collision-pitches", n * f, stor_dst);
+        let spike_rods_buf = mk("collision-spike-rods", n * crate::SPIKE_SLOTS as u64 * 4 * f, stor_dst);
         let body_dims_buf = mk("collision-body-dims", n * 3 * f, stor_dst);
         let adhesion_types_buf = mk("collision-adhesion-types", n * f, stor_dst);
         let bonds_total = n * (bonds.bonds_per_cell.max(1) as u64);
@@ -352,6 +367,8 @@ impl CollisionGpu {
             contacts_total * f,
             stor_dst_src,
         );
+        let contact_load_prev_buf = mk("collision-contact-load-prev", n * f, stor_dst);
+        let contact_load_out_buf = mk("collision-contact-load-out", n * f, stor_src);
         let deltas_buf = mk("collision-deltas", n * 3 * f, stor_src);
         let vel_deltas_buf = mk("collision-vel-deltas", n * 3 * f, stor_src);
         let deltas_rb = mk("collision-deltas-rb", n * 3 * f, read);
@@ -378,6 +395,7 @@ impl CollisionGpu {
             eff_radii_buf,
             max_axes_buf,
             headings_buf,
+            pitches_buf,
             body_dims_buf,
             adhesion_types_buf,
             bond_partner_idx_buf,
@@ -387,6 +405,8 @@ impl CollisionGpu {
             bond_rest_cos_buf,
             contact_count_buf,
             contact_partners_buf,
+            contact_load_prev_buf,
+            contact_load_out_buf,
             deltas_buf,
             vel_deltas_buf,
             deltas_rb,
@@ -398,6 +418,8 @@ impl CollisionGpu {
             eff_radii_m: RowMirror::new(),
             max_axes_m: RowMirror::new(),
             body_dims_m: RowMirror::new(),
+            spike_rods_buf,
+            spike_rods_m: RowMirror::new(),
             adhesion_types_m: RowMirror::new(),
             bond_partner_idx_m: RowMirror::new(),
             bond_stiffness_m: RowMirror::new(),
@@ -409,6 +431,18 @@ impl CollisionGpu {
             apply_params_buf,
             apply_bg: BindGroupCache::new(),
         })
+    }
+
+    pub fn upload_pitches(&self, pitches: &[f32]) {
+        self.queue
+            .write_buffer(&self.pitches_buf, 0, bytemuck::cast_slice(pitches));
+    }
+
+    /// Per cell `SPIKE_SLOTS` × (length, azimuth, elevation, complexity), with
+    /// length 0 past the active spike count. Kept until the next upload.
+    pub fn upload_spike_rods(&mut self, rods: &[[f32; 4]]) {
+        self.spike_rods_m
+            .upload(&self.queue, &self.spike_rods_buf, rods, crate::SPIKE_SLOTS);
     }
 
     /// Convenience wrapper — owns the encoder + submit + readback in one call.
@@ -548,9 +582,11 @@ impl CollisionGpu {
             dt: 1.0 / crate::FIXED_TIMESTEP_HZ,
             bond_bend_stiffness: crate::BOND_BENDING_STIFFNESS,
             bond_bend_damping: crate::BOND_BENDING_DAMPING,
-            dt_over_m_bend_max: crate::DT_OVER_M_BEND_MAX,
+            max_spike_length: crate::MAX_SPIKE_LENGTH,
             bond_spring_limit: crate::BOND_SPRING_STABILITY_LIMIT,
-            _pad0: 0,
+            max_body_axis: crate::MAX_BODY_LENGTH
+                .max(crate::MAX_BODY_WIDTH)
+                .max(crate::MAX_BODY_HEIGHT),
             _pad1: 0,
             _pad2: 0,
         };
@@ -686,6 +722,22 @@ impl CollisionGpu {
                     binding: 18,
                     resource: self.body_dims_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 19,
+                    resource: self.contact_load_prev_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 20,
+                    resource: self.contact_load_out_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 21,
+                    resource: self.pitches_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 22,
+                    resource: self.spike_rods_buf.as_entire_binding(),
+                },
             ],
         });
 
@@ -701,6 +753,16 @@ impl CollisionGpu {
         let bytes = (n as u64) * 3 * 4;
         let count_bytes = (n as u64) * 4;
         let partners_bytes = (n as u64) * (self.max_contacts_per_cell as u64) * 4;
+        // shortcut: loads stay keyed by slot, so after a death compaction a
+        // moved cell splits by its slot's old load for one tick (still the
+        // same value at both ends of a pair, so momentum holds).
+        encoder.copy_buffer_to_buffer(
+            &self.contact_load_out_buf,
+            0,
+            &self.contact_load_prev_buf,
+            0,
+            count_bytes,
+        );
         encoder.copy_buffer_to_buffer(&self.deltas_buf, 0, &self.deltas_rb, 0, bytes);
         encoder.copy_buffer_to_buffer(&self.vel_deltas_buf, 0, &self.vel_deltas_rb, 0, bytes);
         encoder.copy_buffer_to_buffer(
@@ -795,9 +857,11 @@ impl CollisionGpu {
             dt: 1.0 / crate::FIXED_TIMESTEP_HZ,
             bond_bend_stiffness: crate::BOND_BENDING_STIFFNESS,
             bond_bend_damping: crate::BOND_BENDING_DAMPING,
-            dt_over_m_bend_max: crate::DT_OVER_M_BEND_MAX,
+            max_spike_length: crate::MAX_SPIKE_LENGTH,
             bond_spring_limit: crate::BOND_SPRING_STABILITY_LIMIT,
-            _pad0: 0,
+            max_body_axis: crate::MAX_BODY_LENGTH
+                .max(crate::MAX_BODY_WIDTH)
+                .max(crate::MAX_BODY_HEIGHT),
             _pad1: 0,
             _pad2: 0,
         };
@@ -838,8 +902,7 @@ impl CollisionGpu {
 
         // Positions / velocities / mass / heading come from the persistent
         // `CellsGpu` buffers (uploaded in brain_act); eff_radii stays on the
-        // internal content-cached buffer because `apply_morph` runs between
-        // brain_act and this dispatch.
+        // internal content-cached buffer (see the doc comment above).
         let bind_group = self.cells_bg.get(
             &self.device,
             &self.bind_group_layout,
@@ -864,6 +927,10 @@ impl CollisionGpu {
                 &self.bond_rest_cos_buf,
                 cells_gpu.heading_buffer(),
                 &self.body_dims_buf,
+                &self.contact_load_prev_buf,
+                &self.contact_load_out_buf,
+                cells_gpu.pitch_buffer(),
+                &self.spike_rods_buf,
             ],
         );
 
@@ -879,6 +946,16 @@ impl CollisionGpu {
         let bytes = (n as u64) * 3 * 4;
         let count_bytes = (n as u64) * 4;
         let partners_bytes = (n as u64) * (self.max_contacts_per_cell as u64) * 4;
+        // shortcut: loads stay keyed by slot, so after a death compaction a
+        // moved cell splits by its slot's old load for one tick (still the
+        // same value at both ends of a pair, so momentum holds).
+        encoder.copy_buffer_to_buffer(
+            &self.contact_load_out_buf,
+            0,
+            &self.contact_load_prev_buf,
+            0,
+            count_bytes,
+        );
         encoder.copy_buffer_to_buffer(&self.deltas_buf, 0, &self.deltas_rb, 0, bytes);
         encoder.copy_buffer_to_buffer(&self.vel_deltas_buf, 0, &self.vel_deltas_rb, 0, bytes);
         encoder.copy_buffer_to_buffer(

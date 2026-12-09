@@ -1,7 +1,7 @@
 use super::*;
 use crate::{Brain, BRAIN_HIDDEN, BRAIN_INPUTS, BRAIN_INPUTS_SENSORY, BRAIN_OUTPUTS};
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use wgpu::util::DeviceExt;
 
 fn try_ctx() -> Option<GpuContext> {

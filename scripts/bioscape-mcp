@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Launches the stdio MCP bridge for Claude Code (see .mcp.json). Prefers an
+# already built binary (debug or release, whichever is newer) and builds the
+# bridge only when neither exists. stdout is the MCP channel, so every
+# diagnostic goes to stderr.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+newest=""
+for candidate in target/debug/bioscape-mcp target/release/bioscape-mcp; do
+    [ -x "$candidate" ] || continue
+    if [ -z "$newest" ] || [ "$candidate" -nt "$newest" ]; then
+        newest="$candidate"
+    fi
+done
+if [ -z "$newest" ]; then
+    # Match the feature set the existing build used, so the library is not
+    # rebuilt in a second configuration (a dev-feature dylib marks a dev build).
+    features=()
+    if ls target/debug/deps/libbevy_dylib-*.so >/dev/null 2>&1; then
+        features=(--features dev)
+    fi
+    echo "bioscape-mcp: building the bridge (cargo build ${features[*]} --bin bioscape-mcp)…" >&2
+    cargo build -q "${features[@]}" --bin bioscape-mcp >&2
+    newest=target/debug/bioscape-mcp
+fi
+exec "$newest" "$@"

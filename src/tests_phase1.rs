@@ -7,7 +7,7 @@ use crate::test_helpers::*;
 use crate::*;
 use core::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 
 // ─── events.rs ──────────────────────────────────────────────────────────────
 
@@ -464,12 +464,28 @@ fn make_mating_child_inherits_lineage_from_a() {
     b.lineage_id = 99;
     b.lineage_birth_gen = 200;
     let mut rng = StdRng::seed_from_u64(0);
-    let child = make_mating_child(&a, &b, &mut rng, 42);
+    let child = make_mating_child(&a, &b, &mut rng, 42, &MUTATION_CONFIG);
     assert_eq!(child.lineage_id, 7);
     assert_eq!(child.lineage_birth_gen, 100);
     assert_eq!(child.cell_id, 42);
     assert_eq!(child.age, 0);
     assert_eq!(child.reproduce_cooldown_ticks, 0);
+}
+
+#[test]
+fn mating_child_spawns_between_partners_across_the_seam() {
+    let mut a = base_cell();
+    let mut b = base_cell();
+    a.position = [WORLD_HALF[0] - 10.0, 0.0, 0.0];
+    b.position = [-WORLD_HALF[0] + 10.0, 0.0, 0.0];
+    a.velocity = [6.0, 0.0, 0.0];
+    b.velocity = [0.0, 6.0, 0.0];
+    let mut rng = StdRng::seed_from_u64(3);
+    let child = make_mating_child(&a, &b, &mut rng, 1, &MUTATION_CONFIG);
+    let gap = min_image_delta(a.position, child.position, WORLD_HALF);
+    assert!(gap[0].abs() <= 10.5, "child {:?} not next to partners", child.position);
+    // Equal-mass parents: the child carries their mean velocity.
+    assert!((child.velocity[0] - 3.0).abs() < 1e-4 && (child.velocity[1] - 3.0).abs() < 1e-4);
 }
 
 #[test]
@@ -486,7 +502,7 @@ fn make_mating_child_energy_is_sum_of_parent_birth_energies() {
     a.genome.birth_energy = 40.0;
     b.genome.birth_energy = 30.0;
     let mut rng = StdRng::seed_from_u64(1);
-    let child = make_mating_child(&a, &b, &mut rng, 0);
+    let child = make_mating_child(&a, &b, &mut rng, 0, &MUTATION_CONFIG);
     assert!((child.energy - 70.0).abs() < 1e-3);
 }
 
@@ -498,7 +514,7 @@ fn make_mating_child_cell_state_clamped_to_unit_range() {
     b.cell_state = 1.0;
     let mut rng = StdRng::seed_from_u64(2);
     for _ in 0..50 {
-        let child = make_mating_child(&a, &b, &mut rng, 0);
+        let child = make_mating_child(&a, &b, &mut rng, 0, &MUTATION_CONFIG);
         assert!(child.cell_state >= 0.0 && child.cell_state <= 1.0);
     }
 }
@@ -522,7 +538,7 @@ fn make_mating_child_starts_without_bonds() {
         apart_ticks: 0,
     });
     let mut rng = StdRng::seed_from_u64(3);
-    let child = make_mating_child(&a, &b, &mut rng, 0);
+    let child = make_mating_child(&a, &b, &mut rng, 0, &MUTATION_CONFIG);
     assert_eq!(child.n_bonds(), 0);
 }
 
@@ -614,7 +630,7 @@ fn food_apply_gravity_noop_in_flat_world() {
         age_ticks: 0,
         kind: FoodKind::Plant,
     };
-    food.apply_gravity(1.0, 0.0);
+    food.apply_gravity(1.0, 0.0, FOOD_SINK_RATE);
     assert_eq!(food.position[2], 0.0);
 }
 
@@ -625,7 +641,7 @@ fn food_apply_gravity_clamped_to_floor() {
         age_ticks: 0,
         kind: FoodKind::Carrion,
     };
-    food.apply_gravity(100.0, 100.0);
+    food.apply_gravity(100.0, 100.0, FOOD_SINK_RATE);
     assert!((food.position[2] - (-100.0)).abs() < 1e-3);
 }
 
@@ -637,7 +653,7 @@ fn food_apply_gravity_subtracts_sink_rate() {
         kind: FoodKind::Plant,
     };
     let dt = 0.5;
-    food.apply_gravity(dt, 100.0);
+    food.apply_gravity(dt, 100.0, FOOD_SINK_RATE);
     assert!((food.position[2] - (50.0 - FOOD_SINK_RATE * dt)).abs() < 1e-3);
 }
 
@@ -852,12 +868,45 @@ fn smell_field_new_zero_initialized() {
 }
 
 #[test]
-fn smell_field_add_source_ignores_out_of_bounds_z() {
+fn smell_field_z_clamps_to_edge_layer() {
     let mut f = SmellField::new([4, 4, 2], [10.0, 10.0, 5.0]);
-    f.add_source([0.0, 0.0, 100.0], 5.0);
-    for &v in f.grid_ref() {
-        assert_eq!(v, 0.0);
+    f.add_source([0.0, 0.0, 5.0], 5.0);
+    let total: f32 = f.grid_ref().iter().sum();
+    assert!((total - 5.0).abs() < 1e-6, "source on the ceiling was dropped");
+    assert_eq!(f.sample([0.0, 0.0, 5.0]), f.sample([0.0, 0.0, 4.0]));
+    assert_eq!(f.sample([0.0, 0.0, 50.0]), f.sample([0.0, 0.0, 4.0]));
+}
+
+#[test]
+fn smell_field_diffusion_is_isotropic_in_world_units() {
+    // The live voxel shape: 30 × 16.875 × 12.5 world units.
+    let res = [32usize, 32, 16];
+    let half = [480.0_f32, 270.0, 100.0];
+    let mut f = SmellField::new(res, half);
+    let cs = [0, 1, 2].map(|a| 2.0 * half[a] / res[a] as f32);
+    let src = [cs[0] * 0.5, cs[1] * 0.5, cs[2] * 0.5];
+    f.add_source(src, 1.0);
+    for _ in 0..10 {
+        f.step(0.15, 0.0, 1.0 / 60.0);
     }
+    let mut var = [0.0_f64; 3];
+    let mut mass = 0.0_f64;
+    for k in 0..res[2] {
+        for j in 0..res[1] {
+            for i in 0..res[0] {
+                let c = f.grid_ref()[(k * res[1] + j) * res[0] + i] as f64;
+                let p = [i, j, k];
+                for a in 0..3 {
+                    let x = (p[a] as f32 + 0.5) * cs[a] - half[a] - src[a];
+                    var[a] += c * (x as f64) * (x as f64);
+                }
+                mass += c;
+            }
+        }
+    }
+    let var = var.map(|v| v / mass);
+    let (lo, hi) = (var.iter().cloned().fold(f64::MAX, f64::min), var.iter().cloned().fold(0.0, f64::max));
+    assert!(hi / lo < 1.1, "spread per axis (u²) {var:?}");
 }
 
 #[test]
@@ -890,14 +939,6 @@ fn smell_field_step_diffusion_spreads_concentration() {
 }
 
 #[test]
-fn smell_field_sample_out_of_z_range_returns_zero() {
-    let mut f = SmellField::new([4, 4, 2], [10.0, 10.0, 5.0]);
-    f.add_source([0.0, 0.0, 0.0], 5.0);
-    let v = f.sample([0.0, 0.0, 1000.0]);
-    assert_eq!(v, 0.0);
-}
-
-#[test]
 fn smell_field_gradient_at_uniform_field_is_zero() {
     let mut f = SmellField::new([4, 4, 2], [10.0, 10.0, 5.0]);
     let n = 4 * 4 * 2;
@@ -905,6 +946,18 @@ fn smell_field_gradient_at_uniform_field_is_zero() {
     f.replace_grid_from(&uniform);
     let g = f.gradient_at([0.0, 0.0, 0.0], 1.0);
     assert!(g[0].abs() < 1e-6 && g[1].abs() < 1e-6);
+}
+
+#[test]
+fn smell_field_gradient_sees_a_ramp_from_mid_voxel() {
+    // 30-unit voxels with a 10-unit stencil: both samples used to land in
+    // the voxel the cell sits in, so a cell in its middle third saw nothing.
+    let (nx, ny, nz) = (8, 2, 2);
+    let mut f = SmellField::new([nx, ny, nz], [120.0, 10.0, 5.0]);
+    let grid: Vec<f32> = (0..nx * ny * nz).map(|i| (i % nx) as f32).collect();
+    f.replace_grid_from(&grid);
+    let g = f.gradient_at([15.0, 0.0, 0.0], SMELL_SAMPLE_EPSILON);
+    assert!((g[0] - 1.0 / 30.0).abs() < 1e-6, "d/dx {}", g[0]);
 }
 
 #[test]

@@ -26,11 +26,15 @@ struct FoodSpawnParams {
     obstacle_nx: u32,
     obstacle_ny: u32,
     obstacle_nz: u32,
-    _pad0: u32,
+    food_patch_scale_y: f32,
     generation: u32,
     food_patch_contrast: f32,
-    food_patch_scale: f32,
+    food_patch_scale_x: f32,
     food_patch_drift: f32,
+    regrowth_enabled: u32,
+    regrowth_nx: u32,
+    regrowth_ny: u32,
+    regrowth_cell_size: f32,
 }
 
 @group(0) @binding(0) var<uniform> params: FoodSpawnParams;
@@ -43,6 +47,7 @@ struct FoodSpawnParams {
 @group(0) @binding(7) var<storage, read> hash_sorted: array<u32>;
 @group(0) @binding(8) var<storage, read_write> candidate_positions: array<f32>;
 @group(0) @binding(9) var<storage, read_write> valid_mask: array<u32>;
+@group(0) @binding(10) var<storage, read> regrowth_field: array<f32>;
 
 fn rotl_u32(x: u32, k: u32) -> u32 {
     return (x << k) | (x >> (32u - k));
@@ -137,6 +142,17 @@ fn sample_world_map(pos: vec3<f32>) -> f32 {
     return world_map_field[idx];
 }
 
+// Nearest-cell sample matching `ResourceField::index_for` on CPU (xy toroidal,
+// nominal cell size; the last row/column is partial when it doesn't divide).
+fn sample_regrowth(pos: vec3<f32>) -> f32 {
+    let nx = i32(params.regrowth_nx);
+    let ny = i32(params.regrowth_ny);
+    let inv_cell = 1.0 / params.regrowth_cell_size;
+    let xi = wrapped_axis_index(pos.x, params.world_half_x, inv_cell, nx);
+    let yi = wrapped_axis_index(pos.y, params.world_half_y, inv_cell, ny);
+    return clamp(regrowth_field[u32(yi) * u32(nx) + u32(xi)], 0.0, 1.0);
+}
+
 // Same bucket geometry as `ObstacleField::sample` (xy toroidal, z clamp).
 // Returns true when the bucket is marked occupied (1u in the mask).
 fn sample_obstacle(pos: vec3<f32>) -> bool {
@@ -186,13 +202,24 @@ fn food_spawn(@builtin(global_invocation_id) gid: vec3<u32>) {
     // makes some regions fertile and others barren so recurrent brains gain a
     // reason to remember resource locations. patch in [0,1]; reject in deserts.
     let drift = params.food_patch_drift * f32(params.generation);
-    let pw = sin(params.food_patch_scale * pos.x + drift)
-           * sin(params.food_patch_scale * pos.y - drift * 0.7);
+    let pw = sin(params.food_patch_scale_x * pos.x + drift)
+           * sin(params.food_patch_scale_y * pos.y - drift * 0.7);
     let patch_val = 0.5 + 0.5 * pw;
     let patch_rej = params.food_patch_contrast * (1.0 - patch_val);
     if (uniform01(&s) < patch_rej) {
         xoshiro_state[i] = s;
         return;
+    }
+
+    // Depletable resource field: accept with probability r (`>=` makes r = 0
+    // always reject and r = 1 never). Disabled draws nothing, so the RNG
+    // stream stays byte-identical to the pre-regrowth baseline.
+    if (params.regrowth_enabled == 1u) {
+        let r = sample_regrowth(pos);
+        if (uniform01(&s) >= r) {
+            xoshiro_state[i] = s;
+            return;
+        }
     }
 
     // Obstacle mask rejection (only when maze active).

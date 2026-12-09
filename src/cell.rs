@@ -1,4 +1,4 @@
-use rand::Rng;
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 
 use crate::*;
@@ -244,14 +244,28 @@ impl Cell {
     /// so parent, daughters and siblings share a family while distant
     /// descendants of one founder do not.
     pub fn kin_key_for_offspring(&mut self) -> u64 {
-        if self.age >= crate::KIN_KEY_GRACE_TICKS {
-            self.kin_key = self.cell_id;
-        }
+        self.adopt_offspring_kin_key();
         self.kin_key
     }
 
+    /// The key an offspring born now would carry, without the parent-side
+    /// update; `adopt_offspring_kin_key` applies that once the birth is final.
+    pub fn offspring_kin_key(&self) -> u64 {
+        if self.age >= crate::KIN_KEY_GRACE_TICKS {
+            self.cell_id
+        } else {
+            self.kin_key
+        }
+    }
+
+    pub fn adopt_offspring_kin_key(&mut self) {
+        if self.age >= crate::KIN_KEY_GRACE_TICKS {
+            self.kin_key = self.cell_id;
+        }
+    }
+
     pub fn random(
-        rng: &mut impl Rng,
+        rng: &mut impl RngExt,
         world_half: [f32; 3],
         lineage_id: u64,
         lineage_birth_gen: u64,
@@ -275,7 +289,7 @@ impl Cell {
     }
 
     pub fn from_genome(
-        rng: &mut impl Rng,
+        rng: &mut impl RngExt,
         genome: Genome,
         world_half: [f32; 3],
         lineage_id: u64,
@@ -466,17 +480,17 @@ impl Cell {
         self.position[1] += self.velocity[1] * dt;
         self.position[2] += self.velocity[2] * dt;
         self.heading += self.angular_velocity * dt;
+        self.heading -= TAU * ((self.heading + 0.5 * TAU) / TAU).floor();
         // Gravity only fires when there's a z-volume, and runs before drag
         // so drag can balance it into a terminal velocity.
         if world_half[2] > 0.0 {
             self.velocity[2] -= GRAVITY * dt;
         }
-        // Pitch capped at ±π/12 — tight enough that random brain noise only
-        // drifts z slightly, while still allowing deliberate dives.
-        self.pitch = (self.pitch + self.pitch_velocity * dt).clamp(
-            -core::f32::consts::FRAC_PI_6 * 0.5,
-            core::f32::consts::FRAC_PI_6 * 0.5,
-        );
+        let limit = PITCH_LIMIT;
+        self.pitch = (self.pitch + self.pitch_velocity * dt).clamp(-limit, limit);
+        if self.pitch.abs() >= limit && self.pitch * self.pitch_velocity > 0.0 {
+            self.pitch_velocity = 0.0;
+        }
     }
 
     fn apply_anisotropic_drag(&mut self, dt: f32, physics: &PhysicsConfig) {
@@ -485,11 +499,14 @@ impl Cell {
         let v_perp_x = self.velocity[0] - v_par * fx;
         let v_perp_y = self.velocity[1] - v_par * fy;
         let v_perp_z = self.velocity[2] - v_par * fz;
-        let v_perp_mag = (v_perp_x * v_perp_x + v_perp_y * v_perp_y + v_perp_z * v_perp_z).sqrt();
+        let speed = (self.velocity[0] * self.velocity[0]
+            + self.velocity[1] * self.velocity[1]
+            + self.velocity[2] * self.velocity[2])
+            .sqrt();
         let length = self.phenotype.body_length;
         let width = self.phenotype.body_width;
-        let drag_par_factor = physics.drag * v_par.abs() * width * dt;
-        let drag_perp_factor = physics.drag * v_perp_mag * length * dt;
+        let drag_par_factor = physics.drag * speed * width * dt;
+        let drag_perp_factor = physics.drag * speed * length * dt;
         let new_v_par = v_par - drag_par_factor * v_par;
         let new_v_perp_x = v_perp_x - drag_perp_factor * v_perp_x;
         let new_v_perp_y = v_perp_y - drag_perp_factor * v_perp_y;
@@ -570,9 +587,22 @@ impl Cell {
             let p = self.position[1] + world_half[1];
             self.position[1] = p - (p / wy).floor() * wy - world_half[1];
         }
-        if world_half[2] > 0.0 && self.position[2].abs() > world_half[2] {
-            self.velocity[2] = -self.velocity[2];
-            self.position[2] = self.position[2].clamp(-world_half[2], world_half[2]);
+        self.bounce_z(world_half[2]);
+    }
+
+    /// Mirror of the `step.wgsl` floor/ceiling: the body stays inside and only
+    /// outward velocity is reflected.
+    fn bounce_z(&mut self, half_z: f32) {
+        if half_z <= 0.0 {
+            return;
+        }
+        let up = crate::Footprint::of(self).support([0.0, 0.0, 1.0]);
+        let wall_z = (half_z - CELL_RADIUS * up).max(0.0);
+        if self.position[2].abs() > wall_z {
+            if self.position[2] * self.velocity[2] > 0.0 {
+                self.velocity[2] = -self.velocity[2];
+            }
+            self.position[2] = self.position[2].clamp(-wall_z, wall_z);
         }
     }
 
@@ -603,10 +633,7 @@ impl Cell {
                 self.velocity[1] = 0.0;
             }
         }
-        if world_half[2] > 0.0 && self.position[2].abs() > world_half[2] {
-            self.velocity[2] = -self.velocity[2];
-            self.position[2] = self.position[2].clamp(-world_half[2], world_half[2]);
-        }
+        self.bounce_z(world_half[2]);
     }
 
     /// Resolve overlap with maze obstacles. Pushes the cell back along the
@@ -614,9 +641,7 @@ impl Cell {
     /// and accrues a small `damage_accum` so the brain perceives the bump
     /// next tick (slot 14). Returns true if a collision was resolved.
     pub fn apply_obstacle_collision(&mut self, field: &ObstacleField) -> bool {
-        let radius = self
-            .phenotype
-            .effective_radius()
+        let radius = (crate::CELL_RADIUS * self.phenotype.effective_radius())
             .max(crate::CELL_RADIUS * 0.5);
         let push = field.collision_push(self.position, radius);
         if push[0].abs() < 1e-4 && push[1].abs() < 1e-4 {
@@ -761,51 +786,24 @@ impl Cell {
         )
     }
 
-    /// Extended eat test combining the body ellipsoid with one cone per
-    /// active spike. Each cone has its apex at `cell_pos + dir × (eff_r +
-    /// length)`, axis along the spike direction, half-angle scaled by
-    /// `spike_complexity_grab_factor`, and reach `length ×
-    /// SPIKE_GRAB_REACH_BONUS` from the tip. The cell eats the food if the
-    /// ellipsoid OR any active spike cone accepts it.
+    /// The body's eat ellipsoid, or any active spike rod within
+    /// `SPIKE_GRAB_RADIUS × spike_complexity_grab_factor` of the food. Mirror
+    /// of `eat_food.wgsl`.
     pub fn eat_test_with_spikes(&self, food: &Food, eat_factor: f32) -> bool {
         if self.eat_test(food, eat_factor) {
             return true;
         }
-        let eff_r = self.phenotype.effective_radius();
-        for spike in self.phenotype.active_spikes() {
-            if spike.length <= 0.0 {
-                continue;
-            }
-            let dir = spike_direction(self.heading, self.pitch, spike);
-            let tip_dist = eff_r + spike.length;
-            let tip = [
-                self.position[0] + dir[0] * tip_dist,
-                self.position[1] + dir[1] * tip_dist,
-                self.position[2] + dir[2] * tip_dist,
-            ];
-            let dx = food.position[0] - tip[0];
-            let dy = food.position[1] - tip[1];
-            let dz = food.position[2] - tip[2];
-            let dist_sq = dx * dx + dy * dy + dz * dz;
-            let max_range = spike.length * SPIKE_GRAB_REACH_BONUS;
-            if dist_sq > max_range * max_range {
-                continue;
-            }
-            if dist_sq < f32::EPSILON {
-                return true;
-            }
-            let dist = dist_sq.sqrt();
-            let cos_food = (dx * dir[0] + dy * dir[1] + dz * dir[2]) / dist;
-            let half_angle = SPIKE_GRAB_HALF_ANGLE * spike_complexity_grab_factor(spike.complexity);
-            if cos_food >= half_angle.cos() {
-                return true;
-            }
-        }
-        false
+        let body = crate::Footprint::of(self);
+        let rel: [f32; 3] = core::array::from_fn(|i| food.position[i] - self.position[i]);
+        self.phenotype.active_spikes().iter().any(|spike| {
+            let (root, tip) = body.spike_rod(spike);
+            let grab = crate::SPIKE_GRAB_RADIUS * spike_complexity_grab_factor(spike.complexity);
+            spike.length > 0.0 && crate::point_segment_distance(rel, root, tip) <= grab
+        })
     }
 
-    /// Eat the food (charge `food_value`) if the ellipsoid + spike cones
-    /// accept it.
+    /// Eat the food (charge `food_value`) if the ellipsoid or a spike rod
+    /// accepts it.
     pub fn try_eat(&mut self, food: &Food, eat_factor: f32, food_value: f32) -> bool {
         if self.eat_test_with_spikes(food, eat_factor) {
             self.energy += food_value;
@@ -813,15 +811,6 @@ impl Cell {
         } else {
             false
         }
-    }
-
-    /// Absorb part of `damage_accum` with the shell before the brain reads
-    /// the damage signal. Caller invokes this *before* `populate_brain_inputs`
-    /// (which reads and resets the accumulator). `shell × ABSORB × dt`,
-    /// floored at 0.
-    pub fn apply_shell_absorb(&mut self, dt: f32) {
-        let absorb = self.phenotype.shell_thickness * SHELL_ABSORB_PER_TICK * dt;
-        self.damage_accum = (self.damage_accum - absorb).max(0.0);
     }
 
     /// Wave 2 episodic novelty: bin `pos` to a `NOVELTY_GRID_CELL_SIZE`-sized
@@ -863,12 +852,10 @@ impl Cell {
     /// Uses the per-cell `xoshiro_state` so the RNG stream is deterministic
     /// per cell *and identical across CPU and GPU compute paths* (the GPU
     /// shader in `brownian.wgsl` runs the same xoshiro128++ + Box-Muller on
-    /// each per-cell state). Consumes two gaussian pairs per call to mirror
-    /// the shader: pair 1 → x, y; pair 2 → z (second component discarded
-    /// in 2D mode so the stream state stays in lockstep regardless of
-    /// `world_half_z`).
+    /// each per-cell state). Pair 1 → x, y; in 3D a second pair → z (its
+    /// second component discarded), as in the shader.
     pub fn apply_brownian(&mut self, sqrt_dt: f32, world_half_z: f32) {
-        // Sprint 202: brownian kicks scale as 1/√mass (equipartition).
+        // Sprint 202: brownian kicks scale as 1/√mass.
         let inv_sqrt_mass = self.phenotype.mass().sqrt().recip();
         let scale = THERMAL_NOISE * sqrt_dt * inv_sqrt_mass;
         let (gx, gy) = self.xoshiro_state.next_gaussian_pair();

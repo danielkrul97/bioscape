@@ -1,4 +1,4 @@
-use rand::Rng;
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 
 use crate::*;
@@ -204,7 +204,7 @@ pub fn coop_handshake_winners(present: &[(usize, f32, f32)]) -> Option<Vec<usize
 
 /// Random position inside the world bounds (toroidal XY, optionally
 /// non-zero Z). Mirrors `Food::random`.
-pub fn random_coop_position(rng: &mut impl Rng, world_half: [f32; 3]) -> [f32; 3] {
+pub fn random_coop_position(rng: &mut impl RngExt, world_half: [f32; 3]) -> [f32; 3] {
     let z = if world_half[2] > 0.0 {
         rng.random_range(-world_half[2]..world_half[2])
     } else {
@@ -261,7 +261,7 @@ pub fn eat_efficiency(kind: FoodKind, carnivore_score: f32) -> f32 {
 }
 
 impl Food {
-    pub fn random(rng: &mut impl Rng, world_half: [f32; 3]) -> Self {
+    pub fn random(rng: &mut impl RngExt, world_half: [f32; 3]) -> Self {
         // Skip the z-axis RNG draw when the world is 2D so the RNG stream
         // matches the pre-3D baseline byte-for-byte.
         let z = if world_half[2] > 0.0 {
@@ -280,13 +280,13 @@ impl Food {
         }
     }
 
-    /// Sink the food downward at `FOOD_SINK_RATE`, clamped to the floor.
+    /// Sink the food downward at `sink_rate`, clamped to the floor.
     /// No-op when the z-volume is inactive.
-    pub fn apply_gravity(&mut self, dt: f32, world_half_z: f32) {
+    pub fn apply_gravity(&mut self, dt: f32, world_half_z: f32, sink_rate: f32) {
         if world_half_z <= 0.0 {
             return;
         }
-        self.position[2] = (self.position[2] - FOOD_SINK_RATE * dt).max(-world_half_z);
+        self.position[2] = (self.position[2] - sink_rate * dt).max(-world_half_z);
     }
 
     /// Linear value decay by age, clamped at 0.

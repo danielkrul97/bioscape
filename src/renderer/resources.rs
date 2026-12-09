@@ -1,6 +1,8 @@
 use bevy::prelude::*;
-use bioscape::{EventCalendar, SimClock, INITIAL_CELLS};
+use bioscape::sim::summary::gen_record;
+use bioscape::{EventCalendar, MazeDifficulty, SimClock, INITIAL_CELLS};
 use rustc_hash::FxHashMap;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -180,11 +182,12 @@ pub(super) struct CellMesh(pub(super) Handle<Mesh>);
 
 /// Shared unit meshes for the non-cell visuals; instances scale them.
 #[derive(Resource, Clone)]
-pub(super) struct VisualMeshes {
+pub(crate) struct VisualMeshes {
     pub(super) bristle: Handle<Mesh>,
+    pub(super) flagellum: Handle<Mesh>,
+    pub(super) burst: Handle<Mesh>,
     pub(super) bridge: Handle<Mesh>,
     pub(super) food: Handle<Mesh>,
-    pub(super) snow: Handle<Mesh>,
 }
 
 /// Orbit camera state. The camera circles `target` in spherical coordinates
@@ -270,4 +273,102 @@ pub(super) struct ScreencastConfig {
     pub(super) started_at: Option<f32>,
     pub(super) last_capture: f32,
     pub(super) frame_idx: u32,
+}
+
+/// Sim rebuilds that only the systems owning the ECS side effects (entity
+/// despawn, wall meshes) may perform. The MCP dispatcher queues them here;
+/// `restart_simulation` / `toggle_maze_world` consume them and bump the
+/// `*_done` counters so a deferred reply can tell when its ticket finished.
+#[derive(Resource, Default)]
+pub(super) struct UiRequests {
+    pub(super) restart: Option<RestartRequest>,
+    pub(super) restart_issued: u64,
+    pub(super) restart_done: u64,
+    pub(super) last_restart_error: Option<String>,
+    pub(super) maze: Option<MazeRequest>,
+    pub(super) maze_issued: u64,
+    pub(super) maze_done: u64,
+}
+
+impl UiRequests {
+    pub(super) fn request_restart(&mut self, request: RestartRequest) -> u64 {
+        self.restart = Some(request);
+        self.restart_issued += 1;
+        self.restart_issued
+    }
+
+    pub(super) fn request_maze(&mut self, request: MazeRequest) -> u64 {
+        self.maze = Some(request);
+        self.maze_issued += 1;
+        self.maze_issued
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum RestartRequest {
+    Fresh,
+    Checkpoint(PathBuf),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct MazeRequest {
+    pub(super) difficulty: Option<MazeDifficulty>,
+    pub(super) seed: Option<u64>,
+}
+
+/// Cell the orbit camera tracks every frame (`look_at_cell … follow`).
+#[derive(Resource, Default)]
+pub(super) struct CameraFollow(pub(super) Option<u64>);
+
+/// One compact record per finished generation, so an agent can read a trend
+/// without polling the sim every generation.
+#[derive(Resource)]
+pub(super) struct GenHistory {
+    rows: VecDeque<serde_json::Value>,
+    capacity: usize,
+}
+
+impl Default for GenHistory {
+    fn default() -> Self {
+        Self::with_capacity(2000)
+    }
+}
+
+impl GenHistory {
+    pub(super) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            rows: VecDeque::with_capacity(capacity.min(256)),
+            capacity,
+        }
+    }
+
+    pub(super) fn record(&mut self, world: &bioscape::sim::World, generation: u64) {
+        if self.rows.len() == self.capacity {
+            self.rows.pop_front();
+        }
+        self.rows.push_back(gen_record(world, generation));
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.rows.clear();
+    }
+
+    /// The most recent `last` rows, thinned to every `every`-th (the newest
+    /// row is always kept), oldest first.
+    pub(super) fn tail(&self, last: usize, every: usize) -> Vec<serde_json::Value> {
+        let every = every.max(1);
+        let start = self.rows.len().saturating_sub(last);
+        let newest = self.rows.len().saturating_sub(1);
+        self.rows
+            .iter()
+            .enumerate()
+            .skip(start)
+            .filter(|(i, _)| (newest - i) % every == 0)
+            .map(|(_, row)| row.clone())
+            .collect()
+    }
 }

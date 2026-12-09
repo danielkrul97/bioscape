@@ -73,6 +73,12 @@ pub struct StepParamsGpu {
     pub thermal_res_x: u32,
     pub thermal_res_y: u32,
     pub thermal_res_z: u32,
+    /// ClimateShift shocks from `crate::climate_shock_gpu_terms`: summed
+    /// global offset (°C) + localized `[cx, cy, radius, peak]` events.
+    pub climate_global: f32,
+    pub climate_local_count: u32,
+    pub cell_radius_const: f32,
+    pub climate_local: [[f32; 4]; crate::CLIMATE_GPU_LOCAL_SLOTS],
 }
 
 pub struct StepGpu {

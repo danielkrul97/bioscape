@@ -1,0 +1,1466 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bioscape — buňky v3</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Manrope:wght@200;300;500&display=swap" rel="stylesheet">
+<style>
+  :root { --ink: #e9f3ff; --dim: #8fa6c4; --line: rgba(160, 200, 255, 0.14); }
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; color: var(--ink);
+    font-family: Manrope, system-ui, sans-serif; }
+  #stage { position: absolute; inset: 0; display: grid; place-items: center; }
+  #frame { position: relative; overflow: hidden; background: #01040a; }
+  #frame canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  #overlay { pointer-events: none; }
+  #hint { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); font-size: 12px;
+    letter-spacing: 0.04em; color: var(--dim); background: rgba(4, 10, 20, 0.55); border: 1px solid var(--line);
+    padding: 8px 14px; border-radius: 999px; backdrop-filter: blur(8px); white-space: nowrap;
+    transition: opacity 0.8s; }
+  #hint b { color: var(--ink); font-weight: 500; }
+  #hint.off { opacity: 0; }
+  #rec { position: absolute; top: 16px; right: 18px; display: none; align-items: center; gap: 8px;
+    font-size: 12px; letter-spacing: 0.1em; color: #ffd6d6; }
+  #rec::before { content: ""; width: 10px; height: 10px; border-radius: 50%; background: #ff3b3b;
+    box-shadow: 0 0 12px #ff3b3b; animation: blink 1s infinite; }
+  @keyframes blink { 50% { opacity: 0.25; } }
+  #toast { position: absolute; top: 16px; left: 50%; transform: translateX(-50%); font-size: 12px;
+    color: var(--ink); background: rgba(4, 10, 20, 0.7); border: 1px solid var(--line); padding: 6px 12px;
+    border-radius: 6px; opacity: 0; transition: opacity 0.4s; }
+  #legend { position: absolute; right: 18px; top: 50%; transform: translateY(-50%); width: 330px;
+    max-height: 86vh; overflow: auto; background: rgba(3, 8, 18, 0.72); border: 1px solid var(--line);
+    border-radius: 12px; padding: 16px 18px; backdrop-filter: blur(14px); font-size: 12px; line-height: 1.45;
+    display: none; }
+  #legend h2 { font-family: "Instrument Serif", serif; font-weight: 400; font-size: 22px; margin: 0 0 2px; }
+  #legend .sub { color: var(--dim); margin-bottom: 12px; }
+  #legend dl { margin: 0; display: grid; grid-template-columns: 112px 1fr; gap: 7px 10px; }
+  #legend dt { color: var(--dim); font-family: ui-monospace, monospace; font-size: 11px; padding-top: 1px; }
+  #legend dd { margin: 0; }
+  #swatches { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 14px 0 4px; }
+  #swatches div { text-align: center; font-size: 10px; color: var(--dim); }
+  #swatches i { display: block; width: 26px; height: 26px; margin: 0 auto 4px; border-radius: 50%; }
+  #err { position: absolute; inset: 0; display: none; place-items: center; text-align: center; color: var(--dim);
+    font-size: 14px; padding: 24px; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="stage">
+  <div id="frame">
+    <canvas id="overlay"></canvas>
+    <div id="rec">REC</div>
+    <div id="toast"></div>
+    <aside id="legend">
+      <h2>Jak číst buňku</h2>
+      <div class="sub">Každý vizuální prvek je navázaný na data, která simulace už má.</div>
+      <dl>
+        <dt>pigment</dt><dd>8 rodin podle <code>adhesion_type</code>: barva těla, duhový lem, jádro, bioluminiscence</dd>
+        <dt>energy</dt><dd>vnitřní záře a tep jádra; po nakrmení krátký záblesk</dd>
+        <dt>shell_thickness</dt><dd>křemičitá radiolariová mřížka na membráně</dd>
+        <dt>cell_state</dt><dd>svítící prstenec jádra: modrá sobecká, jantarová altruistická</dd>
+        <dt>age</dt><dd>zlaté lipidové kapky v cytoplazmě</dd>
+        <dt>cytoplazma</dt><dd>granule v proudění (cyklóza) — buňka „žije“ i v klidu</dd>
+        <dt>dying</dt><dd>lýza: membrána se trhá se žhnoucími okraji, výtrysk částic, zbyde mršina</dd>
+        <dt>carnivore_score</dt><dd>chitinové trny s jedovatě žhnoucími hroty</dd>
+        <dt>spike.complexity</dt><dd>zoubkování trnů</dd>
+        <dt>vision</dt><dd>velikost oční skvrny (stigma)</dd>
+        <dt>rychlost</dt><dd>bičík: frekvence a amplituda vlnění</dd>
+        <dt>vazby</dt><dd>můstky s pulzy toku energie mezi buňkami</dd>
+        <dt>potrava</dt><dd>rozsivky (centrické a penátní), <code>freshness</code> = svit chloroplastů</dd>
+        <dt>mršina</dt><dd>rozpadající se schránka s bakteriální luminiscencí</dd>
+      </dl>
+      <div id="swatches"></div>
+    </aside>
+    <div id="hint">
+      <b>F</b> fokus · <b>1</b> 16:9 · <b>2</b> 9:16 · <b>3</b> 1:1 · <b>0</b> celá plocha · <b>R</b> nahrávat ·
+      <b>S</b> snímek · <b>H</b> text · <b>L</b> legenda · <b>D</b> hloubka ostrosti · <b>mezerník</b> pauza
+    </div>
+  </div>
+</div>
+<div id="err">WebGL2 není k dispozici nebo se nepodařilo načíst three.js z CDN.</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { BokehPass } from 'three/addons/postprocessing/BokehPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+const BRAND = 'BIOSCAPE';
+const TAGLINE = 'Nikdo je nenavrhl. Vyvinuly se.';
+const CAPTION = 'simulace evoluce · každá buňka má vlastní genom a mozek';
+
+// Same eight pigment families as renderer/visual/pigment.rs, pushed toward
+// bioluminescent saturation; `glow` is the new emission color.
+const PIGMENTS = [
+  { name: 'hyalin',      base: 0xa8dcff, rim: 0xeaf8ff, nuc: 0x4a86b8, glow: 0x7fd0ff },
+  { name: 'chlorofyl',   base: 0x7ed957, rim: 0xe4ffd2, nuc: 0x2e6e24, glow: 0xa6ff6e },
+  { name: 'karotenoid',  base: 0xffb83d, rim: 0xfff1c9, nuc: 0x9c5c12, glow: 0xffb030 },
+  { name: 'fykoerytrin', base: 0xff74ac, rim: 0xffe1ef, nuc: 0x8e2756, glow: 0xff5fa2 },
+  { name: 'melanin',     base: 0xb08462, rim: 0xf3e0cc, nuc: 0x3d2b1f, glow: 0xe39a5f },
+  { name: 'hemocyanin',  base: 0x45d6e8, rim: 0xd9fcff, nuc: 0x145b74, glow: 0x2ef0ff },
+  { name: 'antokyan',    base: 0xa184ff, rim: 0xefe6ff, nuc: 0x47329e, glow: 0xa98aff },
+  { name: 'cytochrom',   base: 0xff7e55, rim: 0xffe3d7, nuc: 0x7d2616, glow: 0xff6236 },
+];
+
+// ───────────────────────────── shaders ─────────────────────────────
+const COMMON = /* glsl */`
+const vec3 KEY_DIR = vec3(-0.43554, 0.53233, 0.72590);
+const vec3 FILL_DIR = vec3(0.81789, -0.23368, 0.52579);
+const vec3 BACK_DIR = vec3(0.25190, -0.75569, -0.60455);
+const vec3 SELFISH = vec3(0.25, 0.55, 1.0);
+const vec3 ALTRUIST = vec3(1.0, 0.58, 0.2);
+
+float hash13(vec3 p3) {
+  p3 = fract(p3 * 0.1031);
+  p3 += dot(p3, p3.zyx + 31.32);
+  return fract((p3.x + p3.y) * p3.z);
+}
+vec3 hash33(vec3 p3) {
+  p3 = fract(p3 * vec3(0.1031, 0.1030, 0.0973));
+  p3 += dot(p3, p3.yxz + 33.33);
+  return fract((p3.xxy + p3.yxx) * p3.zyx);
+}
+float vnoise(vec3 p) {
+  vec3 i = floor(p);
+  vec3 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(mix(hash13(i), hash13(i + vec3(1, 0, 0)), f.x), mix(hash13(i + vec3(0, 1, 0)), hash13(i + vec3(1, 1, 0)), f.x), f.y),
+    mix(mix(hash13(i + vec3(0, 0, 1)), hash13(i + vec3(1, 0, 1)), f.x), mix(hash13(i + vec3(0, 1, 1)), hash13(i + vec3(1, 1, 1)), f.x), f.y),
+    f.z);
+}
+float fbm(vec3 p) {
+  float s = 0.0, a = 0.5;
+  for (int i = 0; i < 4; i++) { s += a * vnoise(p); p = p * 2.03 + vec3(1.7, 9.2, 3.1); a *= 0.5; }
+  return s;
+}
+vec2 voronoi(vec3 p) {
+  vec3 c = floor(p), f = fract(p);
+  float f1 = 8.0, f2 = 8.0;
+  for (int i = -1; i <= 1; i++) for (int j = -1; j <= 1; j++) for (int k = -1; k <= 1; k++) {
+    vec3 o = vec3(float(i), float(j), float(k));
+    vec3 r = o + hash33(c + o) - f;
+    float d = dot(r, r);
+    if (d < f1) { f2 = f1; f1 = d; } else if (d < f2) { f2 = d; }
+  }
+  return sqrt(vec2(f1, f2));
+}
+// One jittered sphere per lattice cell; jitter stays inside the cell, so no
+// neighbour search is needed (cheap enough to call inside a ray march).
+float dots(vec3 p, float rad, float density) {
+  vec3 c = floor(p);
+  if (hash33(c).x > density) return 0.0;
+  vec3 pt = c + 0.25 + 0.5 * hash33(c + 17.0);
+  return smoothstep(rad, rad * 0.35, length(p - pt));
+}
+// Soap-film interference: the iridescent sheen of a thin membrane.
+vec3 thinFilm(float cosI, float nm) {
+  float n = 1.38;
+  float cosT = sqrt(max(1.0 - (1.0 - cosI * cosI) / (n * n), 0.0));
+  vec3 phase = 6.2831853 * 2.0 * n * nm * cosT / vec3(650.0, 532.0, 450.0);
+  return 0.5 + 0.5 * cos(phase);
+}
+mat2 rot(float a) { float c = cos(a), s = sin(a); return mat2(c, -s, s, c); }
+float heartbeat(float t, float energy, float seed) {
+  return pow(0.5 + 0.5 * sin(t * (1.4 + 1.2 * energy) + seed * 20.0), 8.0);
+}
+`;
+
+const MEMBRANE_VS = /* glsl */`
+uniform float uTime, uSeed, uWobble;
+varying vec3 vL, vN, vW, vCamL;
+void main() {
+  vec3 p = position;
+  vec3 u = p / 5.0;
+  float t = uTime + uSeed * 37.0;
+  float w = sin(u.x * 4.0 + t * 1.7) * sin(u.y * 3.0 - t * 1.3) * cos(u.z * 5.0 + t * 0.9);
+  w += 0.6 * sin(atan(u.y, u.z) * 6.0 + u.x * 3.0 - t * 3.0) * smoothstep(0.2, -0.95, u.x);
+  p += normal * w * 0.16 * uWobble;
+  vL = p;
+  vec4 wp = modelMatrix * vec4(p, 1.0);
+  vW = wp.xyz;
+  vN = normalize(transpose(inverse(mat3(modelMatrix))) * normal);
+  vCamL = (inverse(modelMatrix) * vec4(cameraPosition, 1.0)).xyz;
+  gl_Position = projectionMatrix * viewMatrix * wp;
+}`;
+
+// Premultiplied output: rgb is emitted light, alpha is how much of the
+// background it hides. Lets a near-transparent body still glow.
+const MEMBRANE_FS = /* glsl */`
+uniform float uTime, uSeed, uEnergy, uShell, uAge, uDying, uAlpha, uFlare;
+uniform vec3 uBase, uRim, uGlow;
+varying vec3 vL, vN, vW, vCamL;
+void main() {
+  vec3 N = normalize(vN);
+  vec3 V = normalize(cameraPosition - vW);
+  // three.js flips winding for BackSide passes, so the facing builtin can't
+  // tell the far sheet from the near one; the view direction can.
+  bool backSheet = dot(N, V) < 0.0;
+  if (backSheet) N = -N;
+  float ndv = clamp(dot(N, V), 0.0, 1.0);
+  vec3 u = vL / 5.0;
+  float t = uTime;
+
+  float burn = 0.0;
+  if (uDying > 0.0) {
+    float n = fbm(u * 2.4 + uSeed * 11.0);
+    float th = uDying * 1.25 - 0.15;
+    if (n < th) discard;
+    burn = smoothstep(th + 0.1, th, n);
+  }
+
+  float fres = pow(1.0 - ndv, 3.0);
+  float glow = uEnergy * (0.75 + 0.35 * heartbeat(t, uEnergy, uSeed)) + uFlare;
+  vec3 col;
+  float a;
+  if (!backSheet) {
+    float nm = 260.0 + 340.0 * fbm(u * 1.6 + vec3(0.0, 0.0, t * 0.08) + uSeed * 3.0) + 160.0 * uShell;
+    vec3 film = thinFilm(ndv, nm);
+    float back = clamp(dot(N, BACK_DIR) * 0.5 + 0.5, 0.0, 1.0);
+    // Darkfield: a thin bright scattering edge, a faint soap-film sheen
+    // inside it, and the pigment glowing through a nearly clear body.
+    float edge = pow(1.0 - ndv, 5.0);
+    float sheen = pow(1.0 - ndv, 2.0) * (1.0 - edge);
+    vec3 edgeCol = mix(uRim, uGlow, 0.35);
+    col = edgeCol * edge * (1.0 + 1.4 * back);
+    col += film * uRim * sheen * 0.12;
+    col += uBase * (0.008 + 0.02 * ndv);
+    col += uGlow * glow * pow(ndv, 2.0) * 0.025;
+
+    // March the view ray through the unit-sphere body: streaming granules,
+    // lipid droplets and a glowing core, with real parallax.
+    vec3 d = normalize(u - vCamL / 5.0);
+    float tEx = clamp(-2.0 * dot(u, d), 0.0, 2.0);
+    float dt = tEx / 8.0;
+    vec3 acc = vec3(0.0);
+    float occ = 0.0;
+    for (int i = 0; i < 8; i++) {
+      vec3 q = u + d * dt * (float(i) + 0.5);
+      float core = smoothstep(1.0, 0.1, length(q));
+      // Two counter-rotating rigid layers: streaming that never shears apart.
+      vec3 qa = q, qb = q;
+      qa.yz = rot(t * 0.35 + uSeed * 6.0) * q.yz;
+      qb.yz = rot(-t * 0.22 + uSeed * 3.0) * q.yz;
+      float g = dots(qa * 8.0 + uSeed * 13.0, 0.22, 0.5);
+      float gf = dots(qb * 15.0 + uSeed * 7.0, 0.18, 0.4);
+      float lip = dots(qa * 4.5 + uSeed * 3.0, 0.3, uAge * 0.7);
+      acc += uGlow * (g * 0.9 + gf * 0.5) * (0.3 + glow);
+      acc += vec3(1.0, 0.8, 0.4) * lip * 1.1;
+      acc += uGlow * glow * core * 0.06;
+      occ += g * 0.3 + gf * 0.15 + lip * 0.5;
+    }
+    col += acc * dt;
+    a = 0.04 + edge * 0.85 + sheen * 0.15 + occ * dt;
+
+    if (uShell > 0.0) {
+      vec2 vo = voronoi(u * 3.6 + uSeed * 5.0);
+      float line = 1.0 - smoothstep(0.02, 0.07 + 0.05 * uShell, vo.y - vo.x);
+      vec3 silica = mix(vec3(0.85, 0.95, 1.0), film * 1.4, 0.45);
+      col += silica * line * uShell * (0.25 + 1.6 * fres + 0.4 * ndv);
+      a += line * uShell * 0.35;
+    }
+    float nh = max(dot(N, normalize(KEY_DIR + V)), 0.0);
+    col += vec3(pow(nh, 160.0) * 1.0 + pow(nh, 24.0) * 0.04);
+    col += vec3(0.6, 0.8, 1.0) * pow(max(dot(N, normalize(FILL_DIR + V)), 0.0), 80.0) * 0.8;
+  } else {
+    float edge = pow(1.0 - ndv, 4.0);
+    col = mix(uRim, uGlow, 0.35) * edge * 0.35 + uBase * 0.008 + uGlow * glow * 0.015;
+    a = 0.03 + edge * 0.3;
+  }
+  col += mix(uRim, vec3(1.0, 0.95, 0.85), 0.5) * burn * 6.0;
+  col += uRim * uDying * 0.8 * fres;
+  a = clamp(a + burn * 0.8, 0.0, 1.0);
+  gl_FragColor = vec4(col, a) * uAlpha;
+}`;
+
+const BALL_VS = /* glsl */`
+uniform float uSeed, uDisplace;
+varying vec3 vL, vN, vW;
+void main() {
+  vec3 p = position;
+  if (uDisplace > 0.0) p *= 1.0 + (vnoise(position * 1.8 + uSeed * 10.0) - 0.5) * uDisplace;
+  vL = p;
+  vec4 wp = modelMatrix * vec4(p, 1.0);
+  vW = wp.xyz;
+  vN = normalize(transpose(inverse(mat3(modelMatrix))) * normal);
+  gl_Position = projectionMatrix * viewMatrix * wp;
+}`;
+
+const NUCLEUS_FS = /* glsl */`
+uniform float uTime, uSeed, uEnergy, uState, uFlare;
+uniform vec3 uNuc, uRim, uGlow;
+varying vec3 vL, vN, vW;
+void main() {
+  vec3 N = normalize(vN);
+  vec3 V = normalize(cameraPosition - vW);
+  float ndv = clamp(dot(N, V), 0.0, 1.0);
+  vec3 u = vL;
+  float beat = heartbeat(uTime, uEnergy, uSeed);
+  float glow = uEnergy * (0.75 + 0.35 * beat) + uFlare;
+  float chrom = fbm(u * 3.2 + vec3(0.0, 0.0, uTime * 0.04) + uSeed * 5.0);
+  float dk = clamp((dot(N, KEY_DIR) + 0.7) / 1.7, 0.0, 1.0);
+  vec3 col = uNuc * (0.25 + 0.9 * chrom) * (0.45 + 0.75 * dk);
+  float nucleolus = smoothstep(0.5, 0.25, length(u - vec3(0.2, 0.25, 0.45)));
+  col = mix(col, uGlow * 0.9, nucleolus * 0.6 * min(glow, 1.0));
+  col += uGlow * glow * pow(ndv, 2.0) * 0.55;
+  col += uRim * pow(1.0 - ndv, 3.0) * 0.9;
+  float band = exp(-pow(u.z / 0.1, 2.0));
+  col += mix(SELFISH, ALTRUIST, uState) * band * (0.8 + 1.4 * beat) * (0.4 + 0.6 * uEnergy);
+  col += vec3(pow(max(dot(N, normalize(KEY_DIR + V)), 0.0), 60.0) * 0.5);
+  gl_FragColor = vec4(col, 1.0);
+}`;
+
+const STIGMA_FS = /* glsl */`
+varying vec3 vL, vN, vW;
+void main() {
+  vec3 N = normalize(vN);
+  vec3 V = normalize(cameraPosition - vW);
+  float ndv = clamp(dot(N, V), 0.0, 1.0);
+  vec3 col = vec3(1.0, 0.26, 0.07) * (1.4 + 1.6 * pow(ndv, 2.0));
+  col += vec3(pow(max(dot(N, normalize(KEY_DIR + V)), 0.0), 40.0) * 3.0);
+  gl_FragColor = vec4(col, 1.0);
+}`;
+
+const VACUOLE_FS = /* glsl */`
+uniform float uAlpha;
+varying vec3 vL, vN, vW;
+void main() {
+  vec3 N = normalize(vN);
+  vec3 V = normalize(cameraPosition - vW);
+  float f = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 2.5);
+  vec3 col = vec3(0.7, 0.9, 1.0) * f * 1.3 + vec3(pow(max(dot(N, normalize(KEY_DIR + V)), 0.0), 80.0) * 1.5);
+  gl_FragColor = vec4(col, 0.02 + f * 0.45) * uAlpha;
+}`;
+
+const SPIKE_VS = /* glsl */`
+uniform float uTime, uSeed, uCarn, uComplex, uBend;
+varying vec3 vN, vW;
+varying float vY;
+void main() {
+  vec3 p = position;
+  float y = clamp(p.y, 0.0, 1.0);
+  p.xz *= 1.0 + uComplex * 0.45 * pow(fract(y * 4.0 + 0.2), 3.0) * (1.0 - y);
+  float sway = sin(uTime * 2.4 + y * 3.0 + uSeed * 10.0) * 1.2 * (1.0 - 0.85 * uCarn);
+  p.x += (uBend + sway) * y * y;
+  vY = y;
+  vec4 wp = modelMatrix * vec4(p, 1.0);
+  vW = wp.xyz;
+  vN = normalize(transpose(inverse(mat3(modelMatrix))) * normal);
+  gl_Position = projectionMatrix * viewMatrix * wp;
+}`;
+
+const SPIKE_FS = /* glsl */`
+uniform float uTime, uCarn, uAlpha;
+uniform vec3 uBase, uRim;
+varying vec3 vN, vW;
+varying float vY;
+void main() {
+  vec3 N = normalize(vN);
+  if (dot(N, cameraPosition - vW) < 0.0) N = -N;
+  vec3 V = normalize(cameraPosition - vW);
+  float ndv = clamp(dot(N, V), 0.0, 1.0);
+  float fres = pow(1.0 - ndv, 2.0);
+  vec3 base = mix(uBase * 0.35, vec3(0.30, 0.15, 0.05), uCarn);
+  vec3 rim = mix(uRim, vec3(1.0, 0.62, 0.25), uCarn);
+  float dk = clamp((dot(N, KEY_DIR) + 0.6) / 1.6, 0.0, 1.0);
+  vec3 col = base * (0.3 + 0.9 * dk) + rim * fres * (1.0 + 0.2 * uCarn);
+  col += vec3(pow(max(dot(N, normalize(KEY_DIR + V)), 0.0), 90.0) * (0.5 + 1.0 * uCarn));
+  float tip = smoothstep(0.6, 1.0, vY);
+  col += vec3(1.0, 0.3, 0.07) * tip * uCarn * (1.6 + 0.8 * sin(uTime * 3.0 + vY * 6.0));
+  float a = mix(0.18 + fres * 0.6, 0.9, uCarn);
+  gl_FragColor = vec4(col, a) * uAlpha;
+}`;
+
+const FLAGELLUM_VS = /* glsl */`
+uniform float uTime, uSeed, uLen, uAmp, uBeat, uThick;
+varying vec3 vN, vW;
+varying float vS;
+void main() {
+  vec3 p = position;
+  float s = p.x;
+  p.yz *= (1.0 - 0.85 * s) * uThick;
+  float ph = s * 9.0 - uTime * uBeat + uSeed * 30.0;
+  p.y += uAmp * s * sin(ph);
+  p.z += uAmp * 0.35 * s * cos(ph);
+  p.x = s * uLen;
+  vS = s;
+  vec4 wp = modelMatrix * vec4(p, 1.0);
+  vW = wp.xyz;
+  vN = normalize(transpose(inverse(mat3(modelMatrix))) * normal);
+  gl_Position = projectionMatrix * viewMatrix * wp;
+}`;
+
+const FLAGELLUM_FS = /* glsl */`
+uniform float uAlpha, uEnergy;
+uniform vec3 uRim, uGlow;
+varying vec3 vN, vW;
+varying float vS;
+void main() {
+  vec3 N = normalize(vN);
+  if (dot(N, cameraPosition - vW) < 0.0) N = -N;
+  vec3 V = normalize(cameraPosition - vW);
+  float fres = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 1.6);
+  float fade = 1.0 - smoothstep(0.75, 1.0, vS);
+  vec3 col = (uRim * fres * 1.5 + uGlow * (0.12 + 0.25 * uEnergy)) * fade;
+  gl_FragColor = vec4(col, (0.12 + fres * 0.6) * fade) * uAlpha;
+}`;
+
+const BRIDGE_VS = /* glsl */`
+uniform float uThin;
+varying vec3 vN, vW;
+varying float vY;
+void main() {
+  vec3 p = position;
+  vY = p.y;
+  p.xz *= (0.5 + 0.5 * pow(abs(p.y) * 2.0, 2.0)) * uThin;
+  vec4 wp = modelMatrix * vec4(p, 1.0);
+  vW = wp.xyz;
+  vN = normalize(transpose(inverse(mat3(modelMatrix))) * normal);
+  gl_Position = projectionMatrix * viewMatrix * wp;
+}`;
+
+const BRIDGE_FS = /* glsl */`
+uniform float uTime, uSeed, uAlpha;
+uniform vec3 uRim, uGlow;
+varying vec3 vN, vW;
+varying float vY;
+void main() {
+  vec3 N = normalize(vN);
+  if (dot(N, cameraPosition - vW) < 0.0) N = -N;
+  vec3 V = normalize(cameraPosition - vW);
+  float ndv = clamp(dot(N, V), 0.0, 1.0);
+  float fres = pow(1.0 - ndv, 2.2);
+  float pulse = pow(0.5 + 0.5 * sin(vY * 16.0 - uTime * 5.0 + uSeed * 6.0), 12.0);
+  pulse += pow(0.5 + 0.5 * sin(vY * 11.0 + uTime * 3.2 + uSeed * 9.0), 14.0) * 0.6;
+  vec3 col = uRim * fres * 0.6 + uGlow * pulse * (0.4 + 1.2 * ndv) * 1.2 + uGlow * 0.03;
+  gl_FragColor = vec4(col, 0.05 + fres * 0.45 + pulse * 0.2) * uAlpha;
+}`;
+
+const DIATOM_FS = /* glsl */`
+uniform float uTime, uSeed, uFresh, uType, uSpokes, uAlpha;
+varying vec3 vL, vN, vW;
+void main() {
+  vec3 N = normalize(vN);
+  if (dot(N, cameraPosition - vW) < 0.0) N = -N;
+  vec3 V = normalize(cameraPosition - vW);
+  float ndv = clamp(dot(N, V), 0.0, 1.0);
+  float fres = pow(1.0 - ndv, 2.0);
+  vec3 u = vL;
+  float pat;
+  if (uType < 0.5) {
+    // Centric valve: radial rows of areolae, a girdle ring, a central rosette.
+    float r = length(u.xy);
+    float ang = atan(u.y, u.x);
+    vec2 pc = vec2(ang / 6.2831853 * uSpokes, r * 8.0);
+    vec2 f = fract(pc) - 0.5;
+    f.x *= max(r * 6.2831853 * 8.0 / uSpokes, 0.2);
+    float areola = smoothstep(0.36, 0.18, length(f)) * smoothstep(0.16, 0.26, r);
+    float girdle = smoothstep(0.82, 0.9, r) * smoothstep(1.0, 0.94, r);
+    float rosette = 1.0 - smoothstep(0.02, 0.05, abs(r - 0.13));
+    pat = areola + girdle * 0.9 + rosette * 0.8;
+  } else {
+    // Pennate valve: transverse striae, central raphe with nodules.
+    float stri = smoothstep(0.25, 0.05, abs(fract(u.x * 11.0) - 0.5)) * smoothstep(0.08, 0.16, abs(u.y));
+    float raphe = smoothstep(0.06, 0.02, abs(u.y)) * smoothstep(0.98, 0.85, abs(u.x));
+    float nod = smoothstep(0.16, 0.08, length(u.xy)) + smoothstep(0.12, 0.05, length(vec2(abs(u.x) - 0.86, u.y)));
+    pat = stri * 0.8 + raphe * 0.6 + nod * 0.8;
+  }
+  vec3 film = thinFilm(ndv, 300.0 + 240.0 * vnoise(u * 3.0 + uSeed * 9.0 + uTime * 0.05));
+  vec3 glass = vec3(0.78, 0.9, 1.0);
+  vec3 col = glass * fres * 0.6 + film * fres * 0.6 + glass * pat * (0.12 + 0.3 * fres);
+  float chl = smoothstep(0.45, 0.68, fbm(u * 2.5 + uSeed * 7.0 + vec3(0.0, 0.0, uTime * 0.03)));
+  chl *= smoothstep(0.95, 0.45, length(u.xy));
+  col += vec3(0.75, 0.78, 0.18) * chl * (0.1 + 0.6 * uFresh) * (0.5 + 0.5 * ndv);
+  col += vec3(pow(max(dot(N, normalize(KEY_DIR + V)), 0.0), 160.0) * 0.7);
+  float a = 0.08 + pat * 0.2 + fres * 0.6 + chl * 0.35 * uFresh;
+  gl_FragColor = vec4(col, clamp(a, 0.0, 1.0)) * uAlpha;
+}`;
+
+const CARRION_FS = /* glsl */`
+uniform float uTime, uSeed, uAlpha, uDecay;
+varying vec3 vL, vN, vW;
+void main() {
+  vec3 u = vL;
+  float n = fbm(u * 2.2 + uSeed * 13.0);
+  if (n < 0.3 + uDecay * 0.35) discard;
+  vec3 N = normalize(vN);
+  if (dot(N, cameraPosition - vW) < 0.0) N = -N;
+  vec3 V = normalize(cameraPosition - vW);
+  float ndv = clamp(dot(N, V), 0.0, 1.0);
+  float fres = pow(1.0 - ndv, 2.0);
+  float dk = clamp((dot(N, KEY_DIR) + 0.6) / 1.6, 0.0, 1.0);
+  vec3 col = vec3(0.05, 0.045, 0.04) * (0.3 + dk) + vec3(0.55, 0.62, 0.7) * fres * 0.35;
+  float bact = dots(u * 11.0 + vec3(0.0, 0.0, uTime * 0.15) + uSeed * 4.0, 0.3, 0.35);
+  col += vec3(0.2, 1.0, 0.85) * bact * (0.8 + 0.6 * sin(uTime * 2.0 + u.x * 9.0)) * (1.0 - uDecay);
+  col += vec3(0.5, 0.45, 0.4) * smoothstep(0.38 + uDecay * 0.35, 0.3 + uDecay * 0.35, n) * 0.2;
+  gl_FragColor = vec4(col, 0.2 + fres * 0.4) * uAlpha;
+}`;
+
+const FLOOR_VS = /* glsl */`
+varying vec3 vW;
+void main() {
+  vec4 wp = modelMatrix * vec4(position, 1.0);
+  vW = wp.xyz;
+  gl_Position = projectionMatrix * viewMatrix * wp;
+}`;
+
+const FLOOR_FS = /* glsl */`
+uniform float uTime;
+varying vec3 vW;
+void main() {
+  vec2 p = vW.xy;
+  float r = length(p * vec2(0.8, 1.2)) / 700.0;
+  vec3 col = mix(vec3(0.004, 0.011, 0.024), vec3(0.0006, 0.0012, 0.003), smoothstep(0.0, 1.0, r));
+  vec2 v1 = voronoi(vec3(p * 0.012 + vec2(uTime * 0.02, -uTime * 0.013), uTime * 0.06));
+  vec2 v2 = voronoi(vec3(p * 0.019 - vec2(uTime * 0.017, uTime * 0.011), 3.0 + uTime * 0.05));
+  float c = (1.0 - smoothstep(0.0, 0.1, v1.y - v1.x)) * 0.6 + (1.0 - smoothstep(0.0, 0.08, v2.y - v2.x)) * 0.4;
+  col += vec3(0.004, 0.016, 0.022) * c * (1.0 - smoothstep(0.1, 0.8, r));
+  float speck = hash13(vec3(floor(p * 0.6), 1.0));
+  col += vec3(0.03, 0.04, 0.05) * step(0.993, speck) * (1.0 - r);
+  gl_FragColor = vec4(col, 1.0);
+}`;
+
+const SHAFT_VS = /* glsl */`
+varying vec3 vN, vW;
+varying float vH;
+void main() {
+  vH = position.z / 420.0 + 0.5;
+  vec4 wp = modelMatrix * vec4(position, 1.0);
+  vW = wp.xyz;
+  vN = normalize(mat3(modelMatrix) * normal);
+  gl_Position = projectionMatrix * viewMatrix * wp;
+}`;
+
+const SHAFT_FS = /* glsl */`
+uniform float uTime, uSeed, uI;
+varying vec3 vN, vW;
+varying float vH;
+void main() {
+  float ndv = abs(dot(normalize(vN), normalize(cameraPosition - vW)));
+  float a = pow(ndv, 3.0) * smoothstep(0.0, 0.6, vH) * smoothstep(1.0, 0.8, vH);
+  float flick = 0.65 + 0.35 * sin(uTime * 0.4 + uSeed * 10.0);
+  gl_FragColor = vec4(vec3(0.35, 0.7, 0.95) * a * flick * uI, 1.0);
+}`;
+
+// Bokeh sprites: point size follows the circle of confusion, energy is
+// conserved so defocused flakes dim as they grow.
+const BOKEH_VS = /* glsl */`
+uniform float uTime, uFocus, uScale, uDrift;
+attribute float aSize, aSeed, aAlpha;
+attribute vec3 aTint;
+varying vec3 vTint;
+varying float vA;
+void main() {
+  vec3 p = position;
+  if (uDrift > 0.0) {
+    p.x += sin(uTime * 0.11 + aSeed * 30.0) * 5.0;
+    p.y += cos(uTime * 0.09 + aSeed * 20.0) * 5.0;
+    p.z = mod(p.z - uTime * (1.0 + aSeed * 2.0) + 110.0, 220.0) - 110.0;
+  }
+  vec4 mv = modelViewMatrix * vec4(p, 1.0);
+  float depth = max(-mv.z, 1.0);
+  float coc = abs(depth - uFocus) * 0.035;
+  gl_PointSize = min((aSize + coc) * uScale / depth, 160.0);
+  vA = aAlpha * pow(aSize / (aSize + coc), 1.3);
+  if (uDrift > 0.0) vA *= smoothstep(-110.0, -70.0, p.z) * smoothstep(110.0, 70.0, p.z);
+  vTint = aTint;
+  gl_Position = projectionMatrix * mv;
+}`;
+
+const BOKEH_FS = /* glsl */`
+varying vec3 vTint;
+varying float vA;
+void main() {
+  float d = length(gl_PointCoord * 2.0 - 1.0);
+  if (d > 1.0) discard;
+  float disc = smoothstep(1.0, 0.8, d);
+  float ring = smoothstep(0.55, 0.95, d) * disc;
+  gl_FragColor = vec4(vTint * (disc * 0.55 + ring * 0.7) * vA, 1.0);
+}`;
+
+const FINAL = {
+  uniforms: { tDiffuse: { value: null }, uTime: { value: 0 }, uRes: { value: new THREE.Vector2(1, 1) } },
+  vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  fragmentShader: /* glsl */`
+uniform sampler2D tDiffuse;
+uniform float uTime;
+uniform vec2 uRes;
+varying vec2 vUv;
+float h(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+void main() {
+  vec2 d = vUv - 0.5;
+  vec2 off = d * dot(d, d) * 0.02;
+  vec3 c = vec3(texture2D(tDiffuse, vUv - off).r, texture2D(tDiffuse, vUv).g, texture2D(tDiffuse, vUv + off).b);
+  c *= 1.0 - 0.6 * smoothstep(0.3, 0.78, length(d * vec2(1.0, 0.92)));
+  c += vec3(0.0, 0.008, 0.016) * (1.0 - c);
+  c += (h(vUv * uRes + fract(uTime) * 91.0) - 0.5) * 0.035;
+  gl_FragColor = vec4(c, 1.0);
+}`,
+};
+
+// ───────────────────────────── setup ─────────────────────────────
+const frameEl = document.getElementById('frame');
+const overlay = document.getElementById('overlay');
+let renderer;
+try {
+  renderer = new THREE.WebGLRenderer({ powerPreference: 'high-performance' });
+} catch (e) {
+  document.getElementById('err').style.display = 'grid';
+  throw e;
+}
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 0.9;
+frameEl.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x01040a);
+const fx = new THREE.Group();
+scene.add(fx);
+
+const camera = new THREE.PerspectiveCamera(30, 16 / 9, 1, 4000);
+camera.up.set(0, 0, 1);
+camera.position.setFromSphericalCoords(70, THREE.MathUtils.degToRad(52), THREE.MathUtils.degToRad(-110));
+camera.position.set(camera.position.x, camera.position.z, camera.position.y);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.06;
+controls.minDistance = 40;
+controls.maxDistance = 800;
+controls.maxPolarAngle = THREE.MathUtils.degToRad(82);
+controls.autoRotate = true;
+controls.autoRotateSpeed = 0.22;
+
+const rt = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4 });
+const composer = new EffectComposer(renderer, rt);
+composer.addPass(new RenderPass(scene, camera));
+const bokeh = new BokehPass(scene, camera, { focus: 300, aperture: 0.00005, maxblur: 0.006 });
+// fx objects carry their own fake depth of field; keep them out of the depth pass.
+const bokehRender = bokeh.render.bind(bokeh);
+bokeh.render = (...args) => { fx.visible = false; bokehRender(...args); fx.visible = true; };
+composer.addPass(bokeh);
+const bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.6, 0.45, 0.9);
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+const finalPass = new ShaderPass(FINAL);
+composer.addPass(finalPass);
+
+const T = { value: 0 };
+const color = (hex) => new THREE.Color(hex);
+const rand = (a, b) => a + Math.random() * (b - a);
+const ease = (k) => k * k * (3 - 2 * k);
+const angleTo = (a, b) => Math.atan2(Math.sin(b - a), Math.cos(b - a));
+const turnToward = (a, b, k) => a + angleTo(a, b) * Math.min(1, k);
+
+const OPAQUE = { transparent: false, depthWrite: true, premultipliedAlpha: false };
+function shaderMat(vs, fs, uniforms, opts = {}) {
+  return new THREE.ShaderMaterial({
+    vertexShader: COMMON + vs, fragmentShader: COMMON + fs, uniforms,
+    transparent: true, depthWrite: false, premultipliedAlpha: true, ...opts,
+  });
+}
+
+const GEO = {
+  sphere: new THREE.SphereGeometry(5, 96, 64),
+  ball: new THREE.SphereGeometry(1, 48, 32),
+  ballLo: new THREE.SphereGeometry(1, 24, 16),
+  cone: new THREE.ConeGeometry(1, 1, 16, 32, true).translate(0, 0.5, 0),
+  tube: new THREE.CylinderGeometry(1, 1, 1, 10, 96, true).translate(0, 0.5, 0).rotateZ(-Math.PI / 2),
+  bridge: new THREE.CylinderGeometry(1, 1, 1, 28, 24, true),
+  shaft: new THREE.CylinderGeometry(6, 70, 420, 40, 1, true).rotateX(Math.PI / 2),
+};
+
+const haloTex = (() => {
+  const c = document.createElement('canvas');
+  c.width = c.height = 128;
+  const g = c.getContext('2d');
+  const grad = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+  grad.addColorStop(0, 'rgba(255,255,255,1)');
+  grad.addColorStop(0.35, 'rgba(255,255,255,0.35)');
+  grad.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 128, 128);
+  return new THREE.CanvasTexture(c);
+})();
+
+// ───────────────────────────── cells ─────────────────────────────
+const BX = 165, BY = 100;
+const Y_AXIS = new THREE.Vector3(0, 1, 0);
+const tmpV = new THREE.Vector3();
+
+class Cell {
+  constructor(g) {
+    this.g = { pigment: 0, dims: [1.5, 1.1, 1.0], energy: 0.6, shell: 0, state: 0.2, age: 0.2, carn: 0,
+      complex: 0, spikes: [], vision: 0.5, speed: 7, flagellum: true, ...g };
+    this.seed = Math.random();
+    this.heading = g.heading ?? rand(0, Math.PI * 2);
+    this.energy = this.g.energy;
+    this.dims = [...this.g.dims];
+    this.adult = [...(g.adult ?? this.g.dims)];
+    this.birth = [...this.dims];
+    this.grow = g.adult ? 0 : 1;
+    this.dying = 0;
+    this.flare = 0;
+    this.fade = g.fade ?? 1;
+    this.curSpeed = this.g.speed;
+    this.z0 = g.z ?? rand(-10, 10);
+    const P = PIGMENTS[this.g.pigment];
+    this.u = {
+      uTime: T, uBase: { value: color(P.base) }, uRim: { value: color(P.rim) }, uNuc: { value: color(P.nuc) },
+      uGlow: { value: color(P.glow) }, uEnergy: { value: this.energy }, uShell: { value: this.g.shell },
+      uState: { value: this.g.state }, uAge: { value: this.g.age }, uDying: { value: 0 },
+      uSeed: { value: this.seed }, uAlpha: { value: this.fade }, uFlare: { value: 0 }, uWobble: { value: 1 },
+    };
+    this.group = new THREE.Group();
+    this.body = new THREE.Group();
+    const back = new THREE.Mesh(GEO.sphere, shaderMat(MEMBRANE_VS, MEMBRANE_FS, this.u, { side: THREE.BackSide }));
+    const front = new THREE.Mesh(GEO.sphere, shaderMat(MEMBRANE_VS, MEMBRANE_FS, this.u, { side: THREE.FrontSide }));
+    back.renderOrder = 1;
+    front.renderOrder = 3;
+    this.body.add(back, front);
+    this.nucleus = new THREE.Mesh(GEO.ball, shaderMat(BALL_VS, NUCLEUS_FS, this.u, OPAQUE));
+    this.stigma = new THREE.Mesh(GEO.ballLo, shaderMat(BALL_VS, STIGMA_FS, this.u, OPAQUE));
+    this.vacuole = new THREE.Mesh(GEO.ballLo, shaderMat(BALL_VS, VACUOLE_FS, this.u));
+    this.vacuole.renderOrder = 2;
+    this.group.add(this.body, this.nucleus, this.stigma, this.vacuole);
+
+    const su = { uTime: T, uSeed: this.u.uSeed, uAlpha: this.u.uAlpha, uBase: this.u.uBase, uRim: this.u.uRim,
+      uCarn: { value: this.g.carn }, uComplex: { value: this.g.complex }, uBend: { value: 3.0 - 2.4 * this.g.carn } };
+    const spikeMat = shaderMat(SPIKE_VS, SPIKE_FS, su, { side: THREE.DoubleSide });
+    this.spikes = this.g.spikes.map((s) => {
+      const m = new THREE.Mesh(GEO.cone, spikeMat);
+      m.renderOrder = 3;
+      m.userData = s;
+      this.group.add(m);
+      return m;
+    });
+
+    this.flagU = { uTime: T, uSeed: this.u.uSeed, uAlpha: this.u.uAlpha, uEnergy: this.u.uEnergy, uRim: this.u.uRim,
+      uGlow: this.u.uGlow, uLen: { value: 1 }, uAmp: { value: 1 }, uBeat: { value: 6 }, uThick: { value: 0.55 } };
+    this.flag = new THREE.Mesh(GEO.tube, shaderMat(FLAGELLUM_VS, FLAGELLUM_FS, this.flagU, { side: THREE.DoubleSide }));
+    this.flag.renderOrder = 2;
+    this.flag.rotation.z = Math.PI;
+    this.flag.visible = this.g.flagellum;
+    this.group.add(this.flag);
+
+    this.halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: haloTex, blending: THREE.AdditiveBlending,
+      depthWrite: false, transparent: true, color: color(P.glow) }));
+    this.haloColor = color(P.glow);
+    fx.add(this.halo);
+    this.applyDims();
+  }
+
+  get radius() { return 5 * Math.max(this.dims[0], this.dims[1]) * 0.9; }
+
+  applyDims() {
+    const [L, W, H] = this.dims;
+    this.body.scale.set(L, W, H);
+    const r = 5 * Math.min(W, H) * 0.36;
+    const k = 1 - this.dying;
+    this.nucleus.scale.set(r * 1.1 * k, r * k, r * 0.95 * k);
+    this.nucleus.position.set(-0.1 * 5 * L, 0, 0.08 * 5 * H);
+    const sr = 5 * (0.05 + 0.07 * this.g.vision) * k;
+    this.stigma.scale.setScalar(sr);
+    this.stigma.position.set(0.84 * 5 * L, 0, 0.14 * 5 * H);
+    this.stigma.visible = this.g.vision > 0.15;
+    this.vacR = 5 * Math.min(W, H) * 0.15 * k;
+    this.vacuole.position.set(-0.5 * 5 * L, 0.3 * 5 * W, 0.12 * 5 * H);
+    for (const m of this.spikes) {
+      const { az, el, len } = m.userData;
+      const d = new THREE.Vector3(Math.cos(el) * Math.cos(az), Math.cos(el) * Math.sin(az), Math.sin(el));
+      const n = new THREE.Vector3(d.x / L, d.y / W, d.z / H).normalize();
+      m.position.set(d.x * 5 * L, d.y * 5 * W, d.z * 5 * H).multiplyScalar(0.94);
+      m.quaternion.setFromUnitVectors(Y_AXIS, n);
+      const w = (0.32 + 0.3 * this.g.carn) * Math.min(W, H);
+      m.scale.set(w, len * 8 * k, w);
+    }
+    this.flag.position.set(-0.95 * 5 * L, 0, 0);
+    this.flagU.uLen.value = 5 * L * 1.7;
+    this.flagU.uAmp.value = 5 * L * 0.22;
+    this.flagU.uThick.value = 0.45 * Math.min(W, H);
+  }
+
+  update(dt, t) {
+    if (this.grow < 1) {
+      this.grow = Math.min(1, this.grow + dt / 24);
+      const k = ease(this.grow);
+      this.dims = this.birth.map((b, i) => b + (this.adult[i] - b) * k);
+    }
+    this.applyDims();
+    this.flare *= Math.exp(-dt * 1.4);
+    this.u.uEnergy.value = this.energy;
+    this.u.uFlare.value = this.flare;
+    this.u.uDying.value = this.dying;
+    this.u.uAlpha.value = this.fade;
+    const ph = (t * 0.22 + this.seed) % 1;
+    const vs = ph < 0.82 ? 0.25 + 0.75 * ph / 0.82 : 1 - (ph - 0.82) / 0.18 * 0.95;
+    this.vacuole.scale.setScalar(this.vacR * vs);
+    this.flagU.uBeat.value = 4 + this.curSpeed * 0.7;
+    this.group.getWorldPosition(this.halo.position);
+    const hs = this.radius * 4.2;
+    this.halo.scale.set(hs, hs, 1);
+    const hi = (0.012 + 0.025 * this.energy + 0.12 * this.flare + 0.3 * this.dying) * this.fade * (1 - this.dying * 0.6);
+    this.halo.material.color.copy(this.haloColor).multiplyScalar(hi);
+  }
+
+  dispose() {
+    this.group.removeFromParent();
+    this.halo.removeFromParent();
+    this.group.traverse((o) => o.material?.dispose());
+    this.halo.material.dispose();
+  }
+}
+
+function makeBridge(a, b) {
+  const u = { uTime: T, uSeed: { value: Math.random() }, uAlpha: { value: 1 }, uThin: { value: 1 },
+    uRim: a.u.uRim, uGlow: a.u.uGlow };
+  const m = new THREE.Mesh(GEO.bridge, shaderMat(BRIDGE_VS, BRIDGE_FS, u, { side: THREE.DoubleSide }));
+  m.renderOrder = 2;
+  m.userData = { a, b, u };
+  return m;
+}
+function placeBridge(m) {
+  const { a, b } = m.userData;
+  const pa = a.group.position, pb = b.group.position;
+  const dir = tmpV.subVectors(pb, pa);
+  const len = dir.length();
+  m.position.addVectors(pa, pb).multiplyScalar(0.5);
+  m.quaternion.setFromUnitVectors(Y_AXIS, dir.normalize());
+  const r = 5 * Math.min(a.dims[1], b.dims[1], a.dims[2], b.dims[2]) * 0.3;
+  m.scale.set(r, len, r);
+}
+
+// ───────────────────────────── particles ─────────────────────────────
+function bokehPoints(n, drift) {
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+  geo.setAttribute('aTint', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+  geo.setAttribute('aSize', new THREE.BufferAttribute(new Float32Array(n), 1));
+  geo.setAttribute('aSeed', new THREE.BufferAttribute(new Float32Array(n), 1));
+  geo.setAttribute('aAlpha', new THREE.BufferAttribute(new Float32Array(n), 1));
+  const u = { uTime: T, uFocus: { value: 300 }, uScale: { value: 1000 }, uDrift: { value: drift ? 1 : 0 } };
+  const pts = new THREE.Points(geo, new THREE.ShaderMaterial({ vertexShader: BOKEH_VS, fragmentShader: BOKEH_FS,
+    uniforms: u, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
+  pts.frustumCulled = false;
+  pts.renderOrder = 5;
+  return pts;
+}
+
+const snow = bokehPoints(1400, true);
+{
+  const a = snow.geometry.attributes;
+  for (let i = 0; i < 1400; i++) {
+    a.position.setXYZ(i, rand(-340, 340), rand(-230, 230), rand(-110, 110));
+    const warm = Math.random() < 0.12;
+    a.aTint.setXYZ(i, warm ? 1.0 : 0.55, warm ? 0.8 : 0.75, warm ? 0.55 : 1.0);
+    a.aSize.setX(i, rand(0.25, 0.9));
+    a.aSeed.setX(i, Math.random());
+    a.aAlpha.setX(i, rand(0.25, 0.9));
+  }
+}
+fx.add(snow);
+
+const PMAX = 1600;
+const burst = bokehPoints(PMAX, false);
+const pVel = new Float32Array(PMAX * 3);
+const pLife = new Float32Array(PMAX);
+const pMax = new Float32Array(PMAX).fill(1);
+let pNext = 0;
+fx.add(burst);
+
+function emitBurst(cell, n) {
+  const a = burst.geometry.attributes;
+  const m = cell.body.matrixWorld;
+  const P = PIGMENTS[cell.g.pigment];
+  const c1 = color(P.rim), c2 = color(P.glow);
+  for (let k = 0; k < n; k++) {
+    const i = pNext;
+    pNext = (pNext + 1) % PMAX;
+    const d = new THREE.Vector3().randomDirection();
+    const p = d.clone().multiplyScalar(5 * rand(0.6, 1)).applyMatrix4(m);
+    a.position.setXYZ(i, p.x, p.y, p.z);
+    const speed = rand(8, 46);
+    const wd = p.clone().sub(cell.halo.position).normalize();
+    pVel[i * 3] = wd.x * speed; pVel[i * 3 + 1] = wd.y * speed; pVel[i * 3 + 2] = wd.z * speed + rand(-4, 8);
+    const c = c1.clone().lerp(c2, Math.random()).multiplyScalar(rand(1.5, 3.5));
+    a.aTint.setXYZ(i, c.r, c.g, c.b);
+    a.aSize.setX(i, rand(0.25, 0.8));
+    pMax[i] = pLife[i] = rand(1.2, 3.2);
+  }
+}
+
+function stepBurst(dt) {
+  const a = burst.geometry.attributes;
+  const drag = Math.exp(-1.8 * dt);
+  for (let i = 0; i < PMAX; i++) {
+    if (pLife[i] <= 0) { a.aAlpha.setX(i, 0); continue; }
+    pLife[i] -= dt;
+    for (let j = 0; j < 3; j++) {
+      pVel[i * 3 + j] *= drag;
+      a.position.array[i * 3 + j] += pVel[i * 3 + j] * dt;
+    }
+    a.aAlpha.setX(i, Math.max(0, pLife[i] / pMax[i]) ** 1.5);
+  }
+  a.position.needsUpdate = a.aAlpha.needsUpdate = a.aTint.needsUpdate = a.aSize.needsUpdate = true;
+}
+
+// Distant out-of-focus life on the floor, for depth.
+const farLife = bokehPoints(70, false);
+{
+  const a = farLife.geometry.attributes;
+  for (let i = 0; i < 70; i++) {
+    a.position.setXYZ(i, rand(-520, 520), rand(-360, 360), rand(-85, -55));
+    const c = color(PIGMENTS[i % 8].glow).multiplyScalar(0.5);
+    a.aTint.setXYZ(i, c.r, c.g, c.b);
+    a.aSize.setX(i, rand(4, 12));
+    a.aAlpha.setX(i, rand(0.3, 0.9));
+  }
+}
+fx.add(farLife);
+
+// ───────────────────────────── environment ─────────────────────────────
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(4000, 4000), new THREE.ShaderMaterial({
+  vertexShader: FLOOR_VS, fragmentShader: COMMON + FLOOR_FS, uniforms: { uTime: T } }));
+floor.position.z = -95;
+scene.add(floor);
+
+const shafts = [[-90, 40, 0.2], [60, -30, -0.15], [140, 70, 0.1], [-20, -80, -0.25]].map(([x, y, tilt], i) => {
+  const m = new THREE.Mesh(GEO.shaft, new THREE.ShaderMaterial({ vertexShader: SHAFT_VS, fragmentShader: SHAFT_FS,
+    uniforms: { uTime: T, uSeed: { value: i * 0.37 }, uI: { value: 0.035 } }, transparent: true, depthWrite: false,
+    blending: THREE.AdditiveBlending, side: THREE.DoubleSide }));
+  m.position.set(x, y, 115);
+  m.rotation.set(tilt, tilt * 0.6, 0);
+  m.userData.tilt = tilt;
+  fx.add(m);
+  return m;
+});
+
+// ───────────────────────────── food ─────────────────────────────
+class Diatom {
+  constructor() {
+    this.type = Math.random() < 0.55 ? 0 : 1;
+    this.u = { uTime: T, uSeed: { value: Math.random() }, uFresh: { value: rand(0.45, 1) },
+      uType: { value: this.type }, uSpokes: { value: 18 + Math.floor(rand(0, 14)) }, uAlpha: { value: 0 } };
+    this.mesh = new THREE.Mesh(GEO.ball, shaderMat(BALL_VS, DIATOM_FS, this.u, { side: THREE.DoubleSide }));
+    this.mesh.renderOrder = 2;
+    if (this.type === 0) { const r = rand(4.5, 7.5); this.size = new THREE.Vector3(r, r, r * 0.34); }
+    else { const l = rand(7, 10.5); this.size = new THREE.Vector3(l, l * 0.26, l * 0.2); }
+    this.r = this.size.x;
+    this.spin = rand(-0.25, 0.25);
+    this.tilt = rand(0, Math.PI * 2);
+    scene.add(this.mesh);
+    this.respawn(true);
+  }
+  respawn(initial) {
+    let p;
+    for (let tries = 0; tries < 30; tries++) {
+      p = new THREE.Vector3(rand(-BX, BX) * 1.05, rand(-BY, BY) * 1.05, rand(-14, 12));
+      if (cells.every((c) => c.group.position.distanceTo(p) > 60)) break;
+    }
+    this.mesh.position.copy(p);
+    this.mesh.scale.copy(this.size);
+    this.eaten = null;
+    this.wait = initial ? 0 : rand(2, 6);
+    this.fade = initial ? 1 : 0;
+  }
+  update(dt, t) {
+    if (this.wait > 0) { this.wait -= dt; this.u.uAlpha.value = 0; return; }
+    this.mesh.rotation.set(Math.sin(t * 0.2 + this.tilt) * 0.5, Math.cos(t * 0.17 + this.tilt) * 0.4, this.tilt + t * this.spin);
+    if (this.eaten) {
+      this.eaten.t += dt / 0.8;
+      const k = ease(Math.min(1, this.eaten.t));
+      this.eaten.by.group.getWorldPosition(tmpV);
+      this.mesh.position.lerp(tmpV, k * 0.15);
+      this.mesh.scale.copy(this.size).multiplyScalar(1 - k);
+      this.u.uAlpha.value = 1 - k;
+      if (this.eaten.t >= 1) this.respawn(false);
+      return;
+    }
+    this.fade = Math.min(1, this.fade + dt / 2);
+    this.mesh.position.z += Math.sin(t * 0.3 + this.tilt) * 0.02;
+    this.u.uAlpha.value = this.fade;
+  }
+  get available() { return !this.eaten && this.wait <= 0 && this.fade > 0.5; }
+}
+
+class Carrion {
+  constructor(pos, r, fresh = 1) {
+    this.u = { uTime: T, uSeed: { value: Math.random() }, uAlpha: { value: 1 }, uDecay: { value: 1 - fresh },
+      uDisplace: { value: 0.55 } };
+    this.mesh = new THREE.Mesh(GEO.ball, shaderMat(BALL_VS, CARRION_FS, this.u, { side: THREE.DoubleSide }));
+    this.mesh.renderOrder = 2;
+    this.mesh.position.copy(pos);
+    this.mesh.scale.set(r, r * 0.8, r * 0.6);
+    this.mesh.rotation.z = rand(0, 6);
+    this.life = 40 * fresh;
+    scene.add(this.mesh);
+  }
+  update(dt) {
+    this.life -= dt;
+    this.u.uDecay.value = Math.min(1, 1 - this.life / 40);
+    this.u.uAlpha.value = Math.min(1, this.life / 6);
+    this.mesh.position.z -= dt * 0.6;
+    this.mesh.rotation.z += dt * 0.05;
+    return this.life > 0;
+  }
+  dispose() { this.mesh.removeFromParent(); this.mesh.material.dispose(); }
+}
+
+// ───────────────────────────── ecosystem ─────────────────────────────
+const cells = [];
+const bridges = [];
+let carrion = [];
+const foods = [];
+
+function addCell(g) {
+  const c = new Cell(g);
+  scene.add(c.group);
+  cells.push(c);
+  return c;
+}
+
+const spk = (az, el, len) => ({ az, el, len });
+const predator = addCell({ pigment: 7, dims: [2.3, 1.35, 1.15], energy: 0.75, shell: 0.15, state: 0.15, age: 0.5,
+  carn: 1, complex: 0.85, vision: 1, speed: 9,
+  spikes: [spk(0, 0.05, 0.75), spk(0.42, 0.12, 0.6), spk(-0.42, 0.12, 0.6), spk(0.85, -0.1, 0.45), spk(-0.85, -0.1, 0.45)],
+  heading: 0.6 });
+predator.group.position.set(-120, -55, 4);
+predator.isPredator = true;
+
+const freeGenomes = [
+  { pigment: 6, dims: [1.45, 1.3, 1.2], shell: 0.95, energy: 0.6, state: 0.3, age: 0.3, vision: 0.3, speed: 5,
+    spikes: [spk(1.6, 0.4, 0.4), spk(-1.6, 0.4, 0.4), spk(3.1, 0.6, 0.3)] },
+  { pigment: 3, dims: [1.75, 1.05, 0.95], shell: 0.1, energy: 0.8, state: 0.7, age: 0.85, vision: 0.6, speed: 7,
+    spikes: [spk(1.2, 0.3, 0.35), spk(-1.2, 0.3, 0.35)] },
+  { pigment: 1, dims: [1.55, 1.15, 1.0], shell: 0.2, energy: 0.9, state: 0.4, age: 0.15, vision: 0.5, speed: 7 },
+  { pigment: 2, dims: [1.95, 0.95, 0.9], shell: 0.0, energy: 0.55, state: 0.8, age: 0.6, vision: 0.7, speed: 8,
+    carn: 0.3, complex: 0.6, spikes: [spk(0.5, 0.2, 0.5), spk(-0.5, 0.2, 0.5), spk(2.4, 0.1, 0.4), spk(-2.4, 0.1, 0.4)] },
+  { pigment: 0, dims: [1.25, 1.15, 1.05], shell: 0.45, energy: 0.45, state: 0.2, age: 0.4, vision: 0.2, speed: 6 },
+  { pigment: 4, dims: [1.6, 1.2, 1.0], shell: 0.25, energy: 0.7, state: 0.5, age: 0.7, vision: 0.4, speed: 6,
+    spikes: [spk(2.8, 0.2, 0.45)] },
+  { pigment: 5, dims: [1.15, 0.95, 0.9], shell: 0.05, energy: 0.65, state: 0.1, age: 0.1, vision: 0.5, speed: 8 },
+];
+const freeStart = [[70, 55], [-40, 70], [110, -40], [-100, 40], [30, -75], [140, 20], [-60, -10]];
+freeGenomes.forEach((g, i) => addCell(g).group.position.set(freeStart[i][0], freeStart[i][1], rand(-8, 8)));
+
+// Multicellular colony (axis C morphogenesis): selfish core, altruist surface
+// cells with outward spines and tangential flagella that spin the organism.
+const colony = { group: new THREE.Group(), cells: [], r: 34 };
+scene.add(colony.group);
+{
+  const core = new Cell({ pigment: 5, dims: [1.45, 1.4, 1.2], energy: 0.9, shell: 0.3, state: 0.05, age: 0.3,
+    vision: 0, speed: 0, flagellum: false });
+  colony.cells.push(core);
+  for (let i = 0; i < 5; i++) {
+    const a = (i / 5) * Math.PI * 2;
+    const c = new Cell({ pigment: 5, dims: [1.6, 1.1, 1.0], energy: 0.75, shell: 0.1, state: 0.95, age: 0.2,
+      vision: 0.35, speed: 9, carn: 0.15, complex: 0.4, spikes: [spk(-Math.PI / 2, 0.15, 0.45), spk(-1.2, 0.5, 0.3)] });
+    c.group.position.set(Math.cos(a) * 16.5, Math.sin(a) * 16.5, Math.sin(a * 2) * 2);
+    c.group.rotation.z = a + Math.PI / 2;
+    c.colonyAngle = a;
+    colony.cells.push(c);
+  }
+  for (const c of colony.cells) colony.group.add(c.group);
+  for (let i = 1; i <= 5; i++) {
+    bridges.push(makeBridge(colony.cells[0], colony.cells[i]));
+    bridges.push(makeBridge(colony.cells[i], colony.cells[(i % 5) + 1]));
+  }
+  for (const b of bridges) colony.group.add(b);
+}
+
+for (let i = 0; i < 30; i++) foods.push(new Diatom());
+for (let i = 0; i < 4; i++) {
+  carrion.push(new Carrion(new THREE.Vector3(rand(-BX, BX), rand(-BY, BY), rand(-30, -10)), rand(7, 10), rand(0.4, 0.9)));
+}
+
+function mutate(g) {
+  const m = structuredClone(g);
+  m.shell = THREE.MathUtils.clamp(m.shell + rand(-0.08, 0.08), 0, 1);
+  m.state = THREE.MathUtils.clamp(m.state + rand(-0.1, 0.1), 0, 1);
+  m.dims = m.dims.map((d) => d * rand(0.95, 1.05));
+  m.spikes = m.spikes.map((s) => ({ ...s, len: s.len * rand(0.85, 1.15), az: s.az + rand(-0.15, 0.15) }));
+  if (Math.random() < 0.08) m.pigment = Math.floor(rand(0, 8));
+  return m;
+}
+
+let divideCooldown = 4;
+function divide(m) {
+  const [L, W, H] = m.dims;
+  const ax = new THREE.Vector3(Math.cos(m.heading), Math.sin(m.heading), 0);
+  const center = m.group.position.clone();
+  const kids = [1, -1].map((s) => {
+    const g = mutate(m.g);
+    const k = addCell({ ...g, dims: [L * 0.62, W * 0.86, H * 0.9], adult: g.dims, energy: m.energy * 0.5,
+      heading: s > 0 ? m.heading : m.heading + Math.PI, z: m.z0 });
+    k.split = { t: 0, s, ax, center, L };
+    k.u.uWobble.value = 2.5;
+    k.group.position.copy(center).addScaledVector(ax, s * 0.38 * 5 * L);
+    k.group.rotation.z = k.heading;
+    return k;
+  });
+  const b = makeBridge(kids[0], kids[1]);
+  scene.add(b);
+  kids[0].split.bridge = b;
+  m.dispose();
+  cells.splice(cells.indexOf(m), 1);
+}
+
+function lyse(c) {
+  if (c.dying) return;
+  c.dying = 0.001;
+  emitBurst(c, 260);
+}
+
+function advanceSplit(c, dt) {
+  const s = c.split;
+  s.t = Math.min(1, s.t + dt / 3.4);
+  const k = ease(s.t);
+  c.group.position.copy(s.center).addScaledVector(s.ax, s.s * 5 * s.L * (0.38 + 0.5 * k));
+  c.u.uWobble.value = 2.5 - 1.5 * k;
+  if (s.bridge) {
+    placeBridge(s.bridge);
+    s.bridge.userData.u.uThin.value = Math.max(0, 1 - k * 1.25) ** 1.5;
+  }
+  if (s.t >= 1) {
+    if (s.bridge) { s.bridge.removeFromParent(); s.bridge.material.dispose(); }
+    c.split = null;
+  }
+}
+
+function nearest(list, p, maxD, ok) {
+  let best = null, bd = maxD;
+  for (const o of list) {
+    if (!ok(o)) continue;
+    const d = Math.hypot(o.pos.x - p.x, o.pos.y - p.y);
+    if (d < bd) { bd = d; best = o; }
+  }
+  return best && { o: best, d: bd };
+}
+
+function stepEcosystem(dt, t) {
+  // colony
+  colony.group.position.set(Math.sin(t * 0.03) * 45, Math.sin(t * 0.047 + 1) * 28, Math.sin(t * 0.1) * 4);
+  colony.group.rotation.z += dt * 0.09;
+  for (const c of colony.cells) {
+    if (c.colonyAngle !== undefined) {
+      const a = c.colonyAngle, br = 1 + 0.03 * Math.sin(t * 1.3 + a * 3);
+      c.group.position.set(Math.cos(a) * 16.5 * br, Math.sin(a) * 16.5 * br, Math.sin(a * 2 + t * 0.6) * 2);
+      c.group.rotation.x = Math.sin(t * 0.8 + a) * 0.15;
+    }
+    c.energy = THREE.MathUtils.clamp(c.energy - dt * 0.004, 0.45, 1);
+    c.update(dt, t);
+  }
+  for (const b of bridges) placeBridge(b);
+
+  const live = cells.filter((c) => !c.dying);
+  for (const c of cells) c.pos = c.group.position;
+  for (const f of foods) f.pos = f.mesh.position;
+
+  // predator
+  const hunting = predator.satiated === undefined || predator.satiated <= 0;
+  if (!hunting) predator.satiated -= dt;
+  let prey = null;
+  if (hunting) {
+    prey = nearest(live, predator.pos, 220, (c) => c !== predator && !c.split && c.radius < predator.radius * 1.15);
+  }
+
+  for (const c of cells) {
+    if (c.split) { advanceSplit(c, dt); c.update(dt, t); continue; }
+    if (c.dying) {
+      c.dying = Math.min(1, c.dying + dt / 1.8);
+      c.curSpeed *= Math.exp(-3 * dt);
+      c.update(dt, t);
+      continue;
+    }
+    let sp = c.g.speed;
+    c.heading += (Math.sin(t * 0.37 + c.seed * 40) + 0.6 * Math.sin(t * 0.23 + c.seed * 17)) * 0.35 * dt;
+    if (c === predator) {
+      c.energy = THREE.MathUtils.clamp(c.energy - dt * 0.01, 0.4, 1);
+      if (prey) {
+        const p = prey.o;
+        c.heading = turnToward(c.heading, Math.atan2(p.pos.y - c.pos.y, p.pos.x - c.pos.x), 1.9 * dt);
+        sp *= 1.9;
+        // Must exceed the 0.85 contact distance below, or contact pushes win.
+        if (prey.d < (c.radius + p.radius) * 0.95) {
+          lyse(p);
+          c.energy = Math.min(1, c.energy + 0.4);
+          c.flare = 1.2;
+          c.satiated = 12;
+        }
+      }
+    } else {
+      c.energy -= dt * 0.007;
+      const dp = c.pos.distanceTo(predator.pos);
+      if (hunting && prey && dp < 80) {
+        c.heading = turnToward(c.heading, Math.atan2(c.pos.y - predator.pos.y, c.pos.x - predator.pos.x), 2.4 * dt);
+        sp *= 1.6;
+      } else {
+        const f = nearest(foods, c.pos, 120, (f) => f.available);
+        if (f) {
+          c.heading = turnToward(c.heading, Math.atan2(f.o.pos.y - c.pos.y, f.o.pos.x - c.pos.x), 1.1 * dt);
+          if (f.d < c.radius * 0.8 + f.o.r * 0.5) {
+            f.o.eaten = { t: 0, by: c };
+            c.energy = Math.min(1, c.energy + 0.25);
+            c.flare = 0.7;
+          }
+        }
+      }
+      if (c.energy < 0.12) lyse(c);
+    }
+    const edge = Math.max(Math.abs(c.pos.x) / BX, Math.abs(c.pos.y) / BY);
+    if (edge > 0.8) c.heading = turnToward(c.heading, Math.atan2(-c.pos.y, -c.pos.x), (edge - 0.8) * 4 * dt);
+    c.curSpeed += (sp - c.curSpeed) * (1 - Math.exp(-2 * dt));
+    c.pos.x += Math.cos(c.heading) * c.curSpeed * dt;
+    c.pos.y += Math.sin(c.heading) * c.curSpeed * dt;
+    c.pos.z = c.z0 + Math.sin(t * 0.3 + c.seed * 9) * 3;
+    c.group.rotation.set(Math.sin(t * 0.7 + c.seed * 5) * 0.14, Math.cos(t * 0.3 + c.seed * 7) * 0.06, c.heading);
+    c.update(dt, t);
+  }
+
+  // soft contacts between free cells and with the colony body
+  const free = cells.filter((c) => !c.split);
+  for (let i = 0; i < free.length; i++) {
+    const a = free[i];
+    for (let j = i + 1; j < free.length; j++) {
+      const b = free[j];
+      const d = tmpV.subVectors(b.pos, a.pos).setZ(0);
+      const dist = d.length(), min = (a.radius + b.radius) * 0.85;
+      if (dist > 1e-3 && dist < min) {
+        d.multiplyScalar((min - dist) / dist * 0.5);
+        a.pos.sub(d); b.pos.add(d);
+      }
+    }
+    const d = tmpV.subVectors(a.pos, colony.group.position).setZ(0);
+    const dist = d.length(), min = colony.r + a.radius * 0.8;
+    if (dist > 1e-3 && dist < min) a.pos.addScaledVector(d, (min - dist) / dist);
+  }
+
+  // the colony grazes whatever drifts into it
+  for (const f of foods) {
+    if (f.available && f.pos.distanceTo(colony.group.position) < colony.r * 0.8) {
+      const eater = colony.cells[1 + Math.floor(rand(0, 5))];
+      f.eaten = { t: 0, by: eater };
+      for (const c of colony.cells) c.flare = 0.5;
+      eater.energy = Math.min(1, eater.energy + 0.2);
+    }
+    f.update(dt, t);
+  }
+
+  // births and deaths
+  for (const c of cells.filter((c) => c.dying >= 1)) {
+    carrion.push(new Carrion(c.pos.clone(), c.radius * 0.55));
+    c.dispose();
+    cells.splice(cells.indexOf(c), 1);
+  }
+  divideCooldown -= dt;
+  const pop = cells.filter((c) => !c.dying && c !== predator).length;
+  if (divideCooldown <= 0 && pop < 10) {
+    const parent = cells.find((c) => c !== predator && !c.dying && !c.split && c.grow >= 1 && c.energy > 0.7);
+    if (parent) { divide(parent); divideCooldown = rand(6, 10); }
+  }
+  if (pop < 4) {
+    const any = cells.find((c) => c !== predator && !c.dying && !c.split && c.grow >= 1);
+    if (any && divideCooldown <= 0) { any.energy = 0.9; divide(any); divideCooldown = 3; }
+  }
+  carrion = carrion.filter((c) => c.update(dt) || (c.dispose(), false));
+  if (carrion.length > 9) { carrion[0].dispose(); carrion.shift(); }
+
+  for (const s of shafts) s.rotation.x = s.userData.tilt + Math.sin(t * 0.07 + s.userData.tilt * 10) * 0.05;
+  stepBurst(dt);
+}
+
+// ───────────────────────────── camera & UI ─────────────────────────────
+const FOCI = ['scéna', 'lovec', 'kolonie'];
+let focusMode = 0;
+let dolly = { from: 70, to: 250, t: 0, dur: 10 };
+controls.addEventListener('start', () => { dolly = null; });
+
+function focusPoint() {
+  if (focusMode === 1) return predator.group.position;
+  if (focusMode === 2) return colony.group.position;
+  return new THREE.Vector3(0, 0, 0);
+}
+
+function stepCamera(dt) {
+  const goal = focusPoint();
+  const target = controls.target;
+  const next = target.clone().lerp(goal, 1 - Math.exp(-2.2 * dt));
+  camera.position.add(tmpV.subVectors(next, target));
+  target.copy(next);
+  if (dolly) {
+    dolly.t += dt;
+    const k = ease(Math.min(1, dolly.t / dolly.dur));
+    const off = tmpV.subVectors(camera.position, target);
+    off.setLength(dolly.from + (dolly.to - dolly.from) * k);
+    camera.position.copy(target).add(off);
+    if (k >= 1) dolly = null;
+  }
+  controls.update();
+  const focus = camera.position.distanceTo(target);
+  bokeh.uniforms.focus.value = focus;
+  snow.material.uniforms.uFocus.value = focus;
+  burst.material.uniforms.uFocus.value = focus;
+  farLife.material.uniforms.uFocus.value = focus;
+}
+
+const ASPECTS = [null, 16 / 9, 9 / 16, 1];
+let aspectMode = 0;
+let showText = true;
+let pixelRatio = Math.min(devicePixelRatio, 2);
+
+function drawOverlay() {
+  const w = overlay.width, h = overlay.height;
+  const g = overlay.getContext('2d');
+  g.clearRect(0, 0, w, h);
+  if (!showText) return;
+  const s = Math.min(w, h), x = w * 0.055, y = h * 0.07;
+  g.textBaseline = 'alphabetic';
+  g.fillStyle = 'rgba(236,245,255,0.95)';
+  g.font = `200 ${s * 0.036}px Manrope, system-ui, sans-serif`;
+  g.letterSpacing = `${s * 0.017}px`;
+  g.fillText(BRAND, x, y + s * 0.036);
+  g.letterSpacing = '0px';
+  g.fillStyle = 'rgba(205,225,250,0.9)';
+  g.font = `italic 400 ${s * 0.04}px "Instrument Serif", Georgia, serif`;
+  g.fillText(TAGLINE, x, y + s * 0.095);
+  g.fillStyle = 'rgba(150,175,205,0.75)';
+  g.font = `300 ${s * 0.0165}px Manrope, system-ui, sans-serif`;
+  g.letterSpacing = `${s * 0.002}px`;
+  g.fillText(CAPTION, x, h - h * 0.055);
+}
+
+function resize() {
+  const W = innerWidth, H = innerHeight, r = ASPECTS[aspectMode];
+  let w = W, h = H;
+  if (r) { if (W / H > r) w = Math.round(H * r); else h = Math.round(W / r); }
+  frameEl.style.width = `${w}px`;
+  frameEl.style.height = `${h}px`;
+  renderer.setPixelRatio(pixelRatio);
+  renderer.setSize(w, h);
+  composer.setPixelRatio(pixelRatio);
+  composer.setSize(w, h);
+  camera.aspect = w / h;
+  camera.fov = w / h < 1 ? 50 : 30;
+  camera.updateProjectionMatrix();
+  const scale = (h * pixelRatio) / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)));
+  for (const p of [snow, burst, farLife]) p.material.uniforms.uScale.value = scale;
+  finalPass.uniforms.uRes.value.set(w * pixelRatio, h * pixelRatio);
+  overlay.width = Math.round(w * pixelRatio);
+  overlay.height = Math.round(h * pixelRatio);
+  drawOverlay();
+}
+addEventListener('resize', resize);
+document.fonts.ready.then(drawOverlay);
+
+const toastEl = document.getElementById('toast');
+let toastTimer;
+function toast(msg) {
+  toastEl.textContent = msg;
+  toastEl.style.opacity = 1;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toastEl.style.opacity = 0; }, 1600);
+}
+
+const hint = document.getElementById('hint');
+let hintTimer;
+function wakeHint() {
+  hint.classList.remove('off');
+  clearTimeout(hintTimer);
+  hintTimer = setTimeout(() => hint.classList.add('off'), 4000);
+}
+addEventListener('pointermove', wakeHint);
+wakeHint();
+
+// Recording and screenshots go through a 2D composite so the brand text
+// (drawn on the overlay canvas) ends up in the file too.
+const comp = document.createElement('canvas');
+const compCtx = comp.getContext('2d');
+let recorder = null, shotPending = false;
+function composite() {
+  const src = renderer.domElement;
+  if (comp.width !== src.width || comp.height !== src.height) { comp.width = src.width; comp.height = src.height; }
+  compCtx.drawImage(src, 0, 0);
+  compCtx.drawImage(overlay, 0, 0, comp.width, comp.height);
+}
+function download(blob, ext) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `bioscape-${new Date().toISOString().replace(/[:.]/g, '-')}.${ext}`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+function toggleRecording() {
+  const rec = document.getElementById('rec');
+  if (recorder) { recorder.stop(); return; }
+  composite();
+  const mime = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'].find((m) => MediaRecorder.isTypeSupported(m));
+  recorder = new MediaRecorder(comp.captureStream(60), { mimeType: mime, videoBitsPerSecond: 24_000_000 });
+  const chunks = [];
+  recorder.ondataavailable = (e) => chunks.push(e.data);
+  recorder.onstop = () => { download(new Blob(chunks, { type: 'video/webm' }), 'webm'); recorder = null; rec.style.display = 'none'; };
+  recorder.start();
+  rec.style.display = 'flex';
+}
+
+const legend = document.getElementById('legend');
+document.getElementById('swatches').innerHTML = PIGMENTS.map((p) => {
+  const hex = (n) => `#${n.toString(16).padStart(6, '0')}`;
+  return `<div><i style="background:radial-gradient(circle at 35% 30%, ${hex(p.rim)}, ${hex(p.base)} 45%, ${hex(p.nuc)} 100%);box-shadow:0 0 14px ${hex(p.glow)}88"></i>${p.name}</div>`;
+}).join('');
+
+let paused = false;
+addEventListener('keydown', (e) => {
+  const k = e.key.toLowerCase();
+  if (k === 'f') { focusMode = (focusMode + 1) % FOCI.length; dolly = { from: camera.position.distanceTo(controls.target), to: focusMode ? 105 : 250, t: 0, dur: 2.5 }; toast(`fokus: ${FOCI[focusMode]}`); }
+  else if (/^[0-3]$/.test(k)) { aspectMode = +k; resize(); toast(['celá plocha', '16:9', '9:16', '1:1'][aspectMode]); }
+  else if (k === 'h') { showText = !showText; drawOverlay(); }
+  else if (k === 'l') legend.style.display = legend.style.display === 'block' ? 'none' : 'block';
+  else if (k === 'd') { bokeh.enabled = !bokeh.enabled; toast(`hloubka ostrosti ${bokeh.enabled ? 'zapnuta' : 'vypnuta'}`); }
+  else if (k === 'r') toggleRecording();
+  else if (k === 's') shotPending = true;
+  else if (k === ' ') { paused = !paused; e.preventDefault(); }
+});
+
+// ?warp=N pre-runs N seconds of the ecosystem (handy for stills).
+const params = new URLSearchParams(location.search);
+let simT = 0;
+for (let i = 0, n = (+params.get('warp') || 0) * 20; i < n; i++) { simT += 0.05; T.value = simT; stepEcosystem(0.05, simT); }
+if (params.get('focus')) focusMode = Math.max(0, FOCI.indexOf(params.get('focus')));
+if (params.has('warp')) {
+  dolly = null;
+  controls.target.copy(focusPoint());
+  camera.position.setLength(+params.get('dist') || 300).add(controls.target);
+}
+if (params.get('aspect')) aspectMode = +params.get('aspect');
+if (params.get('text') === '0') showText = false;
+resize();
+
+let last = performance.now() / 1000;
+function tick() {
+  requestAnimationFrame(tick);
+  const now = performance.now() / 1000;
+  const dt = Math.min(0.05, now - last);
+  last = now;
+  if (!paused) { simT += dt; T.value = simT; stepEcosystem(dt, simT); }
+  controls.autoRotate = !paused;
+  stepCamera(dt);
+  finalPass.uniforms.uTime.value = simT;
+  composer.render(dt);
+  if (recorder || shotPending) composite();
+  if (shotPending) { shotPending = false; comp.toBlob((b) => download(b, 'png')); toast('snímek uložen'); }
+}
+tick();
+</script>
+</body>
+</html>

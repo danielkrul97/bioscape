@@ -1,10 +1,17 @@
 // GPU mirror of `headless::predate` — two compute kernels:
 //   herd_count — per cell, count neighbors within HERD_RADIUS (write-only).
 //   attack     — per attacker (with attack > threshold), find smaller cells
-//                inside pair_r, compute gain (size + multi-spike cone +
+//                in oriented body contact, compute gain (size + multi-spike cone +
 //                herd-density dilution), atomic-add drain to victim's
 //                energy_delta and damage_delta. Self-gain accumulates
 //                locally, single atomic-add at the end.
+//
+// Energy invariant: predation only moves energy. Every hit costs the victim
+// `max(predation_drain × (1 + spike_bonus) − shell × shell_absorb, 0) × def`
+// and yields the attacker at most
+// `predation_gain / predation_drain` of that (dilution only lowers the gain);
+// the flank pass charges the victim once per rewarded attacker. A closed
+// group that bites itself can therefore only lose energy.
 //
 // `spikes_packed` per cell = 5 × vec4 (length, azim, elev, complexity);
 // `spike_counts[i]` u32 marks how many slots are active.
@@ -21,8 +28,7 @@ const GRID_NY: i32 = 32;
 const GRID_NZ: i32 = 4;
 const HALF_NZ: i32 = 2;
 
-const SPIKE_SLOTS: u32 = 5u;
-// Must match `lib.rs::COMPLEXITY_ATTACK_GAIN` — keep in sync manually.
+// Mirrors `COMPLEXITY_ATTACK_GAIN` (checked by a physics_utils test).
 const COMPLEXITY_ATTACK_GAIN: f32 = 0.5;
 
 // Per-victim attacker ID slots. K = 8 is enough headroom to detect a
@@ -42,7 +48,8 @@ struct PredateParams {
     // defense multiplier so a saturated pool can't invert the sign.
     defense_floor: f32,
     herd_radius_sq: f32,
-    _pad_attack_threshold: f32,
+    // S231: victim spines aimed at the attacker blunt the bite; 0 disables.
+    spike_defense: f32,
     predation_gain: f32,
     predation_drain: f32,
     spike_dot_threshold: f32,
@@ -60,8 +67,11 @@ struct PredateParams {
     // tick binds `CellsGpu::last_outputs` directly (BRAIN_OUTPUTS / 6).
     attack_stride: u32,
     attack_offset: u32,
-    _pad_tail0: u32,
-    _pad_tail1: u32,
+    // Size-gate operands: 0 = attacker tissue vs victim cell, 1 = cell vs
+    // cell, 2 = tissue vs tissue.
+    size_gate_mode: u32,
+    // Damage each bite loses to the victim's shell, per unit thickness.
+    shell_absorb: f32,
 }
 
 fn min_image_xy(d: f32, half: f32) -> f32 {
@@ -110,7 +120,14 @@ fn bucket_coords_of(pos: vec3<f32>) -> vec3<i32> {
 
 @group(0) @binding(0) var<uniform> params: PredateParams;
 @group(0) @binding(1) var<storage, read> positions: array<f32>;
-@group(0) @binding(2) var<storage, read> eff_radii: array<f32>;
+// xyz = body dims (length, width, height), w = shell thickness: one binding,
+// since the stage is at the storage-buffer cap.
+@group(0) @binding(2) var<storage, read> bodies: array<vec4<f32>>;
+
+// `Phenotype::effective_radius`.
+fn eff_radius_of(b: vec4<f32>) -> f32 {
+    return (b.x + b.y + b.z) / 3.0;
+}
 @group(0) @binding(3) var<storage, read> headings: array<f32>;
 @group(0) @binding(4) var<storage, read> spikes_packed: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read> attack_signals: array<f32>;
@@ -192,24 +209,24 @@ fn bonded_to_attacker(j: u32) -> bool {
 // Volume-equivalent radius of cell `i` together with its bonded partners:
 // cbrt(Σ r³). A tissue of four equal cells counts as ~1.59× one cell for the
 // size-ratio gate, so a pack of small hunters can take prey none of them could
-// alone. Contact geometry (`pair_r`) still uses the cell's own radius.
+// alone. Bite contact still uses the cell's own body.
 fn cluster_radius(i: u32) -> f32 {
-    let r = eff_radii[i];
+    let r = eff_radius_of(bodies[i]);
     var sum3 = r * r * r;
     let base = i * params.bonds_per_cell;
     for (var s: u32 = 0u; s < params.bonds_per_cell; s = s + 1u) {
         let p = bond_partner_idx[base + s];
         if (p >= 0 && u32(p) < params.num_cells && u32(p) != i) {
-            let rp = eff_radii[u32(p)];
+            let rp = eff_radius_of(bodies[u32(p)]);
             sum3 = sum3 + rp * rp * rp;
         }
     }
     return pow(sum3, 1.0 / 3.0);
 }
 
-// Per-bucket min(eff_radii) reduction. One thread per bucket walks
+// Per-bucket min(eff radius) reduction. One thread per bucket walks
 // `hash_sorted[hash_offsets[b]..hash_offsets[b+1]]` and writes the smallest
-// `eff_radii[j]` it sees. `attack` uses this for a fast pre-filter:
+// eff radius it sees. `attack` uses this for a fast pre-filter:
 // `r_i < size_ratio_threshold * bucket_min` → no cell in the bucket can be
 // preyed on, skip the whole bucket walk. Empty buckets emit `1.0e30` so the
 // guard rejects them.
@@ -230,7 +247,7 @@ fn bucket_min_radius(@builtin(global_invocation_id) gid: vec3<u32>) {
     var m: f32 = 1.0e30;
     for (var k = start; k < end; k = k + 1u) {
         let j = hash_sorted[k];
-        m = min(m, eff_radii[j]);
+        m = min(m, eff_radius_of(bodies[j]));
     }
     min_radius_per_bucket[b] = m;
 }
@@ -314,13 +331,18 @@ fn attack(@builtin(global_invocation_id) gid: vec3<u32>) {
         positions[i * 3u + 1u],
         positions[i * 3u + 2u],
     );
-    let r_i = eff_radii[i];
-    // 2026-10: size gate uses the attacker's tissue (self + bonded partners).
-    let r_cluster_i = cluster_radius(i);
+    let r_i = eff_radius_of(bodies[i]);
+    let dims_i = bodies[i].xyz;
+    // 2026-10: the size gate uses the attacker's tissue (self + bonded
+    // partners) unless `size_gate_mode` asks for the cell radius; mode 2 also
+    // measures the victim by its tissue.
+    let r_gate_i = select(cluster_radius(i), r_i, params.size_gate_mode == 1u);
+    let victim_tissue = params.size_gate_mode == 2u;
     let crc = params.cell_radius_const;
     let crc_r_i = crc * r_i;
     let yaw_i = headings[i];
     let pitch_i = pitches[i];
+    let shape_i = ellipsoid_shape(yaw_i, pitch_i, dims_i);
     let n_spikes = min(spike_counts[i], SPIKE_SLOTS);
     let spikes_base = i * SPIKE_SLOTS;
 
@@ -335,8 +357,20 @@ fn attack(@builtin(global_invocation_id) gid: vec3<u32>) {
     // coherence between attackers with different spike counts.
     var spike_dir: array<vec3<f32>, SPIKE_SLOTS>;
     var spike_factor: array<f32, SPIKE_SLOTS>;
+    // Rods (root on the surface, tip) as offsets from the attacker: a tip
+    // touching a body is in bite range, like the body itself.
+    var spike_root: array<vec3<f32>, SPIKE_SLOTS>;
+    var spike_tip: array<vec3<f32>, SPIKE_SLOTS>;
+    var spike_reach: f32 = 0.0;
+    let axes_i = body_axes(yaw_i, pitch_i);
     for (var s: u32 = 0u; s < n_spikes; s = s + 1u) {
         let spk = spikes_packed[spikes_base + s];
+        let rod = spike_rod(spk, yaw_i, pitch_i, axes_i, dims_i, crc);
+        spike_root[s] = rod.root;
+        spike_tip[s] = rod.tip;
+        if (spk.x > 0.0) {
+            spike_reach = max(spike_reach, length(rod.tip));
+        }
         let active_mask = step(1e-4, spk.x);
         let yaw_s = yaw_i + spk.y;
         let pit_s = pitch_i + spk.z;
@@ -348,10 +382,10 @@ fn attack(@builtin(global_invocation_id) gid: vec3<u32>) {
             active_mask * spk.x * (1.0 + COMPLEXITY_ATTACK_GAIN * cmplx) * params.spike_bonus;
     }
 
-    // Size-ratio threshold guarantees r_j ≤ r_i, so 2·CELL_RADIUS·r_i is
-    // the largest pair_r this attacker can encounter.
+    // One bucket ring (cell_size 64 u) already covers the largest oriented
+    // contact plus a spike: CELL_RADIUS · (2 · max body axis + MAX_SPIKE_LENGTH) = 50 u.
     let cs = params.cell_size;
-    let r_cells = i32(ceil(2.0 * crc_r_i / cs));
+    let r_cells = max(i32(ceil(2.0 * crc_r_i / cs)), 1);
 
     var self_gain: f32 = 0.0;
 
@@ -376,7 +410,7 @@ fn attack(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // even prey on the smallest cell in the bucket, the entire
                 // bucket walk is wasted. Saves both the hash_offsets fetch
                 // chain and every per-pair load for large attackers.
-                if (r_cluster_i < size_ratio_i * min_radius_per_bucket[b]) {
+                if (r_gate_i < size_ratio_i * min_radius_per_bucket[b]) {
                     continue;
                 }
                 let start = hash_offsets[b];
@@ -386,12 +420,11 @@ fn attack(@builtin(global_invocation_id) gid: vec3<u32>) {
                     if (j == i) {
                         continue;
                     }
-                    let r_j = eff_radii[j];
-                    if (r_cluster_i < size_ratio_i * r_j) {
+                    let body_j = bodies[j];
+                    let r_gate_j = select(eff_radius_of(body_j), cluster_radius(j), victim_tissue);
+                    if (r_gate_i < size_ratio_i * r_gate_j) {
                         continue;
                     }
-                    let pair_r = crc_r_i + crc * r_j;
-                    let pair_r2 = pair_r * pair_r;
                     let pj = vec3<f32>(
                         positions[j * 3u + 0u],
                         positions[j * 3u + 1u],
@@ -403,7 +436,35 @@ fn attack(@builtin(global_invocation_id) gid: vec3<u32>) {
                         pos_i.z - pj.z,
                     );
                     let d2 = dot(d, d);
-                    if (d2 < pair_r2) {
+                    // Bite range = the same oriented-ellipsoid contact the
+                    // collision pass enforces, so body orientation can't
+                    // dodge a bite or land one across a gap. Collision has
+                    // just pushed touching pairs to exactly that distance, so
+                    // the test needs a margin or rounding decides the bite.
+                    var in_range = d2 <= 0.0;
+                    if (!in_range) {
+                        let n_dir = d * inverseSqrt(d2);
+                        let shape_j = ellipsoid_shape(headings[j], pitches[j], body_j.xyz);
+                        let slab = crc * CONTACT_SLACK * (
+                            ellipsoid_support(n_dir, shape_i) + ellipsoid_support(n_dir, shape_j)
+                        );
+                        if (d2 < slab * slab) {
+                            let contact = crc * CONTACT_SLACK * ellipsoid_contact(n_dir, shape_i, shape_j);
+                            in_range = d2 < contact * contact;
+                        }
+                    }
+                    let rod_reach = spike_reach + crc * max(body_j.x, max(body_j.y, body_j.z));
+                    if (!in_range && d2 < rod_reach * rod_reach) {
+                        // d = attacker centre relative to the victim's.
+                        let axes_j = body_axes(headings[j], pitches[j]);
+                        for (var s: u32 = 0u; s < n_spikes; s = s + 1u) {
+                            if (spikes_packed[spikes_base + s].x > 0.0) {
+                                let st = segment_ellipsoid(spike_root[s] + d, spike_tip[s] + d, axes_j, crc * body_j.xyz);
+                                in_range = in_range || st.x < CONTACT_SLACK;
+                            }
+                        }
+                    }
+                    if (in_range) {
                         // Tissue exclusion (no event, no drain): same clonal
                         // organism (lineage) or directly bonded → don't predate.
                         if (lineage_ids[i] == lineage_ids[j]) {
@@ -439,14 +500,13 @@ fn attack(@builtin(global_invocation_id) gid: vec3<u32>) {
                                 key = old;
                             }
                         }
-                        var gain = params.predation_gain;
+                        var spike_bonus: f32 = 0.0;
                         if (n_spikes > 0u && d2 > 0.0) {
                             let inv_d = inverseSqrt(d2);
                             // d = pos_i - pj, so the unit vector toward the
                             // victim is -d * inv_d.
                             let to_target =
                                 vec3<f32>(-d.x * inv_d, -d.y * inv_d, -d.z * inv_d);
-                            var spike_bonus: f32 = 0.0;
                             for (var s: u32 = 0u; s < n_spikes; s = s + 1u) {
                                 let cos_a = dot(spike_dir[s], to_target);
                                 // Branchless dot-threshold mask — inactive
@@ -454,17 +514,50 @@ fn attack(@builtin(global_invocation_id) gid: vec3<u32>) {
                                 let aim_mask = step(params.spike_dot_threshold, cos_a);
                                 spike_bonus = spike_bonus + aim_mask * spike_factor[s];
                             }
-                            gain = gain + params.predation_gain * spike_bonus;
                         }
+                        // S231: the victim's spines aimed at the attacker blunt
+                        // the bite — gain and drain alike, so energy is still
+                        // only moved. Same cone test as the attack bonus.
+                        var spike_guard: f32 = 0.0;
+                        let n_spikes_j = min(spike_counts[j], SPIKE_SLOTS);
+                        if (params.spike_defense > 0.0 && n_spikes_j > 0u && d2 > 0.0) {
+                            let to_attacker = d * inverseSqrt(d2);
+                            let yaw_j = headings[j];
+                            let pitch_j = pitches[j];
+                            let base_j = j * SPIKE_SLOTS;
+                            for (var s: u32 = 0u; s < n_spikes_j; s = s + 1u) {
+                                let spk = spikes_packed[base_j + s];
+                                let yaw_s = yaw_j + spk.y;
+                                let pit_s = pitch_j + spk.z;
+                                let cos_p = cos(pit_s);
+                                let dir = vec3<f32>(cos(yaw_s) * cos_p, sin(yaw_s) * cos_p, sin(pit_s));
+                                let aimed = step(1e-4, spk.x)
+                                    * step(params.spike_dot_threshold, dot(dir, to_attacker));
+                                spike_guard = spike_guard
+                                    + aimed * spk.x * (1.0 + COMPLEXITY_ATTACK_GAIN * clamp(spk.w, 0.0, 1.0));
+                            }
+                        }
+                        let guard = 1.0 / (1.0 + params.spike_defense * spike_guard);
+                        var gain = params.predation_gain + params.predation_gain * spike_bonus;
                         let n_neigh = f32(herd_counts[j]);
                         let dilution = 1.0 / (1.0 + params.dilution_k * n_neigh);
                         // Sprint 187: bonded victims get a defense multiplier
                         // reducing both attacker gain and victim drain. The
                         // floor (`defense_floor`) bounds maximum protection
                         // so kin-defense can't make any cluster immune.
-                        let def_factor = max(1.0 - defense_pool[j], params.defense_floor);
-                        gain = gain * dilution * def_factor;
-                        let applied_drain = params.predation_drain * def_factor;
+                        let def_factor = max(1.0 - defense_pool[j], params.defense_floor) * guard;
+                        // Aimed spikes wound as much as they yield.
+                        let bite = params.predation_drain * (1.0 + spike_bonus);
+                        // The shell soaks up a fixed part of the bite before
+                        // the other defenses scale it, so stacking them never
+                        // reaches immunity; the gain shrinks by the same
+                        // factor, so energy is still only moved.
+                        var armor: f32 = 1.0;
+                        if (bite > 0.0) {
+                            armor = max(1.0 - body_j.w * params.shell_absorb / bite, 0.0);
+                        }
+                        gain = gain * dilution * def_factor * armor;
+                        let applied_drain = bite * def_factor * armor;
                         self_gain = self_gain + gain;
 
                         // Deterministic fixed-point accumulation: only
@@ -498,7 +591,8 @@ fn attack(@builtin(global_invocation_id) gid: vec3<u32>) {
 // attackers hit from directions whose pairwise cosine is ≤ `flank_min_cos`
 // (0 ⇒ ≥ 90° apart), every recorded attacker gains
 // `predation_gain × flank_bonus × f` and the victim drains
-// `predation_drain × flank_bonus × f`, f = (1 − min pairwise cos) / 2 ∈ [0.5, 1].
+// `predation_drain × flank_bonus × f` per rewarded attacker,
+// f = (1 − min pairwise cos) / 2 ∈ [0.5, 1].
 // Prey cannot guard two sides at once; this is the superlinear payoff that
 // makes a coordinated attack worth more than two solo ones. Fixed-point
 // atomics keep the sums deterministic across thread order.
@@ -568,6 +662,8 @@ fn pack_bonus(@builtin(global_invocation_id) gid: vec3<u32>) {
         atomicAdd(&energy_gain[ids[a]], gain_fixed);
         atomicAdd(&attacker_gain_sum[ids[a]], gain_fixed);
     }
-    atomicAdd(&damage_delta[j], u32(max(drain, 0.0) * DAMAGE_FIXED_SCALE));
+    // One flank drain per rewarded attacker keeps the bonuses paid for by the
+    // victim instead of created.
+    atomicAdd(&damage_delta[j], u32(max(drain, 0.0) * DAMAGE_FIXED_SCALE) * n);
     atomicOr(&victim_attacker_count[j], FLANK_FLAG_BIT);
 }

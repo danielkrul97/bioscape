@@ -75,6 +75,9 @@ pub struct EatFoodGpu {
     body_dims_m: RowMirror,
     carnivore_m: RowMirror,
     max_axes_m: RowMirror,
+    /// `SPIKE_SLOTS` rods per cell, zero until [`Self::upload_spike_rods`].
+    spike_rods_buf: wgpu::Buffer,
+    spike_rods_m: RowMirror,
     /// Cell count of the dispatch submitted by `encode` and not yet read.
     pending_cells: Option<usize>,
     bg: BindGroupCache,
@@ -107,11 +110,17 @@ impl EatFoodGpu {
         assert!(food_capacity > 0, "eat_food food capacity must be > 0");
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("eat-food"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../../shaders/eat_food.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("../../shaders/ellipsoid.wgsl"),
+                    include_str!("../../shaders/eat_food.wgsl"),
+                )
+                .into(),
+            ),
         });
-        // 15 bindings: 1 uniform + 14 storage. Read-write: out_food_idx (13),
+        // 16 bindings: 1 uniform + 15 storage. Read-write: out_food_idx (13),
         // out_value (14). Read-only: everything else.
-        let entries: Vec<wgpu::BindGroupLayoutEntry> = (0..15)
+        let entries: Vec<wgpu::BindGroupLayoutEntry> = (0..16)
             .map(|i| {
                 let ty = if i == 0 {
                     wgpu::BufferBindingType::Uniform
@@ -186,6 +195,7 @@ impl EatFoodGpu {
         let out_value_buf = mk("eat-food-out-value", n * f, stor_dst_src);
         let out_food_idx_rb = mk("eat-food-out-food-idx-rb", n * u4, read);
         let out_value_rb = mk("eat-food-out-value-rb", n * f, read);
+        let spike_rods_buf = mk("eat-food-spike-rods", n * crate::SPIKE_SLOTS as u64 * 4 * f, stor_dst);
 
         Ok(Self {
             device,
@@ -212,6 +222,8 @@ impl EatFoodGpu {
             body_dims_m: RowMirror::new(),
             carnivore_m: RowMirror::new(),
             max_axes_m: RowMirror::new(),
+            spike_rods_buf,
+            spike_rods_m: RowMirror::new(),
             pending_cells: None,
             bg: BindGroupCache::new(),
         })
@@ -219,6 +231,13 @@ impl EatFoodGpu {
 
     pub fn cell_capacity(&self) -> usize {
         self.cell_capacity
+    }
+
+    /// Per cell `SPIKE_SLOTS` × (length, azimuth, elevation, complexity), with
+    /// length 0 past the active spike count. Kept until the next upload.
+    pub fn upload_spike_rods(&mut self, rods: &[[f32; 4]]) {
+        self.spike_rods_m
+            .upload(&self.queue, &self.spike_rods_buf, rods, crate::SPIKE_SLOTS);
     }
 
     pub fn food_capacity(&self) -> usize {
@@ -465,6 +484,7 @@ impl EatFoodGpu {
                 &self.world_map_buf,
                 &self.out_food_idx_buf,
                 &self.out_value_buf,
+                &self.spike_rods_buf,
             ],
         );
         {

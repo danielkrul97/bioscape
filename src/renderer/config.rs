@@ -28,15 +28,10 @@ pub(super) const DIAG_RENDER_OVERHEAD: DiagnosticPath =
 // Renderer-only knobs. Sim parameters live in `bioscape` (lib.rs).
 /// Wall-clock budget for sim ticks within one frame. Once spent, the rest of
 /// the fixed-timestep overstep is discarded, so a slow tick never stacks
-/// several catch-up ticks (3 at 1× speed, thousands at the 1000× preset)
-/// into one frame. The sim then runs below real time but the window keeps
-/// redrawing at ≥ ~20 FPS.
+/// several catch-up ticks (thousands at the 1000× preset) into one frame; at
+/// ≤ 1× speed `tick_end` runs no catch-up ticks at all. The sim then runs
+/// below real time but the window keeps redrawing at ≥ ~20 FPS.
 pub(super) const SIM_BUDGET_MS_PER_FRAME: f64 = 40.0;
-// Used by the (removed) CPU CellGrid/FoodGrid resources. Both grids moved to
-// GPU spatial hashes; the constant stays for any external tool that still
-// expects it but is otherwise dead.
-#[allow(dead_code)]
-pub(super) const GRID_CELL_SIZE: f32 = 100.0;
 pub(super) const CAMERA_ZOOM_STEP: f32 = 0.1;
 // Orbit Camera3d with a narrow PERSPECTIVE projection. "Zoom" scales the
 // camera distance, so the feel stays the "scale" zoom of the old orthographic
@@ -46,6 +41,8 @@ pub(super) const CAMERA_ZOOM_STEP: f32 = 0.1;
 /// 1080-unit world plus margin, matching the old ortho framing.
 pub(super) const CAMERA_OFFSET_DISTANCE: f32 = 2400.0;
 pub(super) const CAMERA_FOV_RADIANS: f32 = 26.0_f32 * std::f32::consts::PI / 180.0;
+/// Lens range for `set_camera`; wider lenses move closer and exaggerate depth.
+pub(super) const CAMERA_FOV_DEGREES: std::ops::RangeInclusive<f32> = 10.0..=75.0;
 pub(super) const CAMERA_NEAR: f32 = 1.0;
 /// Far plane covers the deepest zoom-out plus the full world depth.
 pub(super) const CAMERA_FAR: f32 = CAMERA_OFFSET_DISTANCE * CAMERA_SCALE_MAX * 2.5;

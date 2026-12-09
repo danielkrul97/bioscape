@@ -1,5 +1,5 @@
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
 
 /// Sprint 53: deterministic 3D volumetric scalar field. `resolution` per axis,
@@ -35,8 +35,9 @@ impl WorldMap {
         let bnx = base_resolution[0];
         let bny = base_resolution[1];
         let bnz = base_resolution[2];
-        let scale_x = (bnx as f32 - 1.0) / nx as f32;
-        let scale_y = (bny as f32 - 1.0) / ny as f32;
+        // xy lattice is periodic (the world is toroidal), z is bounded.
+        let scale_x = bnx as f32 / nx as f32;
+        let scale_y = bny as f32 / ny as f32;
         let scale_z = (bnz as f32 - 1.0) / nz as f32;
 
         let mut field = vec![0.0_f32; nx * ny * nz];
@@ -48,15 +49,15 @@ impl WorldMap {
             let sz = fz * fz * (3.0 - 2.0 * fz);
             for j in 0..ny {
                 let v = (j as f32 + 0.5) * scale_y;
-                let y0 = (v.floor() as usize).min(bny - 1);
-                let y1 = (y0 + 1).min(bny - 1);
-                let fy = (v - y0 as f32).clamp(0.0, 1.0);
+                let y0 = (v.floor() as usize) % bny;
+                let y1 = (y0 + 1) % bny;
+                let fy = v.fract();
                 let sy = fy * fy * (3.0 - 2.0 * fy);
                 for i in 0..nx {
                     let u = (i as f32 + 0.5) * scale_x;
-                    let x0 = (u.floor() as usize).min(bnx - 1);
-                    let x1 = (x0 + 1).min(bnx - 1);
-                    let fx = (u - x0 as f32).clamp(0.0, 1.0);
+                    let x0 = (u.floor() as usize) % bnx;
+                    let x1 = (x0 + 1) % bnx;
+                    let fx = u.fract();
                     let sx = fx * fx * (3.0 - 2.0 * fx);
                     // Trilinear interp s smoothstep blend.
                     let i000 = base[z0 * bnx * bny + y0 * bnx + x0];

@@ -5,8 +5,8 @@
 
 use rustc_hash::FxHashSet;
 
-/// Traits decomposed each generation: `hidden_n`, CPPN node count.
-pub const PRICE_TRAITS: usize = 2;
+/// Traits decomposed each generation: `hidden_n`, CPPN node count, `align_gain`.
+pub const PRICE_TRAITS: usize = 3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PriceTerms {
@@ -217,15 +217,19 @@ mod tests {
 
     #[test]
     fn price_window_tracks_cells_by_id() {
-        let mut w = PriceWindow::open([(1, [10.0, 5.0]), (2, [20.0, 7.0])].into_iter());
-        w.record_birth(3, [20.0, 7.0], [21.0, 9.0], false);
-        w.record_birth(4, [20.0, 7.0], [19.0, 6.0], true);
+        let mut w = PriceWindow::open([(1, [10.0, 5.0, 1.0]), (2, [20.0, 7.0, 1.0])].into_iter());
+        w.record_birth(3, [20.0, 7.0, 1.0], [21.0, 9.0, 1.0], false);
+        w.record_birth(4, [20.0, 7.0, 1.0], [19.0, 6.0, 1.0], true);
         // Cell 1 died, child 4 died, cell 99 is an unrelated spawn.
-        let end = [(2, [20.0, 7.0]), (3, [21.0, 9.0]), (99, [1000.0, 1000.0])];
+        let end = [
+            (2, [20.0, 7.0, 1.0]),
+            (3, [21.0, 9.0, 1.0]),
+            (99, [1000.0, 1000.0, 1000.0]),
+        ];
         let terms = w.close(end.into_iter());
         for (k, t) in terms.iter().enumerate() {
-            let start = [[10.0, 5.0][k], [20.0, 7.0][k]];
-            let kept = [[20.0, 7.0][k], [21.0, 9.0][k]];
+            let start = [[10.0, 5.0, 1.0][k], [20.0, 7.0, 1.0][k]];
+            let kept = [[20.0, 7.0, 1.0][k], [21.0, 9.0, 1.0][k]];
             let delta = mean_of(&kept) - mean_of(&start);
             assert!(
                 (t.total() - delta).abs() < 1e-12,
@@ -238,5 +242,6 @@ mod tests {
         // the births, half the end population.
         assert!((terms[0].trans_reinject + 0.25).abs() < 1e-12);
         assert!((terms[1].trans_reinject + 0.25).abs() < 1e-12);
+        assert_eq!(terms[2], PriceTerms::default());
     }
 }

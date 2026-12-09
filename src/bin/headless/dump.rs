@@ -237,7 +237,7 @@ impl BrainStats {
         let mut max_abs: f32 = 0.0;
         let mut sum_abs: f32 = 0.0;
         for &a in &cell.last_hidden[..n] {
-            let abs = a.abs();
+            let abs = cell.genome.neuron_model.activity(a);
             if abs > SAT_THRESHOLD {
                 sat += 1;
             } else if abs < DEAD_THRESHOLD {
@@ -289,7 +289,7 @@ mod tests {
     use rand::rngs::StdRng;
     use rand::SeedableRng;
 
-    fn make_cell(rng: &mut impl rand::Rng, cell_id: u64, age: u64, energy: f32) -> Cell {
+    fn make_cell(rng: &mut impl rand::RngExt, cell_id: u64, age: u64, energy: f32) -> Cell {
         let mut c = Cell::random(rng, [100.0, 100.0, 0.0], 0, 0, cell_id);
         c.age = age;
         c.energy = energy;

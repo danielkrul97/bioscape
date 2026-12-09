@@ -6,17 +6,16 @@
 // reproduce logic into the bench harness.
 use bioscape::{
     forward_vector, populate_brain_inputs, Brain, BrainSensors, Cell, Food, PhysicsConfig,
-    SmellField, WorldMap, PHEROMONE_DECAY, PHEROMONE_DIFFUSION, PHEROMONE_GRID_RES,
-    PHEROMONE_GRID_RES_Z, PHYSICS_CONFIG, SMELL_DECAY, SMELL_DIFFUSION, SMELL_GRID_RES,
-    SMELL_GRID_RES_Z, SMELL_PER_FOOD, WORLD_MAP_BASE_RES, WORLD_MAP_BASE_RES_Z, WORLD_MAP_RES,
-    WORLD_MAP_RES_Z,
+    SmellField, WorldMap, LATERAL_INHIBITION_ALPHA, PHEROMONE_DECAY, PHEROMONE_DIFFUSION,
+    PHEROMONE_GRID_RES, PHEROMONE_GRID_RES_Z, PHYSICS_CONFIG, SMELL_DECAY, SMELL_DIFFUSION,
+    SMELL_GRID_RES, SMELL_GRID_RES_Z, SMELL_PER_FOOD, WORLD_MAP_BASE_RES, WORLD_MAP_BASE_RES_Z,
+    WORLD_MAP_RES, WORLD_MAP_RES_Z,
 };
-use criterion::{
-    black_box, criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput,
-};
+use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput};
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 use rayon::prelude::*;
+use std::hint::black_box;
 use std::time::Duration;
 
 const WORLD_HALF: [f32; 3] = [960.0, 540.0, 50.0];
@@ -109,7 +108,7 @@ impl BenchWorld {
                     whisker_distances: [1.0; bioscape::WHISKER_COUNT],
                 };
                 let inputs = populate_brain_inputs(cell, &sensors, cell.genome.vision_radius);
-                let (_h, outputs) = brain.forward_with_state(&inputs);
+                let (_h, outputs) = brain.forward_with_state(&inputs, LATERAL_INHIBITION_ALPHA);
                 cell.angular_velocity = outputs[0];
                 cell.pitch_velocity = outputs[7];
                 let speed = cell.genome.max_speed * outputs[1].clamp(-1.0, 1.0);

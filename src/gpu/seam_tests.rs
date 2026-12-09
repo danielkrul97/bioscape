@@ -5,7 +5,7 @@
 use super::*;
 use crate::*;
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 
 const CS: f32 = GRID_CELL_SIZE;
 const HALF_XY: [f32; 2] = [WORLD_HALF[0], WORLD_HALF[1]];
@@ -326,7 +326,7 @@ fn predate_attacks_across_seam() {
     };
     let res = pred.compute(
         &positions,
-        &eff_radii,
+        &crate::gpu::predate::sphere_bodies(&eff_radii),
         &headings,
         &pitches,
         &spikes_packed,
@@ -361,6 +361,67 @@ fn predate_attacks_across_seam() {
             res.damage_delta[v]
         );
         assert_eq!(res.damage_delta[a], 0.0, "attacker {a} undamaged");
+    }
+}
+
+/// A spike grabs food within `SPIKE_GRAB_RADIUS` (× the complexity factor) of
+/// its rod, beyond the body's eat ellipsoid; the CPU mirror agrees.
+#[test]
+fn eat_food_spike_rod_grabs_food_beyond_the_body() {
+    let Some(ctx) = gpu_or_skip() else { return };
+    // Unit bodies (eat zone 8 u) with one spike along +x: rod 5 → 12.5 u.
+    let g = SPIKE_GRAB_RADIUS;
+    let cells = [[0.0, 0.0, 0.0], [300.0, 0.0, 0.0], [0.0, 300.0, 0.0], [-300.0, 0.0, 0.0], [300.0, 300.0, 0.0]];
+    let offsets = [
+        [12.5 + 0.9 * g, 0.0, 0.0],
+        [12.5 + 1.1 * g, 0.0, 0.0],
+        [10.0, 0.9 * g, 0.0],
+        [12.5 + 1.8 * g, 0.0, 0.0],
+        [12.5 + 0.9 * g, 0.0, 0.0],
+    ];
+    let complexity = [0.0, 0.0, 0.0, 1.0, 0.0];
+    let want = [true, false, true, true, false];
+    let n = cells.len();
+    let foods: Vec<[f32; 3]> = (0..n).map(|i| core::array::from_fn(|k| cells[i][k] + offsets[i][k])).collect();
+    let mut rods = vec![[0.0f32; 4]; n * SPIKE_SLOTS];
+    for i in 0..n - 1 {
+        rods[i * SPIKE_SLOTS] = [1.5, 0.0, 0.0, complexity[i]];
+    }
+    let field = vec![1.0_f32; 2];
+    let food_hash = build_hash(&ctx, &foods);
+    let mut eat = EatFoodGpu::with_context(&ctx, n, n, field.len() as u64).expect("eat init");
+    eat.upload_world_map(&field);
+    eat.upload_spike_rods(&rods);
+    let params = EatFoodParamsGpu {
+        cell_size: CS,
+        eat_radius: EAT_RADIUS,
+        world_half_x: WORLD_HALF[0],
+        world_half_y: WORLD_HALF[1],
+        world_half_z: WORLD_HALF[2],
+        world_map_nx: 2,
+        world_map_ny: 1,
+        world_map_nz: 1,
+        fixed_timestep_hz: FIXED_TIMESTEP_HZ,
+        plant_food_value: PLANT_FOOD_VALUE,
+        ..EatFoodParamsGpu::default()
+    };
+    let res = eat.compute(
+        &cells, &vec![0.0; n], &vec![0.0; n], &vec![[1.0; 3]; n], &vec![0.0; n], &vec![1.0; n],
+        &foods, &vec![0; n], &vec![0; n], &food_hash, params,
+    );
+    for i in 0..n {
+        let ate = res.food_idx[i] == i as u32;
+        assert_eq!(ate, want[i], "cell {i}: food idx {}", res.food_idx[i]);
+        let mut cell = crate::test_helpers::base_cell();
+        cell.position = cells[i];
+        cell.phenotype.body_length = 1.0;
+        cell.phenotype.body_width = 1.0;
+        cell.phenotype.body_height = 1.0;
+        cell.phenotype.spike_count = u8::from(i < n - 1);
+        cell.phenotype.spikes[0] = Spike { length: 1.5, azimuth_offset: 0.0, elevation_offset: 0.0, complexity: complexity[i] };
+        let food = Food { position: foods[i], age_ticks: 0, kind: FoodKind::default() };
+        assert!(!cell.eat_test(&food, EAT_RADIUS), "cell {i}: food inside the body eat zone");
+        assert_eq!(cell.eat_test_with_spikes(&food, EAT_RADIUS), want[i], "CPU mirror, cell {i}");
     }
 }
 

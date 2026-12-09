@@ -6,7 +6,7 @@
 use crate::test_helpers::*;
 use crate::*;
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 
 #[test]
 fn sensor_slot_category_proprio_returns_none() {
@@ -161,27 +161,6 @@ fn apply_morph_strong_signal_costs_energy() {
 }
 
 #[test]
-fn apply_shell_absorb_clamps_floor_at_zero() {
-    let mut c = base_cell();
-    c.genome.shell_thickness = 0.5;
-    c.phenotype.shell_thickness = 0.5;
-    c.damage_accum = 0.05;
-    c.apply_shell_absorb(1.0);
-    assert_eq!(c.damage_accum, 0.0);
-}
-
-#[test]
-fn apply_shell_absorb_partial_when_high_damage() {
-    let mut c = base_cell();
-    c.genome.shell_thickness = 0.5;
-    c.phenotype.shell_thickness = 0.5;
-    c.damage_accum = 5.0;
-    c.apply_shell_absorb(1.0);
-    let expected = 5.0 - 0.5 * SHELL_ABSORB_PER_TICK;
-    assert!((c.damage_accum - expected).abs() < 1e-4);
-}
-
-#[test]
 fn try_eat_returns_false_when_no_overlap() {
     let mut c = base_cell();
     let f = Food {
@@ -200,15 +179,18 @@ fn try_eat_with_spike_grab_extends_reach() {
     c.genome.spike_count = 1;
     c.genome.spikes[0].length = 1.5;
     c.phenotype = Phenotype::from_genome(&c.genome);
-    // Place food at tip of spike (forward) but outside ellipsoid.
-    let eff_r = c.phenotype.effective_radius();
-    let tip_dist = eff_r + 1.5;
-    let f = Food {
-        position: [tip_dist, 0.0, 0.0],
+    // Food just past the spike tip, well outside the body's eat ellipsoid.
+    let (_, tip) = Footprint::of(&c).spike_rod(&c.phenotype.spikes[0]);
+    let grab = SPIKE_GRAB_RADIUS * spike_complexity_grab_factor(c.phenotype.spikes[0].complexity);
+    let dir = forward_vector(c.heading + c.phenotype.spikes[0].azimuth_offset, c.pitch + c.phenotype.spikes[0].elevation_offset);
+    let at = |reach: f32| Food {
+        position: core::array::from_fn(|i| tip[i] + dir[i] * reach),
         age_ticks: 0,
         kind: FoodKind::default(),
     };
-    assert!(c.eat_test_with_spikes(&f, 8.0));
+    assert!(!c.eat_test(&at(0.9 * grab), 8.0), "food must lie outside the body eat zone");
+    assert!(c.eat_test_with_spikes(&at(0.9 * grab), 8.0));
+    assert!(!c.eat_test_with_spikes(&at(1.1 * grab), 8.0));
 }
 
 #[test]
@@ -308,6 +290,7 @@ fn aggressive_cfg() -> MutationConfig {
         sigma_predation_size_ratio: 100.0,
         sigma_defense_contribution: 100.0,
         sigma_reward_weights: [100.0; N_REWARD_KINDS],
+        sigma_align_gain: 0.0,
     }
 }
 
@@ -702,4 +685,54 @@ fn brain_add_neuron_increments_hidden_n_under_cap() {
     let added = brain.add_neuron(&mut rng, 0.1);
     assert!(added);
     assert_eq!(brain.hidden_n, pre + 1);
+}
+
+#[test]
+fn mutate_zero_align_gain_sigma_skips_rng_draw() {
+    let mut rng_zero = StdRng::seed_from_u64(0xA11A_0001);
+    let mut rng_active = StdRng::seed_from_u64(0xA11A_0001);
+    let cfg_zero = MutationConfig {
+        sigma_align_gain: 0.0,
+        ..MUTATION_CONFIG
+    };
+    let cfg_active = MutationConfig {
+        sigma_align_gain: 0.3,
+        ..MUTATION_CONFIG
+    };
+    let mut g = dummy_genome();
+    g.align_gain = 3.0;
+    let frozen = g.mutate(&mut rng_zero, &cfg_zero);
+    assert_eq!(frozen.align_gain, 3.0);
+    let _ = g.mutate(&mut rng_active, &cfg_active);
+    let _: u32 = rng_zero.random();
+    let _: u32 = rng_zero.random();
+    let next_zero: u32 = rng_zero.random();
+    let next_active: u32 = rng_active.random();
+    assert_eq!(next_zero, next_active);
+}
+
+#[test]
+fn align_gain_mutation_stays_in_range_and_crossover_keeps_shared_allele() {
+    let mut rng = StdRng::seed_from_u64(0xA11A_0002);
+    let cfg = MutationConfig {
+        sigma_align_gain: 100.0,
+        ..MUTATION_CONFIG
+    };
+    let mut g = dummy_genome();
+    g.align_gain = 3.0;
+    let mut moved = false;
+    for _ in 0..50 {
+        g = g.mutate_no_brain(&mut rng, &cfg);
+        assert!((0.0..=crate::MAX_BOND_ALIGN_GAIN).contains(&g.align_gain), "{}", g.align_gain);
+        moved |= g.align_gain != 3.0;
+    }
+    assert!(moved);
+    let mut a = dummy_genome();
+    a.align_gain = 1.5;
+    let mut b = dummy_genome();
+    b.align_gain = 1.5;
+    assert_eq!(Genome::crossover(&a, &b, &mut rng).align_gain, 1.5);
+    b.align_gain = 4.0;
+    let picked = Genome::crossover(&a, &b, &mut rng).align_gain;
+    assert!(picked == 1.5 || picked == 4.0, "{picked}");
 }

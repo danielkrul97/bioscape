@@ -8,12 +8,12 @@
 
 use bioscape::{
     EventCalendar, MazeDifficulty, ShockScheduleConfig, CYCLE_AMPLITUDE, INITIAL_CELLS,
-    MATING_RADIUS, MAX_POPULATION, N_PHEROMONE_CHANNELS, TICKS_PER_GENERATION, WORLD_HALF,
+    MATING_RADIUS, MAX_POPULATION, TICKS_PER_GENERATION, WORLD_HALF,
     WORLD_MAP_SEED,
 };
 use clap::Parser;
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::time::Instant;
@@ -73,7 +73,7 @@ struct Cli {
     #[arg(long, value_name = "FRAC")]
     share_frac: Option<f32>,
 
-    /// Kin filter: bond food sharing restricted to same lineage_id.
+    /// Kin filter: bond food sharing restricted to the donor's family (`kin_key`).
     #[arg(long)]
     kin: bool,
 
@@ -85,7 +85,7 @@ struct Cli {
     #[arg(long, value_name = "X")]
     pred_drain: Option<f32>,
 
-    /// Food spawn multiplier.
+    /// Food spawn multiplier; the influx stops growing at 100.
     #[arg(long, value_name = "X")]
     food: Option<f32>,
 
@@ -151,6 +151,98 @@ struct Cli {
     /// utilization per second); 0 disables the brain metabolism cost.
     #[arg(long, value_name = "X")]
     brain_cost_per_util: Option<f32>,
+
+    /// Override `BASAL_DRAIN_PER_SEC` (brain-independent energy drain per cell
+    /// per second); 0 disables it.
+    #[arg(long, value_name = "X")]
+    basal_drain: Option<f32>,
+
+    /// Override `LIFESPAN_MEDIAN_GENS`: median lifespan in generations under
+    /// the energy-independent age hazard; 0 disables it.
+    #[arg(long, value_name = "GENS")]
+    lifespan_median_gens: Option<f32>,
+
+    /// Override `LESION_FRACTION`: share of cells that run with the hidden
+    /// layer off; the CSV `lesion_*` / `intact_*` columns compare their births
+    /// and deaths with the rest. 0 disables the assay.
+    #[arg(long, value_name = "FRAC")]
+    lesion_fraction: Option<f32>,
+
+    /// Override `BIRTH_BODY_COST`: energy a birth locks into the newborn's
+    /// body on top of `birth_energy`. 0 restores free bodies.
+    #[arg(long, value_name = "ENERGY")]
+    birth_body_cost: Option<f32>,
+
+    /// Override `ELITE_REINJECT_FRACTION` (share of mating births replaced by
+    /// a mutated archive elite); 0 disables reinjection.
+    #[arg(long, value_name = "X")]
+    elite_reinject_fraction: Option<f32>,
+
+    /// Enable the depletable plant-food resource field: eating depletes the
+    /// local grid cell, which regrows logistically and gates food spawning.
+    #[arg(long)]
+    regrowth: bool,
+
+    /// Override `REGROWTH_RATE_PER_SEC` (logistic regrowth rate, 1/s).
+    #[arg(long, value_name = "X")]
+    regrowth_rate: Option<f32>,
+
+    /// Override `REGROWTH_DEPLETION_PER_FOOD` (resource removed per plant eaten).
+    #[arg(long, value_name = "X")]
+    regrowth_depletion: Option<f32>,
+
+    /// Override `FOOD_PATCH_DRIFT` (patch-pattern drift, radians per generation).
+    #[arg(long, value_name = "X")]
+    food_patch_drift: Option<f32>,
+
+    /// Override `FOOD_PATCH_CONTRAST` (0 = uniform food, 1 = barren regions spawn nothing).
+    #[arg(long, value_name = "X")]
+    food_patch_contrast: Option<f32>,
+
+    /// Override `FOOD_SINK_RATE` (units per second); 0 = food floats where it spawned.
+    #[arg(long, value_name = "X")]
+    food_sink_rate: Option<f32>,
+
+    /// Override `BOND_ALIGN_GAIN` (founders' heading coupling along bonds, rad/s); 0 disables.
+    #[arg(long, value_name = "X")]
+    bond_align: Option<f32>,
+
+    /// Override `SIGMA_ALIGN_GAIN` (per-birth drift of the `align_gain` gene); 0 freezes it.
+    #[arg(long, value_name = "X")]
+    bond_align_sigma: Option<f32>,
+
+    /// Override `PACK_FLANK_BONUS` (energy bonus for attacks from two sides); 0 disables it.
+    #[arg(long, value_name = "X")]
+    pack_flank_bonus: Option<f32>,
+
+    /// Predation size-gate operands: tissue (attacker tissue vs victim cell), cell, or symmetric (tissue vs tissue).
+    #[arg(long, value_name = "MODE")]
+    size_gate: Option<String>,
+
+    /// Override `DEFENSE_FLOOR` (floor of the bonded-defense multiplier); 1 switches partner defense off.
+    #[arg(long, value_name = "X")]
+    defense_floor: Option<f32>,
+
+    /// Override `SPIKE_COST_PER_SEC` (spine maintenance per unit length per second).
+    #[arg(long, value_name = "X")]
+    spike_cost: Option<f32>,
+
+    /// Override `SPIKE_DEFENSE_GAIN` (a victim spine aimed at the attacker blunts the bite); 0 disables.
+    #[arg(long, value_name = "X")]
+    spike_defense: Option<f32>,
+
+    /// Multiplier on the energy a victim loses per predation tick (1 = baseline).
+    #[arg(long, value_name = "X")]
+    predation_drain_mult: Option<f32>,
+
+    /// Override `BIRTH_NEEDS_SPACE` (newborns only into free space, refused births refund the parents);
+    /// bare flag = true, `false` restores the pre-S228 placement.
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
+    birth_needs_space: Option<bool>,
+
+    /// Override `BIRTH_SPACE_FRACTION` (free = occupants at least this fraction of contact distance away).
+    #[arg(long, value_name = "X")]
+    birth_space_fraction: Option<f32>,
 }
 
 fn parse_maze_lenient(s: &str) -> MazeDifficulty {
@@ -282,6 +374,12 @@ fn main() {
                     w.clock.tick,
                 );
                 w.events = events.clone();
+                if let Some(v) = cli.max_population {
+                    w.max_population = v;
+                }
+                if let Some(v) = cli.mating_radius {
+                    w.mating_radius = v;
+                }
                 // The checkpoint restores its own maze; the CLI only overrides
                 // it when it asks for a different layout.
                 if let Some(diff) = initial_maze_difficulty {
@@ -381,6 +479,115 @@ fn main() {
             world.brain_cost_per_util
         );
     }
+    if let Some(x) = cli.basal_drain {
+        world.basal_drain_per_sec = x.max(0.0);
+        eprintln!("info: basal_drain_per_sec = {:.4}", world.basal_drain_per_sec);
+    }
+    if let Some(x) = cli.lifespan_median_gens {
+        world.lifespan_median_gens = x.max(0.0);
+        eprintln!("info: lifespan_median_gens = {:.2}", world.lifespan_median_gens);
+    }
+    if let Some(x) = cli.lesion_fraction {
+        world.lesion_fraction = x.clamp(0.0, 1.0);
+        eprintln!("info: lesion_fraction = {:.3}", world.lesion_fraction);
+    }
+    if let Some(x) = cli.birth_body_cost {
+        world.birth_body_cost = x.max(0.0);
+        eprintln!("info: birth_body_cost = {:.2}", world.birth_body_cost);
+    }
+    if let Some(x) = cli.elite_reinject_fraction {
+        world.elite_reinject_fraction = x.clamp(0.0, 1.0);
+        eprintln!(
+            "info: elite_reinject_fraction = {:.4}",
+            world.elite_reinject_fraction
+        );
+    }
+    if cli.regrowth {
+        world.regrowth_enabled = true;
+    }
+    if let Some(x) = cli.regrowth_rate {
+        world.regrowth_rate_per_sec = x.max(0.0);
+    }
+    if let Some(x) = cli.regrowth_depletion {
+        world.regrowth_depletion_per_food = x.max(0.0);
+    }
+    if world.regrowth_enabled || cli.regrowth_rate.is_some() || cli.regrowth_depletion.is_some() {
+        eprintln!(
+            "info: regrowth enabled={} rate_per_sec={:.4} depletion_per_food={:.4} grid={}x{}",
+            world.regrowth_enabled,
+            world.regrowth_rate_per_sec,
+            world.regrowth_depletion_per_food,
+            world.resource.nx,
+            world.resource.ny
+        );
+    }
+    if let Some(x) = cli.food_patch_drift {
+        world.food_patch_drift = x;
+        eprintln!("info: food_patch_drift = {:.4} rad/gen", world.food_patch_drift);
+    }
+    if let Some(x) = cli.food_patch_contrast {
+        world.food_patch_contrast = x.clamp(0.0, 1.0);
+        eprintln!("info: food_patch_contrast = {:.4}", world.food_patch_contrast);
+    }
+    if let Some(x) = cli.food_sink_rate {
+        world.food_sink_rate = x.max(0.0);
+        eprintln!("info: food_sink_rate = {:.4} units/s", world.food_sink_rate);
+    }
+    if let Some(x) = cli.bond_align {
+        world.set_bond_align_gain(x);
+        eprintln!("info: bond_align_gain = {:.4} rad/s", world.bond_align_gain);
+    }
+    if let Some(x) = cli.pack_flank_bonus {
+        world.pack_flank_bonus = x.max(0.0);
+        eprintln!("info: pack_flank_bonus = {:.3}", world.pack_flank_bonus);
+    }
+    if let Some(m) = cli.size_gate.as_deref() {
+        world.size_gate_mode = match m {
+            "tissue" => 0,
+            "cell" => 1,
+            "symmetric" => 2,
+            other => {
+                eprintln!("error: unknown --size-gate '{other}' (tissue|cell|symmetric)");
+                std::process::exit(2);
+            }
+        };
+        eprintln!("info: size_gate_mode = {} ({m})", world.size_gate_mode);
+    }
+    if let Some(x) = cli.defense_floor {
+        world.defense_floor = x.clamp(0.0, 1.0);
+        eprintln!("info: defense_floor = {:.3}", world.defense_floor);
+    }
+    if let Some(x) = cli.spike_cost {
+        world.spike_cost_per_sec = x.max(0.0);
+        eprintln!("info: spike_cost_per_sec = {:.3}", world.spike_cost_per_sec);
+    }
+    if let Some(x) = cli.spike_defense {
+        world.spike_defense_gain = x.max(0.0);
+        eprintln!("info: spike_defense_gain = {:.3}", world.spike_defense_gain);
+    }
+    if let Some(x) = cli.predation_drain_mult {
+        world.predation_drain_mult = x.max(0.0);
+        eprintln!("info: predation_drain_mult = {:.3}", world.predation_drain_mult);
+    }
+    if let Some(on) = cli.birth_needs_space {
+        world.birth_needs_space = on;
+    }
+    if let Some(x) = cli.birth_space_fraction {
+        world.birth_space_fraction = x.max(0.0);
+    }
+    if world.birth_needs_space || cli.birth_space_fraction.is_some() {
+        eprintln!(
+            "info: birth_needs_space = {} fraction = {:.3}",
+            world.birth_needs_space, world.birth_space_fraction
+        );
+    }
+    if let Some(x) = cli.bond_align_sigma {
+        world.mutation_config.sigma_align_gain = x.max(0.0);
+        eprintln!(
+            "info: sigma_align_gain = {:.4} rad/s per birth",
+            world.mutation_config.sigma_align_gain
+        );
+    }
     if let Some(x) = cli.sexual_pref_lock {
         world.set_sexual_pref_lock(Some(x));
         eprintln!(
@@ -407,8 +614,8 @@ fn main() {
     }
 
     {
-        let cap = initial_cells.max(max_population).max(64);
-        let field_sources_cap = (food_target(1.0 + CYCLE_AMPLITUDE) + max_population) * 2;
+        let cap = world.cells.len().max(world.max_population).max(64);
+        let field_sources_cap = (food_target(1.0 + CYCLE_AMPLITUDE) + world.max_population) * 2;
         match world.init_gpu_full_profiled(cli.gpu_profile) {
             Ok(()) => {
                 // Only the per-generation CSV / dump / checkpoint passes read
@@ -457,12 +664,12 @@ fn main() {
         "headless: seed={} map_seed={} mating_radius={} max_gens={} out={} initial_cells={} initial_food={} max_pop={} threads={}",
         seed,
         map_seed,
-        mating_radius,
+        world.mating_radius,
         max_gens,
         out_path,
         world.cells.len(),
         world.foods.len(),
-        max_population,
+        world.max_population,
         rayon::current_num_threads()
     );
     eprintln!(
@@ -521,11 +728,6 @@ fn main() {
                     Err(e) => eprintln!("dump: gen {} failed: {e}", world.clock.generation),
                 }
             }
-            // Sprint 126: reset burst_accum aby každá generace měřila vlastní
-            // tick-to-tick variance. Bez resetu by hodnoty monotonně rostly.
-            for cell in &mut world.cells {
-                cell.burst_accum = [0.0; N_PHEROMONE_CHANNELS];
-            }
             gen_start = Instant::now();
             gen_ticks = 0;
             // Sprint 43: po první dokončené generaci vypiš per-fáze timing
@@ -560,32 +762,7 @@ fn main() {
                 dump("die_and_drop_carrion", t.die_and_drop_carrion);
                 world.bench_timings = PhaseTimings::default();
             }
-            world.births_gen = 0;
-            world.deaths_gen = 0;
-            world.xover_matched_gen = 0;
-            world.xover_links_gen = 0;
-            world.xover_count_gen = 0;
-            world.reinject_count_gen = 0;
-            world.fertile_ticks_gen = 0;
-            world.predation_events_gen = 0;
-            // Sprint 66: bond formation/break per-gen counters.
-            world.bonds_formed_gen = 0;
-            world.bonds_broken_gen = 0;
-            world.bonded_attacks_gen = 0;
-            world.solo_attacks_gen = 0;
-            world.bonded_attack_gain_sum_gen = 0.0;
-            world.solo_attack_gain_sum_gen = 0.0;
-            world.swarm_attacks_gen = 0;
-            world.pack_attacks_gen = 0;
-            world.flank_attacks_gen = 0;
-            world.attack_victims_gen = 0;
-            // Sprint 128: coop food per-gen counters.
-            world.coop_food_solved_gen = 0;
-            world.coop_food_failed_gen = 0;
-            world.coop_food_arrivals_sum_gen = 0;
-            world.coop_food_events_gen = 0;
-            world.goal_zone_ticks_gen = 0;
-            world.goal_unique_reachers_gen.clear();
+            world.reset_generation_counters();
         }
         if world.cells.is_empty() {
             eprintln!("extinction at gen {}", world.clock.generation);

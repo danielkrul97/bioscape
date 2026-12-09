@@ -1,5 +1,5 @@
 use bevy::prelude::*;
-use bioscape::{Cell, Phenotype, MAX_BONDS_PER_CELL, TICKS_PER_GENERATION, WHISKER_COUNT};
+use bioscape::{Cell, Phenotype, MAX_BONDS_PER_CELL, MAX_SPEED, TICKS_PER_GENERATION, WHISKER_COUNT};
 
 /// Cells older than this many generations render with full granule density.
 const AGE_SATURATION_GENERATIONS: f32 = 3.0;
@@ -27,6 +27,8 @@ pub(super) struct CellView {
     pub(super) vision_frac: f32,
     pub(super) carnivore: f32,
     pub(super) shell: f32,
+    /// |velocity| / MAX_SPEED: drives the flagellum beat.
+    pub(super) speed_frac: f32,
 }
 
 impl From<&Cell> for CellView {
@@ -48,6 +50,7 @@ impl From<&Cell> for CellView {
             vision_frac: unit((c.genome.vision_radius - VISION_FRAC_MIN) / VISION_FRAC_SPAN),
             carnivore: unit(c.genome.carnivore_score),
             shell: unit(c.phenotype.shell_thickness),
+            speed_frac: unit(Vec3::from_array(c.velocity).length() / MAX_SPEED),
         }
     }
 }
@@ -87,12 +90,16 @@ pub(super) struct SpikeEntity {
 pub(super) enum Organelle {
     Nucleus,
     Stigma,
+    Vacuole,
+    Flagellum,
 }
 
 #[derive(Component, Clone, Copy)]
 pub(super) struct CellOrganelles {
     pub(super) nucleus: Entity,
     pub(super) stigma: Entity,
+    pub(super) vacuole: Entity,
+    pub(super) flagellum: Entity,
 }
 
 #[derive(Component)]
@@ -101,16 +108,13 @@ pub(super) struct BridgeEntity;
 #[derive(Component)]
 pub(super) struct FoodEntity;
 
-#[derive(Component)]
-pub(super) struct SnowEntity {
-    pub(super) drift: Vec3,
-}
-
 /// Membrane left behind by a dead cell; `visual::lysis` drives it.
 #[derive(Component, Clone, Copy)]
 pub(super) struct LysisGhost {
     pub(super) progress: f32,
     pub(super) base_scale: Vec3,
+    /// Child fragment cloud thrown off as the membrane tears.
+    pub(super) burst: Entity,
 }
 
 #[derive(Component)]

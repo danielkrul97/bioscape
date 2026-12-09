@@ -1,7 +1,7 @@
 use super::*;
 use crate::*;
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 
 /// Sprint 44: parity test CPU vs GPU forward. Tolerance 1e-5 — single-precision
 /// floats + tanh implementations se mírně liší napříč implementacemi, ale
@@ -16,7 +16,7 @@ fn brain_forward_gpu_matches_cpu() {
         .map(|_| {
             let mut a = [0.0_f32; BRAIN_INPUTS];
             for v in a.iter_mut() {
-                *v = rand::Rng::random_range(&mut rng, -1.0_f32..1.0_f32);
+                *v = rand::RngExt::random_range(&mut rng, -1.0_f32..1.0_f32);
             }
             a
         })
@@ -828,7 +828,7 @@ fn predate_gpu_matches_cpu() {
     let lineage_ids: Vec<u32> = (0..n as u32).collect();
     let res = pred.compute(
         &positions,
-        &eff_radii,
+        &crate::gpu::predate::sphere_bodies(&eff_radii),
         &headings,
         &pitches,
         &spikes_packed,
@@ -919,18 +919,19 @@ fn predate_gpu_matches_cpu() {
             let d2 = dx * dx + dy * dy + dz * dz;
             if d2 < pair_r2 {
                 cpu_events += 1;
-                let mut gain = PREDATION_GAIN_PER_TICK;
+                let mut bonus = 0.0_f32;
                 if spike_counts[i] > 0 && d2 > 0.0 {
                     let inv_d = 1.0 / d2.sqrt();
                     let to_target = [-dx * inv_d, -dy * inv_d, -dz * inv_d];
-                    let bonus = multi_spike_bonus(i, to_target);
-                    gain += PREDATION_GAIN_PER_TICK * bonus;
+                    bonus = multi_spike_bonus(i, to_target);
                 }
+                let mut gain = PREDATION_GAIN_PER_TICK + PREDATION_GAIN_PER_TICK * bonus;
                 let dilution = 1.0 / (1.0 + DILUTION_K * cpu_herd[j] as f32);
                 gain *= dilution;
+                let drain = PREDATION_DRAIN_PER_TICK * (1.0 + bonus);
                 cpu_energy[i] += gain;
-                cpu_energy[j] -= PREDATION_DRAIN_PER_TICK;
-                cpu_damage[j] += PREDATION_DRAIN_PER_TICK;
+                cpu_energy[j] -= drain;
+                cpu_damage[j] += drain;
             }
         }
     }
@@ -1087,7 +1088,7 @@ fn collision_gpu_matches_cpu() {
     // - out-of-contact (pair_r < d < pair_r × ADHESION_RANGE_FACTOR):
     //   linear-falloff adhesion velocity nudge (Sprint 66 differential
     //   adhesion; positive same-type, negative cross-type).
-    let damp_coeff = 0.5 * (1.0 - COLLISION_RESTITUTION);
+    let inelastic = 1.0 - COLLISION_RESTITUTION;
     let mut cpu_deltas: Vec<[f32; 3]> = vec![[0.0; 3]; n];
     let mut cpu_vel_deltas: Vec<[f32; 3]> = vec![[0.0; 3]; n];
     let mut cpu_contacts: Vec<Vec<u32>> = vec![Vec::new(); n];
@@ -1108,15 +1109,16 @@ fn collision_gpu_matches_cpu() {
                 let nx = dx / d;
                 let ny = dy / d;
                 let nz = dz / d;
-                cpu_deltas[i][0] += nx * overlap * 0.5;
-                cpu_deltas[i][1] += ny * overlap * 0.5;
-                cpu_deltas[i][2] += nz * overlap * 0.5;
+                let share = masses[j].max(0.01) / (masses[i].max(0.01) + masses[j].max(0.01));
+                cpu_deltas[i][0] += nx * overlap * share;
+                cpu_deltas[i][1] += ny * overlap * share;
+                cpu_deltas[i][2] += nz * overlap * share;
                 let vrx = velocities[i][0] - velocities[j][0];
                 let vry = velocities[i][1] - velocities[j][1];
                 let vrz = velocities[i][2] - velocities[j][2];
                 let v_rel_n = vrx * nx + vry * ny + vrz * nz;
                 if v_rel_n < 0.0 {
-                    let damp = -v_rel_n * damp_coeff;
+                    let damp = -v_rel_n * inelastic * share;
                     cpu_vel_deltas[i][0] += damp * nx;
                     cpu_vel_deltas[i][1] += damp * ny;
                     cpu_vel_deltas[i][2] += damp * nz;
@@ -1125,9 +1127,13 @@ fn collision_gpu_matches_cpu() {
                     cpu_contacts[i].push(j as u32);
                 }
             } else if d2 > 0.0 {
+                if i < j && d2 < pair_r2 * 1.001f32.powi(2) {
+                    cpu_contacts[i].push(j as u32);
+                }
                 let adhesion_range = pair_r * ADHESION_RANGE_FACTOR;
-                let adhesion_range2 = adhesion_range * adhesion_range;
-                if d2 < adhesion_range2 {
+                let search = |c: usize| CELL_RADIUS * (eff_radii[c] + max_axes[c] * 2.0) * ADHESION_RANGE_FACTOR.max(1.0);
+                let reach = adhesion_range.min(search(i)).min(search(j));
+                if d2 < reach * reach {
                     let d = d2.sqrt();
                     let falloff = (adhesion_range - d) / (adhesion_range - pair_r);
                     let coeff = if adhesion_types[i] == adhesion_types[j] {
@@ -1135,7 +1141,8 @@ fn collision_gpu_matches_cpu() {
                     } else {
                         ADHESION_STRENGTH * ADHESION_CROSS_TYPE
                     };
-                    let mag = -coeff * falloff;
+                    let (mi, mj) = (masses[i].max(0.01), masses[j].max(0.01));
+                    let mag = -coeff * falloff / crate::FIXED_TIMESTEP_HZ * 2.0 * mj / (mi + mj);
                     let inv_d = 1.0 / d;
                     cpu_vel_deltas[i][0] += mag * dx * inv_d;
                     cpu_vel_deltas[i][1] += mag * dy * inv_d;
@@ -1363,7 +1370,7 @@ fn collision_oriented_ellipsoid_matches_cpu() {
         let c = d[2] * nrm[2];
         (a * a + b * b + c * c).sqrt()
     };
-    let damp_coeff = 0.5 * (1.0 - COLLISION_RESTITUTION);
+    let inelastic = 1.0 - COLLISION_RESTITUTION;
     let mut cpu_deltas: Vec<[f32; 3]> = vec![[0.0; 3]; n];
     let mut cpu_vel_deltas: Vec<[f32; 3]> = vec![[0.0; 3]; n];
     let mut cpu_contacts: Vec<usize> = vec![0; n];
@@ -1386,17 +1393,28 @@ fn collision_oriented_ellipsoid_matches_cpu() {
             let pair_r = CELL_RADIUS
                 * (support([nx, ny, nz], headings[i], body_dims3[i])
                     + support([nx, ny, nz], headings[j], body_dims3[j]));
-            if d2 < pair_r * pair_r {
-                let overlap = pair_r - d;
-                cpu_deltas[i][0] += nx * overlap * 0.5;
-                cpu_deltas[i][1] += ny * overlap * 0.5;
-                cpu_deltas[i][2] += nz * overlap * 0.5;
+            let contact_r = if d2 < pair_r * pair_r * 1.001f32.powi(2) {
+                CELL_RADIUS
+                    * crate::ellipsoid_contact(
+                        [nx, ny, nz],
+                        &Footprint { heading: headings[i], pitch: 0.0, dims: body_dims3[i] },
+                        &Footprint { heading: headings[j], pitch: 0.0, dims: body_dims3[j] },
+                    )
+            } else {
+                pair_r
+            };
+            if d2 < contact_r * contact_r {
+                let overlap = contact_r - d;
+                let share = masses[j].max(0.01) / (masses[i].max(0.01) + masses[j].max(0.01));
+                cpu_deltas[i][0] += nx * overlap * share;
+                cpu_deltas[i][1] += ny * overlap * share;
+                cpu_deltas[i][2] += nz * overlap * share;
                 let vrx = velocities[i][0] - velocities[j][0];
                 let vry = velocities[i][1] - velocities[j][1];
                 let vrz = velocities[i][2] - velocities[j][2];
                 let v_rel_n = vrx * nx + vry * ny + vrz * nz;
                 if v_rel_n < 0.0 {
-                    let damp = -v_rel_n * damp_coeff;
+                    let damp = -v_rel_n * inelastic * share;
                     cpu_vel_deltas[i][0] += damp * nx;
                     cpu_vel_deltas[i][1] += damp * ny;
                     cpu_vel_deltas[i][2] += damp * nz;
@@ -1405,15 +1423,21 @@ fn collision_oriented_ellipsoid_matches_cpu() {
                     cpu_contacts[i] += 1;
                 }
             } else {
+                if i < j && d2 < contact_r * contact_r * 1.001f32.powi(2) {
+                    cpu_contacts[i] += 1;
+                }
                 let adhesion_range = pair_r * ADHESION_RANGE_FACTOR;
-                if d2 < adhesion_range * adhesion_range {
-                    let falloff = (adhesion_range - d) / (adhesion_range - pair_r);
+                let search = |c: usize| CELL_RADIUS * (eff_radii[c] + max_axes[c] * 2.0) * ADHESION_RANGE_FACTOR.max(1.0);
+                let reach = adhesion_range.min(search(i)).min(search(j));
+                if d2 < reach * reach {
+                    let falloff = ((adhesion_range - d) / (adhesion_range - pair_r)).min(1.0);
                     let coeff = if adhesion_types[i] == adhesion_types[j] {
                         ADHESION_STRENGTH
                     } else {
                         ADHESION_STRENGTH * ADHESION_CROSS_TYPE
                     };
-                    let mag = -coeff * falloff;
+                    let (mi, mj) = (masses[i].max(0.01), masses[j].max(0.01));
+                    let mag = -coeff * falloff / crate::FIXED_TIMESTEP_HZ * 2.0 * mj / (mi + mj);
                     let inv_d = 1.0 / d;
                     cpu_vel_deltas[i][0] += mag * dx * inv_d;
                     cpu_vel_deltas[i][1] += mag * dy * inv_d;
@@ -1545,7 +1569,7 @@ fn collision_z_edge_no_double_count() {
     let gpu_deltas = &result.position_deltas;
     let gpu_vel_deltas = &result.velocity_deltas;
 
-    let damp_coeff = 0.5 * (1.0 - COLLISION_RESTITUTION);
+    let inelastic = 1.0 - COLLISION_RESTITUTION;
     let mut cpu_deltas: Vec<[f32; 3]> = vec![[0.0; 3]; n];
     let mut cpu_vel_deltas: Vec<[f32; 3]> = vec![[0.0; 3]; n];
     let mut cpu_contacts: Vec<usize> = vec![0; n];
@@ -1564,15 +1588,16 @@ fn collision_z_edge_no_double_count() {
                 let d = d2.sqrt();
                 let overlap = pair_r - d;
                 let (nx, ny, nz) = (dx / d, dy / d, dz / d);
-                cpu_deltas[i][0] += nx * overlap * 0.5;
-                cpu_deltas[i][1] += ny * overlap * 0.5;
-                cpu_deltas[i][2] += nz * overlap * 0.5;
+                let share = masses[j].max(0.01) / (masses[i].max(0.01) + masses[j].max(0.01));
+                cpu_deltas[i][0] += nx * overlap * share;
+                cpu_deltas[i][1] += ny * overlap * share;
+                cpu_deltas[i][2] += nz * overlap * share;
                 let vrx = velocities[i][0] - velocities[j][0];
                 let vry = velocities[i][1] - velocities[j][1];
                 let vrz = velocities[i][2] - velocities[j][2];
                 let v_rel_n = vrx * nx + vry * ny + vrz * nz;
                 if v_rel_n < 0.0 {
-                    let damp = -v_rel_n * damp_coeff;
+                    let damp = -v_rel_n * inelastic * share;
                     cpu_vel_deltas[i][0] += damp * nx;
                     cpu_vel_deltas[i][1] += damp * ny;
                     cpu_vel_deltas[i][2] += damp * nz;
@@ -1581,8 +1606,13 @@ fn collision_z_edge_no_double_count() {
                     cpu_contacts[i] += 1;
                 }
             } else if d2 > 0.0 {
+                if i < j && d2 < pair_r2 * 1.001f32.powi(2) {
+                    cpu_contacts[i] += 1;
+                }
                 let adhesion_range = pair_r * ADHESION_RANGE_FACTOR;
-                if d2 < adhesion_range * adhesion_range {
+                let search = |c: usize| CELL_RADIUS * (eff_radii[c] + max_axes[c] * 2.0) * ADHESION_RANGE_FACTOR.max(1.0);
+                let reach = adhesion_range.min(search(i)).min(search(j));
+                if d2 < reach * reach {
                     let d = d2.sqrt();
                     let falloff = (adhesion_range - d) / (adhesion_range - pair_r);
                     let coeff = if adhesion_types[i] == adhesion_types[j] {
@@ -1590,7 +1620,8 @@ fn collision_z_edge_no_double_count() {
                     } else {
                         ADHESION_STRENGTH * ADHESION_CROSS_TYPE
                     };
-                    let mag = -coeff * falloff;
+                    let (mi, mj) = (masses[i].max(0.01), masses[j].max(0.01));
+                    let mag = -coeff * falloff / crate::FIXED_TIMESTEP_HZ * 2.0 * mj / (mi + mj);
                     let inv_d = 1.0 / d;
                     cpu_vel_deltas[i][0] += mag * dx * inv_d;
                     cpu_vel_deltas[i][1] += mag * dy * inv_d;
@@ -1659,7 +1690,8 @@ fn bond_bending_conserves_momentum() {
     let headings = vec![0.0_f32; n];
     let body_dims: Vec<f32> = eff_radii.iter().flat_map(|&r| [r, r, r]).collect();
     let adhesion_types = vec![0u32; n];
-    let masses = vec![1.0_f32; n];
+    // Unequal light masses: a per-cell dt/m ceiling would make Σ m·Δv ≠ 0.
+    let masses = vec![0.2_f32, 1.0, 0.5];
 
     let mut bond_partner_idx = vec![-1i32; n * slots];
     let bond_stiffness = vec![0.0f32; n * slots]; // no spring force — isolate bending
@@ -1724,9 +1756,8 @@ fn bond_bending_conserves_momentum() {
     );
     let vd = &res.velocity_deltas;
 
-    // Momentum: equal masses + uniform dt/m clamp → Σ vel_delta ≈ 0.
     for k in 0..3 {
-        let sum = vd[0][k] + vd[1][k] + vd[2][k];
+        let sum: f32 = (0..n).map(|c| masses[c] * vd[c][k]).sum();
         assert!(sum.abs() < 1e-6, "bending momentum leak k={k} sum={sum}");
     }
     // Bending actually fired (vertex moved).
@@ -1739,6 +1770,223 @@ fn bond_bending_conserves_momentum() {
     // c0 (−x arm) pulled +y; c2 (+y arm) pulled −x.
     assert!(vd[0][1] > 0.0, "c0 should move +y, got {}", vd[0][1]);
     assert!(vd[2][0] < 0.0, "c2 should move -x, got {}", vd[2][0]);
+}
+
+/// A light cell closing on three heavy neighbours at 0° and ±30° got each
+/// pair's full inelastic impulse, so the Jacobi sum threw it back at 1.5× its
+/// speed (2.25× the kinetic energy). Mass-splitting by last tick's contact
+/// count keeps it from reversing; the second dispatch sees the counts.
+#[test]
+fn light_cell_in_a_pocket_is_not_kicked_back_out() {
+    use crate::{BOND_BREAK_FACTOR, CELL_RADIUS, MAX_BONDS_PER_CELL};
+    let (r_l, r_h) = (1.0_f32, 0.3_f32);
+    let d = 0.95 * CELL_RADIUS * (r_l + r_h);
+    let mut positions = vec![[0.0f32; 3]];
+    for deg in [0.0_f32, 30.0, -30.0] {
+        let a = deg.to_radians();
+        positions.push([d * a.cos(), d * a.sin(), 0.0]);
+    }
+    let n = positions.len();
+    let eff_radii = vec![r_l, r_h, r_h, r_h];
+    let max_axes = eff_radii.clone();
+    let headings = vec![0.0_f32; n];
+    let body_dims: Vec<f32> = eff_radii.iter().flat_map(|&r| [r, r, r]).collect();
+    let masses = vec![0.1_f32, 100.0, 100.0, 100.0];
+    let mut velocities = vec![[0.0f32; 3]; n];
+    velocities[0] = [10.0, 0.0, 0.0];
+    let slots = MAX_BONDS_PER_CELL;
+    let ctx = match GpuContext::new() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("skip: no GPU adapter ({e})");
+            return;
+        }
+    };
+    let mut hash = SpatialHashGpu::with_context(&ctx, n, 64.0, [1000.0, 1000.0]).expect("hash");
+    let _ = hash.rebuild(&positions);
+    let mut col = CollisionGpu::with_context(
+        &ctx,
+        n,
+        64.0,
+        CELL_RADIUS,
+        0.0,
+        AdhesionParams { strength: 0.0, cross_type: 0.0, range_factor: 1.0 },
+        BondParams { bonds_per_cell: slots as u32, break_factor: BOND_BREAK_FACTOR },
+        32,
+        [1000.0, 1000.0],
+    )
+    .expect("collision init");
+    let mut run = || {
+        col.compute(
+            &positions,
+            &velocities,
+            &eff_radii,
+            &max_axes,
+            &headings,
+            &body_dims,
+            &vec![0u32; n],
+            &vec![-1i32; n * slots],
+            &vec![0.0f32; n * slots],
+            &vec![0.0f32; n * slots],
+            &masses,
+            &vec![0.0f32; n * slots * slots],
+            &hash,
+        )
+    };
+    let _ = run();
+    let vd = run().velocity_deltas;
+    let vx = velocities[0][0] + vd[0][0];
+    assert!(vx >= 0.0, "light cell thrown back: v_x {vx}");
+    let v2: f32 = (0..3).map(|k| (velocities[0][k] + vd[0][k]).powi(2)).sum();
+    assert!(v2 <= 100.0, "contact added kinetic energy: |v|² {v2} > 100");
+    for k in 0..3 {
+        let p: f32 = (0..n).map(|c| masses[c] * vd[c][k]).sum();
+        assert!(p.abs() < 1e-3, "contact momentum leak k={k}: {p}");
+    }
+}
+
+/// Two needles pitched along their common axis overlap tip to tip by 2 % of
+/// their 8-axis contact: depenetration must see the tilted bodies (a level
+/// copy would not even touch along that direction).
+#[test]
+fn collision_resolves_pitched_bodies_by_their_tilted_shape() {
+    use crate::{BOND_BREAK_FACTOR, CELL_RADIUS, MAX_BONDS_PER_CELL, PITCH_LIMIT};
+    let ctx = match GpuContext::new() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("skip: no GPU adapter ({e})");
+            return;
+        }
+    };
+    let n = 2;
+    let dims = [4.0_f32, 0.8, 0.3];
+    let slots = MAX_BONDS_PER_CELL;
+    let mut hash = SpatialHashGpu::with_context(&ctx, n, 64.0, [1000.0, 1000.0]).expect("hash");
+    let mut col = CollisionGpu::with_context(
+        &ctx,
+        n,
+        64.0,
+        CELL_RADIUS,
+        0.0,
+        AdhesionParams { strength: 0.0, cross_type: 0.0, range_factor: 1.0 },
+        BondParams { bonds_per_cell: slots as u32, break_factor: BOND_BREAK_FACTOR },
+        32,
+        [1000.0, 1000.0],
+    )
+    .expect("collision init");
+    for pitch in [PITCH_LIMIT, -PITCH_LIMIT] {
+        let axis = crate::forward_vector(0.3, pitch);
+        let d = 0.98 * CELL_RADIUS * 2.0 * dims[0];
+        let positions = vec![[0.0f32; 3], axis.map(|c| c * d)];
+        let _ = hash.rebuild(&positions);
+        col.upload_pitches(&[pitch, pitch]);
+        let res = col.compute(
+            &positions,
+            &vec![[0.0f32; 3]; n],
+            &vec![(dims[0] + dims[1] + dims[2]) / 3.0; n],
+            &vec![dims[0]; n],
+            &vec![0.3_f32; n],
+            &[dims, dims].concat(),
+            &vec![0u32; n],
+            &vec![-1i32; n * slots],
+            &vec![0.0f32; n * slots],
+            &vec![0.0f32; n * slots],
+            &vec![1.0f32; n],
+            &vec![0.0f32; n * slots * slots],
+            &hash,
+        );
+        let push = 0.5 * 0.02 * CELL_RADIUS * 2.0 * dims[0];
+        for k in 0..3 {
+            let want = -axis[k] * push;
+            let got = res.position_deltas[0][k];
+            assert!((got - want).abs() < 2e-3, "pitch {pitch} k={k}: delta {got}, want {want}");
+        }
+    }
+}
+
+/// A spike rod is a rigid part of its body: a neighbour beyond body contact
+/// but pierced by the rod is pushed out to the tip, the pair splitting the
+/// correction by mass (momentum conserved), whichever cell carries the spike.
+#[test]
+fn collision_spike_rod_pushes_a_pierced_neighbour_out_to_its_tip() {
+    use crate::{BOND_BREAK_FACTOR, CELL_RADIUS, MAX_BONDS_PER_CELL, SPIKE_SLOTS};
+    let ctx = match GpuContext::new() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("skip: no GPU adapter ({e})");
+            return;
+        }
+    };
+    let n = 2;
+    let slots = MAX_BONDS_PER_CELL;
+    let mut hash = SpatialHashGpu::with_context(&ctx, n, 64.0, [1000.0, 1000.0]).expect("hash");
+    let mut col = CollisionGpu::with_context(
+        &ctx,
+        n,
+        64.0,
+        CELL_RADIUS,
+        0.0,
+        AdhesionParams { strength: 0.0, cross_type: 0.0, range_factor: 1.0 },
+        BondParams { bonds_per_cell: slots as u32, break_factor: BOND_BREAK_FACTOR },
+        32,
+        [1000.0, 1000.0],
+    )
+    .expect("collision init");
+    // Unit spheres 15 u apart (body contact 10 u); the spike's rod runs from
+    // the surface at 5 u to its tip at 12.5 u, 2.5 u into the neighbour.
+    let masses = [1.0_f32, 3.0];
+    for spiker in [0usize, 1] {
+        let other = 1 - spiker;
+        let mut positions = vec![[0.0f32; 3]; n];
+        positions[other] = [15.0, 0.0, 0.0];
+        let mut rods = vec![[0.0f32; 4]; n * SPIKE_SLOTS];
+        rods[spiker * SPIKE_SLOTS + 2] = [1.5, 0.0, 0.0, 0.0];
+        col.upload_spike_rods(&rods);
+        let _ = hash.rebuild(&positions);
+        let res = col.compute(
+            &positions,
+            &vec![[0.0f32; 3]; n],
+            &vec![1.0; n],
+            &vec![1.0; n],
+            &vec![0.0; n],
+            &vec![1.0f32; n * 3],
+            &vec![0u32; n],
+            &vec![-1i32; n * slots],
+            &vec![0.0f32; n * slots],
+            &vec![0.0f32; n * slots],
+            &masses,
+            &vec![0.0f32; n * slots * slots],
+            &hash,
+        );
+        let depth = 2.5;
+        let want_spiker = -depth * masses[other] / (masses[0] + masses[1]);
+        let want_other = depth * masses[spiker] / (masses[0] + masses[1]);
+        let (ds, dn) = (res.position_deltas[spiker], res.position_deltas[other]);
+        assert!((ds[0] - want_spiker).abs() < 1e-3, "spiker {spiker}: delta {ds:?}, want x {want_spiker}");
+        assert!((dn[0] - want_other).abs() < 1e-3, "pierced {other}: delta {dn:?}, want x {want_other}");
+        let p = masses[spiker] * ds[0] + masses[other] * dn[0];
+        assert!(p.abs() < 1e-4, "momentum {p}");
+        assert!(ds[1].abs() + ds[2].abs() + dn[1].abs() + dn[2].abs() < 1e-5);
+    }
+    // A rod that stops short of the neighbour leaves both alone.
+    let positions = vec![[0.0f32; 3], [18.0, 0.0, 0.0]];
+    let _ = hash.rebuild(&positions);
+    let res = col.compute(
+        &positions,
+        &vec![[0.0f32; 3]; n],
+        &vec![1.0; n],
+        &vec![1.0; n],
+        &vec![0.0; n],
+        &vec![1.0f32; n * 3],
+        &vec![0u32; n],
+        &vec![-1i32; n * slots],
+        &vec![0.0f32; n * slots],
+        &vec![0.0f32; n * slots],
+        &masses,
+        &vec![0.0f32; n * slots * slots],
+        &hash,
+    );
+    assert_eq!(res.position_deltas, vec![[0.0f32; 3]; n], "gap of 0.5 u past the tip");
 }
 
 /// Small bonded system driven through the GPU collision pass in the sim's tick
@@ -1908,13 +2156,12 @@ impl BondRig {
         let (p, q) = (self.positions[a], self.positions[b]);
         let d = self.dist(a, b);
         let n = [(q[0] - p[0]) / d, (q[1] - p[1]) / d, (q[2] - p[2]) / d];
-        crate::contact_distance(
-            n,
-            self.headings[a],
-            &self.phenotypes[a],
-            self.headings[b],
-            &self.phenotypes[b],
-        )
+        CELL_RADIUS
+            * crate::ellipsoid_contact(
+                n,
+                &Footprint::new(self.headings[a], 0.0, &self.phenotypes[a]),
+                &Footprint::new(self.headings[b], 0.0, &self.phenotypes[b]),
+            )
     }
 }
 
@@ -2158,11 +2405,136 @@ fn bond_star_of_light_stiff_cells_settles_into_contact() {
     }
 }
 
+/// Worst and mean overlap fraction (1 − dist/contact) over touching pairs.
+fn rig_overlap(rig: &BondRig) -> (f32, f32) {
+    let n = rig.positions.len();
+    let (mut worst, mut sum, mut pairs) = (0.0_f32, 0.0_f32, 0);
+    for a in 0..n {
+        for b in a + 1..n {
+            let frac = 1.0 - rig.dist(a, b) / rig.contact(a, b);
+            if frac > -0.02 {
+                worst = worst.max(frac);
+                sum += frac.max(0.0);
+                pairs += 1;
+            }
+        }
+    }
+    (worst, sum / pairs.max(1) as f32)
+}
+
+/// A flat aggregate whose cells all swim toward its centre, bonded like the
+/// live clumps; returns the (worst, mean) overlap averaged over its last 3 s.
+fn compressed_cluster_overlap(seed: u64) -> Option<(f32, f32)> {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut positions = Vec::new();
+    for q in -3i32..=3 {
+        for r in -3i32..=3 {
+            if (q + r).abs() > 3 {
+                continue;
+            }
+            let x = 15.0 * (q as f32 + 0.5 * r as f32);
+            let y = 15.0 * 0.866 * r as f32;
+            positions.push([x, y, rng.random_range(-1.0..1.0)]);
+        }
+    }
+    let n = positions.len();
+    let dims = [1.3, 1.9, 0.6];
+    let mass = dims[0] * dims[1] * dims[2] * crate::MASS_DENSITY;
+    let mut rig = BondRig::new(positions, &vec![dims; n], vec![mass; n])?;
+    rig.headings = (0..n).map(|_| rng.random_range(-std::f32::consts::PI..std::f32::consts::PI)).collect();
+    let slots = MAX_BONDS_PER_CELL;
+    for a in 0..n {
+        for b in a + 1..n {
+            let used = |c: usize| (0..slots).filter(|&s| rig.partner_idx[c * slots + s] >= 0).count();
+            if rig.dist(a, b) < 17.0 && used(a) < slots && used(b) < slots {
+                rig.bond(a, b, 116.0, 25.0);
+            }
+        }
+    }
+    rig.capture_rest_angles();
+    let (mut worst, mut mean, mut samples) = (0.0, 0.0, 0);
+    for t in 0..240 {
+        let mut c = [0.0f32; 2];
+        for p in &rig.positions {
+            c[0] += p[0] / n as f32;
+            c[1] += p[1] / n as f32;
+        }
+        let accel: Vec<[f32; 3]> = rig
+            .positions
+            .iter()
+            .map(|p| {
+                let d = [c[0] - p[0], c[1] - p[1]];
+                let l = d[0].hypot(d[1]).max(1e-3);
+                [400.0 * d[0] / l, 400.0 * d[1] / l, 0.0]
+            })
+            .collect();
+        rig.tick(&accel);
+        for v in rig.velocities.iter_mut() {
+            v.iter_mut().for_each(|x| *x *= 0.98);
+        }
+        if t >= 60 && t % 10 == 0 {
+            let (w, m) = rig_overlap(&rig);
+            worst += w;
+            mean += m;
+            samples += 1;
+        }
+    }
+    Some((worst / samples as f32, mean / samples as f32))
+}
+
+#[test]
+fn dense_cluster_under_compression_stays_out_of_overlap() {
+    let runs: Vec<(f32, f32)> = (1..=3).filter_map(compressed_cluster_overlap).collect();
+    if runs.is_empty() {
+        return;
+    }
+    let worst = runs.iter().map(|r| r.0).sum::<f32>() / runs.len() as f32;
+    let mean = runs.iter().map(|r| r.1).sum::<f32>() / runs.len() as f32;
+    // Splitting impulses by plain contact count measured worst 0.18 / mean
+    // 0.037 here; the |Σn| load split 0.14 / 0.019.
+    assert!(
+        worst < 0.16 && mean < 0.028,
+        "packed clump sinks into itself: worst {worst:.4} mean {mean:.4} ({runs:?})"
+    );
+}
+
 /// Sprint 50: step GPU vs CPU `Cell::step` parity. Random cells, jeden step
 /// na obou stranách, výsledný state musí matchnout v ε. Tolerance 1e-4
 /// (long arithmetic chain s drag + decay + pitch clamp).
 #[test]
 fn step_gpu_matches_cpu() {
+    step_parity(&[]);
+}
+
+/// ClimateShift shocks must reach the GPU metabolism (they used to exist
+/// only in the dead CPU step path). One global and one localized event.
+#[test]
+fn step_gpu_applies_climate_shocks() {
+    let shock = |center_xy, radius, intensity| crate::ShockEvent {
+        kind: crate::ShockKind::ClimateShift,
+        start_gen: 0,
+        duration_gen: 10,
+        ramp_gens: 0,
+        intensity,
+        center_xy,
+        radius,
+    };
+    let events = [
+        shock(None, None, 0.6),
+        shock(Some([900.0, 0.0]), Some(400.0), 1.0),
+    ];
+    let (global, n_local, _) = crate::climate_shock_gpu_terms(&events, 0);
+    assert!(global > 0.0 && n_local == 1, "global={global} n_local={n_local}");
+    let (start, cool) = step_parity(&[]);
+    let (_, warm) = step_parity(&events);
+    for i in 0..start.len() {
+        let (d_cool, d_warm) = (start[i] - cool[i], start[i] - warm[i]);
+        assert!(d_warm > d_cool + 1e-4, "i={i} drain cool={d_cool} warm={d_warm}");
+    }
+}
+
+/// Returns the (initial, GPU-stepped) energies after asserting CPU parity.
+fn step_parity(climate_events: &[crate::ShockEvent]) -> (Vec<f32>, Vec<f32>) {
     use crate::{
         Cell, AGE_DECAY_PER_SEC, ANGULAR_DRAG, ANGULAR_ENERGY_COST, ATTACK_COST_PER_SEC,
         BODY_COST_FACTOR, DRAG_COEFFICIENT, ENERGY_COST_PER_V_SQ, FIXED_TIMESTEP_HZ, GRAVITY,
@@ -2183,6 +2555,11 @@ fn step_gpu_matches_cpu() {
             c
         })
         .collect();
+    // A long body pitched at the floor: its tilt, not its height, sets the wall.
+    let tilted = &mut cells[0];
+    (tilted.phenotype.body_length, tilted.phenotype.body_width, tilted.phenotype.body_height) = (4.0, 0.8, 0.3);
+    (tilted.pitch, tilted.pitch_velocity) = (crate::PITCH_LIMIT, 0.0);
+    (tilted.position[2], tilted.velocity[2]) = (0.5, 0.0);
 
     let positions: Vec<[f32; 3]> = cells.iter().map(|c| c.position).collect();
     let velocities: Vec<[f32; 3]> = cells.iter().map(|c| c.velocity).collect();
@@ -2219,9 +2596,11 @@ fn step_gpu_matches_cpu() {
         Ok(g) => g,
         Err(e) => {
             eprintln!("skip: no GPU adapter ({e})");
-            return;
+            return (Vec::new(), Vec::new());
         }
     };
+    let (climate_global, climate_local_count, climate_local) =
+        crate::climate_shock_gpu_terms(climate_events, 0);
     let params = StepParamsGpu {
         num_cells: n as u32,
         dt,
@@ -2240,7 +2619,8 @@ fn step_gpu_matches_cpu() {
         spike_cost_per_sec: SPIKE_COST_PER_SEC,
         shell_cost_per_sec: SHELL_COST_PER_SEC,
         attack_cost_per_sec: ATTACK_COST_PER_SEC,
-        pitch_clamp: core::f32::consts::FRAC_PI_6 * 0.5,
+        pitch_clamp: crate::PITCH_LIMIT,
+        cell_radius_const: CELL_RADIUS,
         thermal_top: THERMAL_TOP,
         thermal_bottom: THERMAL_BOTTOM,
         thermal_q10: THERMAL_Q10,
@@ -2252,6 +2632,9 @@ fn step_gpu_matches_cpu() {
         thermal_diurnal_sin: 0.0,
         thermal_seasonal_sin: 0.0,
         thermal_log2_q10: THERMAL_Q10.log2(),
+        climate_global,
+        climate_local_count,
+        climate_local,
         ..StepParamsGpu::default()
     };
     let res = gpu.compute(
@@ -2282,7 +2665,13 @@ fn step_gpu_matches_cpu() {
     // na CPU side aby parity zůstala — ne aby step shader řešil i tohle.
     for c in cells.iter_mut() {
         c.genome.sensor_gains = [0.0; crate::N_SENSOR_CATEGORIES];
-        c.step(dt, world_half, 0, 0, &test_physics);
+        let climate = crate::climate_shock_offset(
+            climate_events,
+            0,
+            [c.position[0], c.position[1]],
+            world_half,
+        );
+        c.step_with_climate(dt, world_half, 0, 0, &test_physics, climate);
     }
 
     for i in 0..n {
@@ -2323,6 +2712,7 @@ fn step_gpu_matches_cpu() {
             res.energies[i]
         );
     }
+    (energies, res.energies)
 }
 
 /// Sprint 49: ověření že single-workgroup tree reduce zvládá N >> 10k.

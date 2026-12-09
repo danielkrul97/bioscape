@@ -64,7 +64,13 @@ pub const MORPH_ACTIVATION_THRESHOLD: f32 = 0.3;
 pub const MORPH_COST_PER_DELTA: f32 = 2.0;
 /// Maintenance cost frontálního spike per sekunda na jednotku spike_length.
 /// 0.3/s × 1.0 spike × 60 = 18/gen — srovnatelné s vision cost.
-pub const SPIKE_COST_PER_SEC: f32 = 0.3;
+/// S231: 0.3 → 0.1 (6/gen per unit) — at 18/gen spines decayed to ~0 within
+/// 20 generations in every run; armour has to be affordable to be selected.
+pub const SPIKE_COST_PER_SEC: f32 = 0.1;
+/// S231: a victim spine aimed at the attacker (same cone as the attack bonus)
+/// blunts the bite: gain and drain × 1/(1 + GAIN × aimed length). 1.0 = one
+/// unit of aimed spine halves it. 0 switches spine defense off.
+pub const SPIKE_DEFENSE_GAIN: f32 = 1.0;
 /// Multiplier na `PREDATION_GAIN_PER_TICK` při frontálním spike hitu.
 /// Bonus = `PREDATION_GAIN × spike_length × SPIKE_PREDATION_BONUS`.
 /// 0.5: spike=1.0 dává +50 % predation gain, ne +100 % — méně dramatické,
@@ -85,18 +91,10 @@ pub const COMPLEXITY_ATTACK_GAIN: f32 = 0.5;
 /// platí ×4, complexity=0.5 ×1.75. Quadratic záměrně — max-complexity je
 /// vzácný, sweet-spot kolem 0.4-0.6.
 pub const COMPLEXITY_COST_GAIN: f32 = 3.0;
-/// Sprint 122: half-angle (rad) per-spike eat grab cone u tipu spike.
-/// 0.3 rad ≈ 17°. Cell může jíst food bod, který spadne do tohoto kuželu
-/// (vrchol = tip spike, osa = spike direction, range ∝ length).
-pub const SPIKE_GRAB_HALF_ANGLE: f32 = 0.3;
-/// Sprint 123: complexity multiplikátor na grab cone half-angle.
-/// `effective_half_angle = SPIKE_GRAB_HALF_ANGLE × (1 + COMPLEXITY_GRAB_GAIN × complexity)`.
-/// 1.0 = complexity=1 dvojnásobí kužel (širší branching = větší reach).
+/// Sprint 123: complexity multiplikátor na spike grab radius.
+/// `grab = SPIKE_GRAB_RADIUS × (1 + COMPLEXITY_GRAB_GAIN × complexity)` —
+/// větvený spike chytá širší okolí.
 pub const COMPLEXITY_GRAB_GAIN: f32 = 1.0;
-/// Sprint 122: násobitel `effective_radius`, kterým se měří range spike
-/// grab cone od cell centra: `tip_distance = effective_radius + spike.length`.
-/// Šířka cone u tipu = `tip_distance × tan(half_angle)`.
-pub const SPIKE_GRAB_REACH_BONUS: f32 = 1.0;
 
 // ─── Axis C: morphogenesis (S213) ────────────────────────────────────────────
 // Positional information for emergent multicellular body-plans. A per-cell

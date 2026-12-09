@@ -9,11 +9,13 @@ use super::*;
 // GPU field diffusion shared by smell and pheromone fields — same compute
 // path, separate `FieldGpu` instances.
 
-/// Sprint 202 — analytical curl-noise–like flow field, divergence-free in
-/// XY. Two superposed counter-rotating gyres + a small high-frequency
-/// modulation so the pattern is not strictly periodic. Z component is left
-/// at zero — the world is thin in z and vertical bulk flow would dominate
-/// the cell's own buoyancy. Returns world-units / sec per voxel.
+/// Sprint 202 — analytical curl flow field in XY: the curl of a stream
+/// function made of two superposed gyre patterns. Wavenumbers snap to whole
+/// periods across the toroidal world so the flow has no seam, and the whole
+/// field is scaled by one factor (RMS speed = `magnitude`) so it stays
+/// divergence-free. Z component is left at zero — the world is thin in z and
+/// vertical bulk flow would dominate the cell's own buoyancy. Returns
+/// world-units / sec per voxel.
 pub fn generate_curl_flow_field(
     resolution: [usize; 3],
     world_half: [f32; 3],
@@ -21,29 +23,35 @@ pub fn generate_curl_flow_field(
     scale: f32,
 ) -> Vec<[f32; 3]> {
     let n = resolution[0] * resolution[1] * resolution[2];
-    let mut out = vec![[0.0_f32; 3]; n];
     let cs_x = 2.0 * world_half[0] / resolution[0] as f32;
     let cs_y = 2.0 * world_half[1] / resolution[1] as f32;
-    let k1 = scale;
-    let k2 = scale * 2.3; // detuned to avoid a clean lattice resonance.
-    for k in 0..resolution[2] {
-        for j in 0..resolution[1] {
-            for i in 0..resolution[0] {
-                let x = -world_half[0] + (i as f32 + 0.5) * cs_x;
-                let y = -world_half[1] + (j as f32 + 0.5) * cs_y;
-                // Stream function ψ = sin(k1·x)·sin(k1·y) + 0.35·sin(k2·y)·cos(k2·x).
-                // Velocity = curl of ψ ẑ = (∂ψ/∂y, -∂ψ/∂x, 0), divergence-free
-                // by construction.
-                let vx = k1 * (k1 * x).sin() * (k1 * y).cos()
-                    + 0.35 * k2 * (k2 * y).cos() * (k2 * x).cos();
-                let vy = -k1 * (k1 * x).cos() * (k1 * y).sin()
-                    + 0.35 * k2 * (k2 * y).sin() * (k2 * x).sin();
-                let inv = ((vx * vx + vy * vy).sqrt() + 1e-6).recip();
-                let nrm = magnitude * inv;
-                let idx = k * resolution[0] * resolution[1] + j * resolution[0] + i;
-                out[idx] = [vx * nrm, vy * nrm, 0.0];
-            }
+    let k = |k: f32| {
+        [
+            crate::periodic_wavenumber(k, world_half[0]),
+            crate::periodic_wavenumber(k, world_half[1]),
+        ]
+    };
+    let [k1x, k1y] = k(scale);
+    let [k2x, k2y] = k(scale * 2.3); // detuned to avoid a clean lattice resonance.
+    let mut layer = Vec::with_capacity(resolution[0] * resolution[1]);
+    for j in 0..resolution[1] {
+        for i in 0..resolution[0] {
+            let x = -world_half[0] + (i as f32 + 0.5) * cs_x;
+            let y = -world_half[1] + (j as f32 + 0.5) * cs_y;
+            // ψ = sin(k1x·x)·sin(k1y·y) + 0.35·sin(k2y·y)·cos(k2x·x);
+            // velocity = (∂ψ/∂y, −∂ψ/∂x, 0).
+            let vx = k1y * (k1x * x).sin() * (k1y * y).cos()
+                + 0.35 * k2y * (k2y * y).cos() * (k2x * x).cos();
+            let vy = -k1x * (k1x * x).cos() * (k1y * y).sin()
+                + 0.35 * k2x * (k2y * y).sin() * (k2x * x).sin();
+            layer.push([vx, vy]);
         }
+    }
+    let mean_sq = layer.iter().map(|[x, y]| x * x + y * y).sum::<f32>() / layer.len() as f32;
+    let gain = magnitude / mean_sq.sqrt().max(1e-12);
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..resolution[2] {
+        out.extend(layer.iter().map(|&[vx, vy]| [vx * gain, vy * gain, 0.0]));
     }
     out
 }

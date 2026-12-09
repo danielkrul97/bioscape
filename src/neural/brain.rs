@@ -1,4 +1,4 @@
-use rand::Rng;
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use wide::f32x8;
 
@@ -95,6 +95,16 @@ impl NeuronModel {
         match v {
             1 => NeuronModel::Izhikevich,
             _ => NeuronModel::Perceptron,
+        }
+    }
+
+    /// Signal carried by one hidden activation, in `[0, 1]`: `|h|` for the
+    /// tanh perceptron, firing rate `(h + 1) / 2` for Izhikevich, whose
+    /// silence encodes as `h = −1` and must not count as activity.
+    pub fn activity(self, h: f32) -> f32 {
+        match self {
+            NeuronModel::Perceptron => h.abs(),
+            NeuronModel::Izhikevich => (h + 1.0) * 0.5,
         }
     }
 }
@@ -474,6 +484,16 @@ pub const IZH_SUBSTEPS: usize = 32;
 pub const IZH_TICK_MS: f32 = 16.0;
 pub const IZH_DT_PER_SUBSTEP_MS: f32 = IZH_TICK_MS / IZH_SUBSTEPS as f32;
 
+/// Spike count per tick that maps to hidden `+1` (125 Hz). Regular-spiking
+/// neurons reach ~1 spike/tick at currents brains actually produce, so
+/// normalising by `IZH_SUBSTEPS` (32) pinned every hidden at ≈ −1.
+pub const IZH_FULL_SCALE_SPIKES: f32 = 2.0;
+
+/// Mirror of `brain_forward_izhikevich.wgsl`.
+pub fn izhikevich_activation(spike_count: u32) -> f32 {
+    2.0 * (spike_count as f32 / IZH_FULL_SCALE_SPIKES).min(1.0) - 1.0
+}
+
 fn default_membrane() -> [f32; BRAIN_HIDDEN] {
     [IZH_V_REST; BRAIN_HIDDEN]
 }
@@ -584,7 +604,7 @@ pub mod serde_arr_hidden {
 }
 
 impl Brain {
-    pub fn random(rng: &mut impl Rng) -> Self {
+    pub fn random(rng: &mut impl RngExt) -> Self {
         Self::random_with_hidden(rng, BRAIN_HIDDEN_DEFAULT as u32)
     }
 
@@ -593,7 +613,7 @@ impl Brain {
     /// happen only inside the active region: the same seed with
     /// `hidden_n = BRAIN_HIDDEN_DEFAULT` reproduces the pre-storage-bump
     /// sequence byte-identical.
-    pub fn random_with_hidden(rng: &mut impl Rng, hidden_n: u32) -> Self {
+    pub fn random_with_hidden(rng: &mut impl RngExt, hidden_n: u32) -> Self {
         debug_assert!(
             (hidden_n as usize) >= BRAIN_HIDDEN_MIN && (hidden_n as usize) <= BRAIN_HIDDEN,
             "hidden_n {} out of [{}, {}]",
@@ -648,9 +668,9 @@ impl Brain {
     /// becomes the injection current `I` for the diff equations, integrated
     /// over `IZH_SUBSTEPS` sub-steps per tick. Membrane / recovery state
     /// persists across ticks (mutates `self.membrane` / `self.recovery`).
-    /// Hidden activation = `2 × (spike_count / IZH_SUBSTEPS) − 1` so the
-    /// downstream `w2` motor layer sees roughly the same `[-1, +1]` range
-    /// as the perceptron path.
+    /// Hidden activation = `2 × min(spike_count / IZH_FULL_SCALE_SPIKES, 1) − 1`
+    /// so the downstream `w2` motor layer sees roughly the same `[-1, +1]`
+    /// range as the perceptron path.
     /// Sprint 153: also threshold-encodes inputs into `last_pre_spike_ticks`
     /// and records every post-neuron spike into `last_post_spike_ticks` so
     /// the future STDP rule (S155) has the timing information it needs.
@@ -722,10 +742,9 @@ impl Brain {
         }
 
         // Map spike count to hidden activation in [-1, +1].
-        let scale = 2.0 / IZH_SUBSTEPS as f32;
         let mut hidden = [0.0_f32; BRAIN_HIDDEN];
         for i in 0..h_n {
-            hidden[i] = (spike_counts[i] as f32) * scale - 1.0;
+            hidden[i] = izhikevich_activation(spike_counts[i]);
         }
 
         // L2 matvec + LayerNorm + tanh — identical shape to perceptron
@@ -1138,7 +1157,7 @@ impl Brain {
         }
     }
 
-    pub fn mutate(&self, rng: &mut impl Rng, sigma: f32) -> Self {
+    pub fn mutate(&self, rng: &mut impl RngExt, sigma: f32) -> Self {
         let mut out = *self;
         let h_n = self.hidden_n as usize;
         let active_inputs = BRAIN_INPUTS_SENSORY + h_n;
@@ -1170,7 +1189,7 @@ impl Brain {
     ///
     /// `active_inputs = BRAIN_INPUTS_SENSORY + (hidden_n + 1)` includes the
     /// new neuron's own recurrent slot — it can connect to its own memory.
-    pub fn add_neuron(&mut self, rng: &mut impl Rng, sigma: f32) -> bool {
+    pub fn add_neuron(&mut self, rng: &mut impl RngExt, sigma: f32) -> bool {
         let new_idx = self.hidden_n as usize;
         if new_idx >= BRAIN_HIDDEN {
             return false;
@@ -1198,7 +1217,7 @@ impl Brain {
     /// signal at h_target equals `original_w · tanh(input)`, vs. the
     /// pre-split `original_w · input`. For small inputs `tanh(x) ≈ x`, so
     /// behaviour drifts only mildly; selection re-tunes from there.
-    pub fn split_link(&mut self, rng: &mut impl Rng, threshold: f32) -> bool {
+    pub fn split_link(&mut self, rng: &mut impl RngExt, threshold: f32) -> bool {
         let new_idx = self.hidden_n as usize;
         if new_idx >= BRAIN_HIDDEN {
             return false;
@@ -1239,7 +1258,7 @@ impl Brain {
     ///
     /// Note: recurrent slot indices shift after the swap, which is a slight
     /// semantic disruption — selection is expected to compensate.
-    pub fn remove_neuron(&mut self, rng: &mut impl Rng) -> bool {
+    pub fn remove_neuron(&mut self, rng: &mut impl RngExt) -> bool {
         let h_n = self.hidden_n as usize;
         if h_n <= BRAIN_HIDDEN_MIN {
             return false;
@@ -1280,7 +1299,7 @@ impl Brain {
     /// inherits `min(a.hidden_n, b.hidden_n)`; the smaller-`hidden_n` parent
     /// is the base (its dead-zone weights are already zero), with per-row
     /// crossover over the shared range.
-    pub fn crossover(a: &Brain, b: &Brain, rng: &mut impl Rng) -> Brain {
+    pub fn crossover(a: &Brain, b: &Brain, rng: &mut impl RngExt) -> Brain {
         let h_n = a.hidden_n.min(b.hidden_n) as usize;
         let (base, other) = if a.hidden_n <= b.hidden_n {
             (a, b)

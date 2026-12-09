@@ -18,14 +18,15 @@ pub const MAX_POPULATION: usize = 1500;
 
 pub const CELL_RADIUS: f32 = 5.0;
 pub const EAT_RADIUS: f32 = 8.0;
+/// A spike grabs food within this distance of its rod (× the complexity grab
+/// factor): the margin the eat zone gives a unit-thick body beyond its surface.
+pub const SPIKE_GRAB_RADIUS: f32 = EAT_RADIUS - CELL_RADIUS;
 pub const MATING_RADIUS: f32 = 200.0;
 
 pub const DRAG_COEFFICIENT: f32 = 0.005;
 /// Sprint 188: hard cap on per-cell velocity magnitude expressed as a
-/// multiple of `genome.max_speed`. Bond spring forces are applied as
-/// per-tick impulses without a `dt` scale (see `shaders/collision.wgsl`
-/// + `world.rs::resolve_collisions` Phase 2), so an overstretched bond
-/// briefly drives `|v|` well past what drag can balance — observed at
+/// multiple of `genome.max_speed`. Introduced when bond impulses still lacked
+/// `dt` (fixed in S192): an overstretched bond briefly drove `|v|` to
 /// 3.6× `max_speed` in a real run. 1.5× preserves headroom for short
 /// transients (bond release, predation impulse) while keeping run-away
 /// out of the system. Applied AFTER all velocity-mutating phases so
@@ -33,6 +34,9 @@ pub const DRAG_COEFFICIENT: f32 = 0.005;
 /// all bounded by the same envelope.
 pub const VELOCITY_CAP_FACTOR: f32 = 1.5;
 pub const ANGULAR_DRAG: f32 = 1.0;
+/// Pitch stays within ±15° — tight enough that random brain noise only
+/// drifts z slightly, while still allowing deliberate dives.
+pub const PITCH_LIMIT: f32 = core::f32::consts::FRAC_PI_6 * 0.5;
 pub const ENERGY_COST_PER_V_SQ: f32 = 0.0008;
 pub const ANGULAR_ENERGY_COST: f32 = 0.05;
 pub const VISION_COST_PER_RADIUS: f32 = 0.02;
@@ -49,17 +53,34 @@ pub const BODY_COST_FACTOR: f32 = 1.2;
 /// parity (`step_gpu_matches_cpu`).
 pub const BODY_COST_EXPONENT: f32 = 0.75;
 
-pub const FOOD_VALUE: f32 = 20.0;
 pub const FOOD_SPAWN_RATE: usize = 5;
 /// 2026-10 perf: plant food spawns in bursts every `FOOD_SPAWN_PERIOD_TICKS`
 /// ticks with a budget of `FOOD_SPAWN_RATE × FOOD_SPAWN_PERIOD_TICKS`. The mean
 /// influx is unchanged; the GPU rejection-sampling dispatch + readback (~2 ms,
 /// ≈ 9 % of a 1500-cell tick) runs once per period instead of every tick.
 pub const FOOD_SPAWN_PERIOD_TICKS: u64 = 4;
+/// Highest `World::food_factor_mult` the influx follows; sizes the GPU
+/// food-spawn buffers, because the multiplier can change mid-run.
+pub const FOOD_FACTOR_MULT_MAX: f32 = 100.0;
 /// Plant food density. Pre-Hunter: 2600 (rich). Post-Hunter rebalance: 6500
 /// (40 % of pre baseline) — scarcer plants činí intra-cell predaci výnosnou
 /// strategií, jinak by herbivore + outrun zůstal dominantní attractor.
 pub const WORLD_UNITS_PER_FOOD: f32 = 6500.0;
+
+/// Depletable plant-food resource field (`crate::ResourceField`). Off by
+/// default: until a validation sweep passes, the baseline must stay
+/// byte-identical — the disabled path draws no extra spawn RNG.
+pub const REGROWTH_ENABLED_DEFAULT: bool = false;
+/// XY grid spacing of the resource field. About the extent a bonded cluster
+/// sweeps while spinning in place, so a stationary harvester drains its own cell.
+pub const REGROWTH_CELL_SIZE: f32 = 20.0;
+/// Resource removed from the eaten food's grid cell per plant food eaten.
+pub const REGROWTH_DEPLETION_PER_FOOD: f32 = 0.05;
+/// Logistic regrowth rate: time constant 1/rate = 20 s = 2 generations
+/// (600 ticks × 1/60 s = 10 s per generation). Slow enough that a harvester
+/// sitting on one spot outpaces regrowth and must move on, fast enough that
+/// grazed ground recovers within a generation or two instead of scarring.
+pub const REGROWTH_RATE_PER_SEC: f32 = 0.05;
 
 /// Sprint 193: food scarcity ramp. Multiplier applied to `food_target`
 /// alongside the seasonal cycle and FoodCrash shock. Starts at 1.0 in
@@ -99,7 +120,8 @@ pub const COLLISION_RESTITUTION: f32 = 0.0;
 /// Sprint 38: terminal sink rate pro food (food nemá velocity field, pohybuje
 /// se konstantní rychlostí dolů). Pomalejší než cells (které mohou plavat),
 /// takže food drift k dnu = postupný „benthic deposit". 8 units/sec ~ 4 sec
-/// průchod celé z-vrstvy (z=2).
+/// průchod celé z-vrstvy (z=2). Default of `World::food_sink_rate`; 0 keeps
+/// food floating where it spawned.
 pub const FOOD_SINK_RATE: f32 = 8.0;
 
 /// Sprint 202 — inertial mass. `mass = body_l × body_w × body_h × DENSITY`.
@@ -148,11 +170,6 @@ pub const SA_V_UPTAKE_MAX: f32 = 1.0;
 pub const ENERGY_STORAGE_DENSITY: f32 = 30.0;
 pub const ENERGY_STORAGE_FLOOR: f32 = 600.0;
 
-/// Ceiling on `dt / mass` for the bond-bending impulse, the regime its
-/// stiffness was tuned in. The bond spring/damper must not use it: at typical
-/// masses (~0.26) it made bonds ~8× softer than their genome stiffness.
-pub const DT_OVER_M_BEND_MAX: f32 = 0.008;
-
 /// Ceiling on `k·dt²·w` per bond (`w = n_i/m_i + n_j/m_j`, n = bond count).
 /// At 1.0 a cell's bonds can together close at most the whole stretch in one
 /// tick, so the explicit spring never overshoots; stiffer genomes are capped.
@@ -160,7 +177,7 @@ pub const BOND_SPRING_STABILITY_LIMIT: f32 = 1.0;
 
 /// Sprint 202 — bulk-flow advection of diffusion fields (smell, pheromone,
 /// vibration, thermal perturbation). Curl-noise vector field generated at
-/// world init, advects field values upwind each diffuse step. Peak speed in
+/// world init, advects field values upwind each diffuse step. RMS speed in
 /// world units / sec — kept much smaller than typical cell `max_speed` (~100)
 /// so flow biases scent trails without dragging cells.
 pub const FLOW_MAGNITUDE: f32 = 8.0;
@@ -180,13 +197,28 @@ pub const BOND_BENDING_STIFFNESS: f32 = 0.4;
 /// unit-mass system; below that = underdamped (visible cluster wobble).
 pub const BOND_BENDING_DAMPING: f32 = 0.6;
 
-/// Sprint 202 — thermal advection perturbation. Magnitude (sim-units, same as
-/// `THERMAL_*`) of warm-patch sources injected into a 3D perturbation field
+/// Heading coupling along bonds (rad/s per unit of sin(Δθ)), see
+/// `World::apply_bond_alignment`. Off by default: bonded clusters with
+/// uncoupled headings end up spinning in place ("mills"); this is the
+/// Sprint 224 lever that lets them agree on a direction instead.
+pub const BOND_ALIGN_GAIN: f32 = 0.0;
+/// Upper clamp of the heritable `Genome::align_gain`.
+pub const MAX_BOND_ALIGN_GAIN: f32 = 10.0;
+/// Gaussian drift sigma of `Genome::align_gain` per birth. Zero freezes the
+/// gene at the founders' value and skips the RNG draw, so the default run
+/// stays byte-identical with the pre-gene baseline.
+pub const SIGMA_ALIGN_GAIN: f32 = 0.0;
+
+/// Sprint 202 — thermal advection perturbation. Peak temperature (sim-units,
+/// same as `THERMAL_*`) of warm-patch sources injected into a 3D perturbation field
 /// that diffuses + advects with the same `FLOW` vector field as the smell /
 /// pheromone channels. `step.wgsl` samples the perturbation at cell position
 /// and adds it to the analytic `temperature_at_z` base so warm currents can
 /// reach down into cold strata and vice versa.
 pub const THERMAL_PERTURBATION_AMP: f32 = 3.0;
+/// Gaussian radius (world units) of one thermal patch; its centre voxel
+/// carries `THERMAL_PERTURBATION_AMP`.
+pub const THERMAL_PATCH_SIGMA: f32 = 45.0;
 /// Number of warm patch sources injected per generation cycle. Sparse — the
 /// field's advection is what carries them across the world, density doesn't
 /// need to be high.

@@ -3,19 +3,11 @@ use bevy::prelude::*;
 use super::components::{CellEntity, Pooled};
 use super::resources::{Clock, SimWorld};
 
-/// Renderer-side toggle for the vibration overlay. Default **on** — vibration
-/// is a primary feature of the simulation, so the overlay greets the user
-/// at startup. `V` flips it off (e.g. to declutter the view during cluster
-/// observation). Stored as a `Resource` so the keypress system can write
-/// and the gizmo system can read in the same tick.
-#[derive(Resource, Debug, Clone, Copy)]
+/// Renderer-side toggle for the vibration overlay. Default off so the view
+/// stays uncluttered; `V` flips it on. Stored as a `Resource` so the
+/// keypress system can write and the gizmo system can read in the same tick.
+#[derive(Resource, Debug, Clone, Copy, Default)]
 pub(super) struct ShowVibration(pub(super) bool);
-
-impl Default for ShowVibration {
-    fn default() -> Self {
-        Self(true)
-    }
-}
 
 /// Per-cell ring whose radius and brightness encode the local vibration
 /// field amplitude. Off by default; toggle with `V`. The ring lives in

@@ -1,6 +1,15 @@
 {
-  "seed": 266669,
+  "seed": 359793,
   "initial_izhikevich_frac": 0,
   "maze": null,
-  "max_population": 1000
+  "max_population": 3500,
+  "elite_reinject_fraction": 0.0,
+  "regrowth": true,
+  "regrowth_depletion": 0.5,
+  "regrowth_rate": 0.05,
+  "bond_align": 3.0,
+  "birth_needs_space": true,
+  "lifespan_median_gens": 6.0,
+  "food_factor_mult": 0.6,
+  "lesion_fraction": 0.05
 }

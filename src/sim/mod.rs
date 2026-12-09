@@ -9,6 +9,8 @@
 //! in the respective binary crates.
 
 pub mod price;
+pub mod stats;
+pub mod summary;
 pub mod world;
 
 pub use world::*;

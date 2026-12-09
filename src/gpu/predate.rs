@@ -25,9 +25,10 @@ pub struct PredateParamsGpu {
     /// can sum past `1.0`, so the shader needs an explicit clamp.
     pub defense_floor: f32,
     pub herd_radius_sq: f32,
-    /// Sprint 187: was `attack_threshold` global; now per-cell via
-    /// `attack_gates_buf` — slot kept as pad for back-compat layout.
-    pub _pad_attack_threshold: f32,
+    /// S231: `SPIKE_DEFENSE_GAIN` — a victim spine aimed at the attacker
+    /// scales gain and drain by `1 / (1 + gain × aimed length)`; 0 disables.
+    /// (Reuses the slot the pre-S187 global `attack_threshold` held.)
+    pub spike_defense: f32,
     pub predation_gain: f32,
     pub predation_drain: f32,
     pub spike_dot_threshold: f32,
@@ -50,9 +51,11 @@ pub struct PredateParamsGpu {
     /// Both are set by the dispatch methods, not the caller.
     pub attack_stride: u32,
     pub attack_offset: u32,
-    /// Keeps the uniform block a multiple of 16 B (80 B).
-    pub _pad_tail0: u32,
-    pub _pad_tail1: u32,
+    /// Size-gate operands (`SIZE_GATE_MODE`): 0 attacker tissue vs victim
+    /// cell, 1 cell vs cell, 2 tissue vs tissue.
+    pub size_gate_mode: u32,
+    /// Damage each bite loses to the victim's shell, per unit thickness.
+    pub shell_absorb: f32,
 }
 
 // Uniform blocks are laid out in 16 B units; the WGSL `PredateParams` mirror
@@ -114,7 +117,7 @@ pub struct PredateGpu {
     capacity: usize,
     params_buf: wgpu::Buffer,
     pos_buf: wgpu::Buffer,
-    eff_radii_buf: wgpu::Buffer,
+    bodies_buf: wgpu::Buffer,
     headings_buf: wgpu::Buffer,
     /// Per-cell `SPIKE_SLOTS × vec4<f32>` (length, azim, elev, complexity).
     spikes_packed_buf: wgpu::Buffer,
@@ -157,7 +160,7 @@ pub struct PredateGpu {
     pos_packed: Vec<f32>,
     /// Genome / phenotype arrays rebuilt every tick but mostly unchanged;
     /// only changed rows are uploaded.
-    eff_radii_m: RowMirror,
+    bodies_m: RowMirror,
     spikes_packed_m: RowMirror,
     spike_counts_m: RowMirror,
     attack_gates_m: RowMirror,
@@ -167,6 +170,12 @@ pub struct PredateGpu {
     /// read back by `await_result`.
     pending_cells: Option<usize>,
     bg: BindGroupCache,
+}
+
+/// Shell-less isotropic bodies of the given eff radii (the sphere bite test).
+#[cfg(test)]
+pub(crate) fn sphere_bodies(eff_radii: &[f32]) -> Vec<[f32; 4]> {
+    eff_radii.iter().map(|&r| [r, r, r, 0.0]).collect()
 }
 
 impl PredateGpu {
@@ -187,7 +196,13 @@ impl PredateGpu {
         assert!(capacity > 0);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("predate"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../../shaders/predate.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("../../shaders/ellipsoid.wgsl"),
+                    include_str!("../../shaders/predate.wgsl")
+                )
+                .into(),
+            ),
         });
         // 23 bindings: 1 uniform + 22 storage (= the device limit; the 2026-10
         // flank pass therefore reuses `energy_gain` / `attacker_gain_sum` as
@@ -284,7 +299,7 @@ impl PredateGpu {
             | wgpu::BufferUsages::COPY_SRC;
         let read = wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST;
         let pos_buf = mk("predate-pos", n * 3 * f, stor_dst);
-        let eff_radii_buf = mk("predate-eff", n * f, stor_dst);
+        let bodies_buf = mk("predate-bodies", n * 4 * f, stor_dst);
         let headings_buf = mk("predate-heading", n * f, stor_dst);
         // SPIKE_SLOTS × vec4<f32> = 5 × 16 B = 80 B per cell.
         let spike_slots = SPIKE_SLOTS as u64;
@@ -334,7 +349,7 @@ impl PredateGpu {
             capacity,
             params_buf,
             pos_buf,
-            eff_radii_buf,
+            bodies_buf,
             headings_buf,
             spikes_packed_buf,
             attack_buf,
@@ -360,7 +375,7 @@ impl PredateGpu {
             victim_attacker_count_rb,
             victim_attackers_rb,
             pos_packed: Vec::new(),
-            eff_radii_m: RowMirror::new(),
+            bodies_m: RowMirror::new(),
             spikes_packed_m: RowMirror::new(),
             spike_counts_m: RowMirror::new(),
             attack_gates_m: RowMirror::new(),
@@ -371,7 +386,9 @@ impl PredateGpu {
         })
     }
 
-    /// Multi-spike attack pass. `spikes_packed[i*SPIKE_SLOTS + slot]` is
+    /// Multi-spike attack pass. `bodies[i]` is `[length, width, height,
+    /// shell_thickness]` (bite range = oriented body contact).
+    /// `spikes_packed[i*SPIKE_SLOTS + slot]` is
     /// `[length, azimuth_offset, elevation_offset, complexity]`;
     /// `spike_counts[i]` marks how many slots are active (the rest stay
     /// zero-initialized); `pitches[i]` provides the 3D forward direction.
@@ -383,7 +400,7 @@ impl PredateGpu {
     pub fn compute(
         &mut self,
         positions: &[[f32; 3]],
-        eff_radii: &[f32],
+        bodies: &[[f32; 4]],
         headings: &[f32],
         pitches: &[f32],
         spikes_packed: &[[f32; 4]],
@@ -406,7 +423,7 @@ impl PredateGpu {
         params.attack_offset = 0;
         if !self.prepare(
             n,
-            eff_radii,
+            bodies,
             spikes_packed,
             spike_counts,
             attack_gates,
@@ -454,7 +471,7 @@ impl PredateGpu {
         encoder: &mut wgpu::CommandEncoder,
         cells_gpu: &CellsGpu,
         n: usize,
-        eff_radii: &[f32],
+        bodies: &[[f32; 4]],
         spikes_packed: &[[f32; 4]],
         spike_counts: &[u32],
         attack_gates: &[f32],
@@ -470,7 +487,7 @@ impl PredateGpu {
         params.attack_offset = ATTACK_OUTPUT as u32;
         if !self.prepare(
             n,
-            eff_radii,
+            bodies,
             spikes_packed,
             spike_counts,
             attack_gates,
@@ -501,7 +518,7 @@ impl PredateGpu {
     fn prepare(
         &mut self,
         n: usize,
-        eff_radii: &[f32],
+        bodies: &[[f32; 4]],
         spikes_packed: &[[f32; 4]],
         spike_counts: &[u32],
         attack_gates: &[f32],
@@ -511,7 +528,7 @@ impl PredateGpu {
         params: PredateParamsGpu,
     ) -> bool {
         assert!(n <= self.capacity, "predate capacity overflow");
-        assert_eq!(eff_radii.len(), n);
+        assert_eq!(bodies.len(), n);
         assert_eq!(spike_counts.len(), n);
         assert_eq!(spikes_packed.len(), n * SPIKE_SLOTS);
         assert_eq!(attack_gates.len(), n);
@@ -527,8 +544,8 @@ impl PredateGpu {
 
         self.queue
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
-        self.eff_radii_m
-            .upload(&self.queue, &self.eff_radii_buf, eff_radii, 1);
+        self.bodies_m
+            .upload(&self.queue, &self.bodies_buf, bodies, 1);
         self.spikes_packed_m.upload(
             &self.queue,
             &self.spikes_packed_buf,
@@ -574,7 +591,7 @@ impl PredateGpu {
             &[
                 &self.params_buf,
                 &self.pos_buf,
-                &self.eff_radii_buf,
+                &self.bodies_buf,
                 &self.headings_buf,
                 &self.spikes_packed_buf,
                 attack_buf,

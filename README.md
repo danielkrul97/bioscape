@@ -124,7 +124,7 @@ Spikes are present but modest (`spike_total_length_avg` 0.4–0.9). Long-run dyn
 
 Measured at sprint 86, before 120+ sprints and before the audit. Remeasure before you cite.
 
-Measured empirically — three 300-generation headless runs (seeds 0, 1, 42) plus a 5-minute renderer screencast (`screenshots/screencast.mp4`), **at the sprint-86 code state**. Subsequent sprints (87+: thermal sensor + per-cell optimum gene, Hunter brain + evolution, multi-trophic food, gradient hunter exposure, cluster-shared brain pooling, NEAT-style brain growth) changed selection pressure substantially — these findings would need remeasurement against the current code. What selection actually produces, none of it directly coded. Each entry includes a biological analogy.
+Measured empirically — three 300-generation headless runs (seeds 0, 1, 42) plus a 5-minute renderer screencast, **at the sprint-86 code state**. Subsequent sprints (87+: thermal sensor + per-cell optimum gene, Hunter brain + evolution, multi-trophic food, gradient hunter exposure, cluster-shared brain pooling, NEAT-style brain growth) changed selection pressure substantially — these findings would need remeasurement against the current code. What selection actually produces, none of it directly coded. Each entry includes a biological analogy.
 
 **Highly reproducible across seeds (CV < 5 %):**
 

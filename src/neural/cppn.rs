@@ -1,4 +1,4 @@
-use rand::Rng;
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use wide::f32x8;
 
@@ -72,7 +72,7 @@ impl ActivationFn {
         }
     }
 
-    pub fn random(rng: &mut impl Rng) -> Self {
+    pub fn random(rng: &mut impl RngExt) -> Self {
         match rng.random_range(0..7) {
             0 => ActivationFn::Linear,
             1 => ActivationFn::Sigmoid,
@@ -561,7 +561,7 @@ impl Cppn {
     /// CPPN_OUTPUTS output nodes (Tanh, layer 2) + 1 hidden (random fn,
     /// layer 1). Initial links: každý input → hidden + hidden → output
     /// s random gaussian weight.
-    pub fn random(rng: &mut impl Rng) -> Self {
+    pub fn random(rng: &mut impl RngExt) -> Self {
         let mut cppn = Cppn {
             nodes: [None; CPPN_MAX_NODES],
             links: [None; CPPN_MAX_LINKS],
@@ -727,7 +727,7 @@ impl Cppn {
     }
 
     /// Mutate weight of random enabled link gaussian-style.
-    pub fn mutate_weight(&mut self, rng: &mut impl Rng, sigma: f32) {
+    pub fn mutate_weight(&mut self, rng: &mut impl RngExt, sigma: f32) {
         let active: Vec<usize> = (0..self.num_links as usize)
             .filter(|&i| self.links[i].as_ref().map_or(false, |l| l.enabled))
             .collect();
@@ -741,7 +741,7 @@ impl Cppn {
     }
 
     /// Add_node: split random enabled link, insert nový hidden node.
-    pub fn mutate_add_node(&mut self, rng: &mut impl Rng) {
+    pub fn mutate_add_node(&mut self, rng: &mut impl RngExt) {
         if (self.num_nodes as usize) >= CPPN_MAX_NODES
             || (self.num_links as usize) + 2 > CPPN_MAX_LINKS
         {
@@ -811,7 +811,7 @@ impl Cppn {
     }
 
     /// Add_link: pick random pair (from, to) with from.layer < to.layer.
-    pub fn mutate_add_link(&mut self, rng: &mut impl Rng, sigma: f32) {
+    pub fn mutate_add_link(&mut self, rng: &mut impl RngExt, sigma: f32) {
         if (self.num_links as usize) >= CPPN_MAX_LINKS {
             return;
         }
@@ -856,7 +856,7 @@ impl Cppn {
     }
 
     /// Toggle enable/disable bit of random link.
-    pub fn mutate_toggle_link(&mut self, rng: &mut impl Rng) {
+    pub fn mutate_toggle_link(&mut self, rng: &mut impl RngExt) {
         if self.num_links == 0 {
             return;
         }
@@ -869,7 +869,7 @@ impl Cppn {
     /// Mutate activation function of a random hidden node. Selected by id:
     /// `mutate_add_node` shifts layer indices, so the layer is not a stable
     /// way to tell hidden nodes from outputs.
-    pub fn mutate_activation(&mut self, rng: &mut impl Rng) {
+    pub fn mutate_activation(&mut self, rng: &mut impl RngExt) {
         let hidden: Vec<usize> = (0..self.num_nodes as usize)
             .filter(|&i| {
                 self.nodes[i]
@@ -886,7 +886,7 @@ impl Cppn {
         }
     }
 
-    pub fn mutate(&self, rng: &mut impl Rng, cfg: &CppnMutationConfig) -> Self {
+    pub fn mutate(&self, rng: &mut impl RngExt, cfg: &CppnMutationConfig) -> Self {
         let mut out = *self;
         if rng.random::<f32>() < cfg.weight_rate {
             out.mutate_weight(rng, cfg.sigma_weight);
@@ -1078,7 +1078,7 @@ impl Cppn {
     /// duplicate `(from, to)` pairs, cycles, links out of outputs and
     /// inconsistent layers. The merged link set is repaired into a DAG and
     /// the layers are re-derived before the child is returned.
-    pub fn crossover(a: &Cppn, b: &Cppn, rng: &mut impl Rng) -> Cppn {
+    pub fn crossover(a: &Cppn, b: &Cppn, rng: &mut impl RngExt) -> Cppn {
         Self::crossover_with_homology(a, b, rng).0
     }
 
@@ -1087,7 +1087,7 @@ impl Cppn {
     pub fn crossover_with_homology(
         a: &Cppn,
         b: &Cppn,
-        rng: &mut impl Rng,
+        rng: &mut impl RngExt,
     ) -> (Cppn, CrossoverHomology) {
         let mut nodes_map: rustc_hash::FxHashMap<u32, CppnNode> = rustc_hash::FxHashMap::default();
         for n in a.iter_nodes() {

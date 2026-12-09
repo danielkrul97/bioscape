@@ -32,6 +32,11 @@ pub use chemistry::*;
 pub mod world_map;
 pub use world_map::*;
 
+pub mod resource;
+pub use resource::*;
+pub mod birth_space;
+pub use birth_space::*;
+
 pub mod obstacles;
 pub use obstacles::*;
 
@@ -53,6 +58,8 @@ pub use sensors::*;
 pub mod sim;
 
 pub mod json_export;
+
+pub mod mcp;
 
 pub mod xoshiro;
 pub use xoshiro::*;
@@ -79,16 +86,24 @@ impl Spike {
     };
 }
 
-// Sprint 41: shell jako passive damage absorber. `shell_thickness` gen
-// modifikuje `damage_accum` před zápisem do brain inputu — `apply_shell_absorb`
-// odečte `shell × ABSORB_PER_TICK × dt`, floor 0. Maintenance cost lineární
-// (defensive armor je drahá). Otevírá defensive niku — silně shellovaná
-// buňka neunikne predátorovi, ale unese hazard + occasional spike hits.
+// Sprint 41: shell as passive armor against bites (`predate.wgsl`): each bite
+// lands as `max(drain − shell × SHELL_ABSORB_PER_TICK, 0)` before partner
+// defense and spine guard scale it, and the attacker's gain shrinks by the
+// same factor. Linear upkeep (`SHELL_COST_PER_SEC`).
 pub const MIN_SHELL_THICKNESS: f32 = 0.0;
 pub const MAX_SHELL_THICKNESS: f32 = 1.5;
-/// Per-second absorb capacity. Single `PREDATION_DRAIN_PER_TICK` = 3.0; shell=1.5
-/// plně absorbuje (3.0 ≤ 1.5 × 2.0), shell=1.0 absorbuje 2/3 hit, shell=0.5 půlí.
+/// Bite damage absorbed per unit shell thickness. Against the base bite
+/// (`PREDATION_DRAIN_PER_TICK` 4.2) shell 1.5 stops 3.0, shell 0.5 stops 1.0.
 pub const SHELL_ABSORB_PER_TICK: f32 = 2.0;
+// The thickest shell must let part of a bite through, or armored cells stop dying.
+const _: () = assert!(MAX_SHELL_THICKNESS * SHELL_ABSORB_PER_TICK < PREDATION_DRAIN_PER_TICK);
+// The sensor and step shaders address every field grid with the smell grid's shape.
+const _: () = assert!(
+    PHEROMONE_GRID_RES == SMELL_GRID_RES
+        && VIBRATION_GRID_RES == SMELL_GRID_RES
+        && PHEROMONE_GRID_RES_Z == SMELL_GRID_RES_Z
+        && VIBRATION_GRID_RES_Z == SMELL_GRID_RES_Z
+);
 /// Maintenance cost ∝ shell. Vyšší než spike (0.3) protože shell pokrývá celý
 /// povrch, ne point structure.
 pub const SHELL_COST_PER_SEC: f32 = 0.4;
@@ -130,10 +145,8 @@ pub const ADHESION_MUTATION_RATE: f32 = 0.05;
 /// vision_radius. Zkrátit by zúžilo aglomeraci na overlap-only; rozšířit by
 /// vytvářelo dálkový shoaling efekt přes Steinbergův framework.
 pub const ADHESION_RANGE_FACTOR: f32 = 3.0;
-/// Peak attractive acceleration (pre-mass), aplikuje se jako Δv per tick.
-/// Same-type pair → cells se sbližují. Linearly škáluje (1 - d/R). Tuned tak,
-/// aby per-tick magnitude ~= drag×v_typ při d=0.5R, takže adhesion balancuje
-/// Brownian noise + drift, ne aby cells "schluckly" do single point.
+/// Peak attractive acceleration (u/s², pre-mass), applied as Δv = a·dt.
+/// Same-type pair → cells se sbližují. Linearly škáluje (1 - d/R).
 pub const ADHESION_STRENGTH: f32 = 8.0;
 /// Cross-type interaction. Steinbergův klasik: hetero-pair je *méně* atraktivní
 /// (negative = mírně repulsivní), což emergentně oddělí typy do clusterů
@@ -227,20 +240,13 @@ pub const BOND_MAINTENANCE_PER_SEC: f32 = 0.015;
 /// rozpustit. Per-child gated genem `Genome::bond_inherit_pref` (selekce ladí
 /// míru); tahle konstanta je master switch. False = nikdy nedědit.
 pub const DIVISION_INHERITS_BOND: bool = true;
-/// Sprint 78: gen-0 default for the per-genome `altruism_share_frac` trait.
-/// When a bonded cell eats food, it distributes a pool `value × altruism ×
-/// state` split evenly across its bonded partners (see `bonded_food_share`).
-/// Sprint 193: the share is conservative + sub-linear — per-partner amount is
-/// `1/n`, so total energy injected per food no longer scales with cluster
-/// size. Pre-S193 every partner received the full pool times a super-linear
-/// `cluster_mult`, which made large clusters a runaway free-energy attractor.
-pub const BOND_FOOD_SHARE_FRAC: f32 = 2.5;
-/// Sprint 187: per-genome `altruism_share_frac` range. Wide span lets the
-/// initial population draw selfish (0..0.5) and altruist (2..3) phenotypes
-/// from gen 0 — kin selection / cheater dynamics emerge from selection
-/// rather than uniform forced cooperation.
+/// Default `altruism_share_frac`: the fraction of a bonded eater's harvest it
+/// gives to its partners (see `bonded_food_share`).
+pub const BOND_FOOD_SHARE_FRAC: f32 = 0.5;
+/// A donor can give away at most its whole harvest; above 1 the share minted
+/// energy (donor never paid), which drove the carpet attractor.
 pub const MIN_ALTRUISM_SHARE_FRAC: f32 = 0.0;
-pub const MAX_ALTRUISM_SHARE_FRAC: f32 = 5.0;
+pub const MAX_ALTRUISM_SHARE_FRAC: f32 = 1.0;
 /// Negative frequency-dependent selection na reprodukci. Sprint 143:
 /// kvadratická penalty místo lineární — `threshold = REPRODUCE_THRESHOLD ×
 /// (1 + α × lineage_freq²)`. Quadratic exponent zaměřuje penalty na

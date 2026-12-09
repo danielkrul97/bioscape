@@ -11,15 +11,13 @@ pub(crate) mod organelles;
 // Rust mirror of the shader palette; only tests and future UI read it.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod pigment;
-pub(crate) mod snow;
 pub(crate) mod spawn;
 pub(crate) mod tag;
 pub(crate) mod theme;
 
 pub(crate) use bridges::{sync_bridges, BridgePool};
-pub(crate) use food::{sync_food, FoodPool};
+pub(crate) use food::{sync_food, toggle_food, FoodPool, ShowFood};
 pub(crate) use lysis::{animate_lysis, LysisPool};
 pub(crate) use organelles::sync_organelles;
-pub(crate) use snow::{drift_snow, spawn_snow};
 pub(crate) use spawn::{recycle_cell_visual, spawn_cell_visual, CellVisualAssets};
 pub(crate) use theme::{apply_theme, VisualTheme};

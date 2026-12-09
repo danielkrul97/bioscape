@@ -14,7 +14,7 @@
 //      v' = 0.04 v² + 5 v + 140 − u + I
 //      u' = a (b v − u)
 //      if v ≥ 30: v = c, u += d, spike_count++.
-//   3. hidden = 2 × spike_count / IZH_SUBSTEPS − 1 (maps to [-1, +1]).
+//   3. hidden = 2 × min(spike_count / IZH_FULL_SCALE_SPIKES, 1) − 1 (maps to [-1, +1]).
 //   4. L2 matvec + tanh → outputs.
 
 const BRAIN_INPUTS: u32 = 85u;
@@ -33,6 +33,7 @@ const IZH_D: f32 = 8.0;
 const IZH_SPIKE_THRESHOLD: f32 = 30.0;
 const IZH_SUBSTEPS: u32 = 32u;
 const IZH_DT_PER_SUBSTEP_MS: f32 = 0.5;
+const IZH_FULL_SCALE_SPIKES: f32 = 2.0;
 const NEURON_MODEL_IZHIKEVICH: u32 = 1u;
 
 const WG_SIZE: u32 = 64u;
@@ -215,7 +216,7 @@ fn forward_izhikevich(
         }
         membrane[hid_off + tid] = v;
         recovery[hid_off + tid] = u;
-        let activation = f32(spike_count) * (2.0 / f32(IZH_SUBSTEPS)) - 1.0;
+        let activation = 2.0 * min(f32(spike_count) / IZH_FULL_SCALE_SPIKES, 1.0) - 1.0;
         hidden_shared[tid] = activation;
         hidden[hid_off + tid] = activation;
     } else if (tid < BRAIN_HIDDEN) {

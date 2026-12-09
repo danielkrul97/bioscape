@@ -5,6 +5,10 @@
 //!
 //! Layout (LSB first): kind 4 b | pigment 4 b | energy 6 b | shell 6 b |
 //! state 4 b | age 4 b | dying 4 b. The shader mirrors these shifts.
+//!
+//! Noise patterns need a per-instance seed that does not move with the
+//! instance, and there are no spare bits: a membrane carries it in `state`,
+//! every other kind in `age` (the nibble that kind does not use).
 
 use bevy::mesh::MeshTag;
 
@@ -15,8 +19,10 @@ pub(crate) const KIND_BRISTLE: u32 = 3;
 pub(crate) const KIND_BRIDGE: u32 = 4;
 pub(crate) const KIND_FOOD_PLANT: u32 = 5;
 pub(crate) const KIND_FOOD_CARRION: u32 = 6;
-pub(crate) const KIND_SNOW: u32 = 7;
 pub(crate) const KIND_FLOOR: u32 = 8;
+pub(crate) const KIND_VACUOLE: u32 = 9;
+pub(crate) const KIND_FLAGELLUM: u32 = 10;
+pub(crate) const KIND_BURST: u32 = 11;
 
 const PIGMENT_SHIFT: u32 = 4;
 const ENERGY_SHIFT: u32 = 8;
@@ -30,13 +36,17 @@ const DYING_SHIFT: u32 = 28;
 pub(crate) struct VisualTag {
     pub kind: u32,
     pub pigment: u8,
-    /// Membrane: energy glow. Food: freshness.
+    /// Membrane / organelles: energy glow. Food: freshness.
     pub energy: f32,
-    /// Membrane: shell_thickness. Bristle: carnivore_score. Food: unused.
+    /// Membrane: shell_thickness. Bristle: carnivore_score. Flagellum:
+    /// speed. Plant food: 1 = pennate diatom, 0 = centric.
     pub shell: f32,
-    /// Membrane / nucleus: cell_state. Bristle: spike complexity.
+    /// Membrane: seed. Nucleus: cell_state. Bristle: spike complexity.
+    /// Plant food: centric spoke count.
     pub state: f32,
+    /// Membrane: age. Every other kind: seed.
     pub age: f32,
+    /// Lysis progress (membrane ghost and its burst).
     pub dying: f32,
 }
 
@@ -79,6 +89,11 @@ impl VisualTag {
     pub(crate) fn mesh_tag(&self) -> MeshTag {
         MeshTag::new(self.pack())
     }
+}
+
+/// Stable 4-bit seed for an id, as the fraction the tag stores.
+pub(crate) fn seed_frac(id: u64) -> f32 {
+    (id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 60) as f32 / 15.0
 }
 
 fn quantize(value: f32, max: u32) -> u32 {
@@ -161,5 +176,17 @@ mod tests {
         assert_eq!(back.state, 0.0);
         assert_eq!(back.age, 1.0);
         assert_eq!(back.dying, 0.0);
+    }
+
+    #[test]
+    fn seed_is_stable_and_spreads_over_the_nibble() {
+        assert_eq!(seed_frac(42), seed_frac(42));
+        let mut seen = [false; 16];
+        for id in 0..256u64 {
+            let s = seed_frac(id);
+            assert!((0.0..=1.0).contains(&s));
+            seen[(s * 15.0).round() as usize] = true;
+        }
+        assert!(seen.iter().all(|&b| b), "{seen:?}");
     }
 }

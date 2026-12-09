@@ -60,6 +60,8 @@ pub struct GpuFullScratch {
     pub lt_headings: Vec<f32>,
     pub lt_pitches: Vec<f32>,
     pub lt_eff_radii: Vec<f32>,
+    /// Predate: `[length, width, height, shell_thickness]` per cell.
+    pub lt_bodies: Vec<[f32; 4]>,
     /// Sprint 202 — late-tick inertial mass snapshot (volume × DENSITY) used
     /// by `resolve_collisions_gpu_pass1` so bond / damping / adhesion impulses
     /// convert correctly via `Δv = impulse · dt / mass`.
@@ -80,6 +82,8 @@ pub struct GpuFullScratch {
     pub lt_adhesion_types: Vec<u32>,
     pub lt_spike_counts: Vec<u32>,
     pub lt_spikes_packed: Vec<[f32; 4]>,
+    /// Collision: `lt_spikes_packed` with length 0 past the active count.
+    pub lt_spike_rods: Vec<[f32; 4]>,
     pub lt_partner_idx: Vec<i32>,
     pub lt_bond_stiff: Vec<f32>,
     pub lt_bond_damp: Vec<f32>,

@@ -1,7 +1,6 @@
 use bevy::camera::Hdr;
 use bevy::image::Image;
 use bevy::pbr::DistanceFog;
-use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use bioscape::{
     Cell, EventCalendar, ShockScheduleConfig, WorldMap, CELL_RADIUS, INITIAL_CELLS, WORLD_HALF,
@@ -14,17 +13,18 @@ use std::time::Duration;
 use super::camera::fog_falloff_for_distance;
 use super::components::{StatsRoot, StatsText, WorldMapOverlay};
 use super::config::{CAMERA_FAR, CAMERA_FOV_RADIANS, CAMERA_NEAR};
-use super::material::BioMaterials;
 use super::material::{create_bio_materials, BioMaterial};
 use super::resources::{
     CellMesh, CellSlotMap, EventCalendarResource, OrbitCamera, SimRng, SimWorld, VisualMeshes,
     WorldExtent,
 };
+use bioscape::sim::World;
+use std::path::{Path, PathBuf};
 use super::sim_config::{SimConfig, CONFIG_FILENAME};
-use super::visual::meshes::bristle_mesh;
+use super::visual::meshes::{bristle_mesh, burst_mesh, flagellum_mesh};
 use super::visual::tag::{VisualTag, KIND_FLOOR};
 use super::visual::theme::VisualTheme;
-use super::visual::{spawn_cell_visual, spawn_snow, CellVisualAssets};
+use super::visual::{spawn_cell_visual, CellVisualAssets};
 use super::world_map::world_map_image;
 
 /// Floor plane size as a multiple of the world extent.
@@ -63,86 +63,26 @@ pub(super) fn setup(
     // defaults (identical to pre-S183 hardcoded behavior).
     let config = SimConfig::load_or_default(std::path::Path::new(CONFIG_FILENAME));
 
-    // Sprint 184: build the event calendar from `config.seed` (not the
-    // literal `WORLD_MAP_SEED` as pre-S184) and feed it into the shared
-    // `World`. Without this the renderer's sim ran with an empty calendar
-    // — shocks never fired regardless of `BIOSCAPE_SHOCKS_MEAN_GENS`.
-    let shocks_mean_gens: u32 = std::env::var("BIOSCAPE_SHOCKS_MEAN_GENS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let shock_cfg = if shocks_mean_gens > 0 {
-        ShockScheduleConfig {
-            mean_gens_between: shocks_mean_gens,
-            ..Default::default()
-        }
-    } else {
-        ShockScheduleConfig::default()
+    let built = match build_world(&config, &WorldSource::Fresh) {
+        Ok(built) => built,
+        Err(e) => panic!("sim-world: {e}; GPU mandatory"),
     };
-    let event_calendar = EventCalendar::generate(config.seed, &shock_cfg, 1_000_000);
-    if shocks_mean_gens > 0 {
-        info!(
-            "shocks: mean_gens_between={} scheduled={} (seed={})",
-            shocks_mean_gens,
-            event_calendar.events.len(),
-            config.seed,
-        );
-    }
-
-    // Sprint 175-176-183: instantiate shared `bioscape::sim::World` from
-    // resolved config. GPU init runs alongside Bevy's RenderPlugin (2 wgpu
-    // instances; consolidation in 184+).
-    {
-        let mut sim_rng = StdRng::seed_from_u64(config.seed);
-        let mut world = bioscape::sim::World::new_with_maze(
-            &mut sim_rng,
-            config.resolved_map_seed(),
-            config.resolved_mating_radius(),
-            config.resolved_initial_cells(),
-            config.resolved_max_population(),
-            event_calendar.clone(),
-            config.resolved_maze(),
-        );
-        // Sprint 183: pre-seed Izhikevich fraction (mirror headless
-        // `--initial-izhikevich-frac` from S159).
-        let izh_frac = config.initial_izhikevich_frac.clamp(0.0, 1.0);
-        if izh_frac > 0.0 {
-            let target = (izh_frac * world.cells.len() as f32).round() as usize;
-            for cell in world.cells.iter_mut().take(target) {
-                cell.genome.neuron_model = bioscape::NeuronModel::Izhikevich;
-            }
-            info!(
-                "sim-world: pre-seeded {} of {} cells as Izhikevich (frac={:.2})",
-                target,
-                world.cells.len(),
-                izh_frac
-            );
-        }
-        match world.init_gpu_full() {
-            Ok(()) => {
-                info!(
-                    "sim-world: shared sim driver initialised ({} initial cells, seed={})",
-                    world.cells.len(),
-                    config.seed
-                );
-            }
-            Err(e) => {
-                panic!("sim-world: init_gpu_full failed ({e}); GPU mandatory");
-            }
-        }
-        commands.insert_resource(SimWorld(world));
-        commands.insert_resource(SimRng(sim_rng));
-    }
+    info!(
+        "sim-world: shared sim driver initialised ({} initial cells, seed={})",
+        built.world.cells.len(),
+        config.seed
+    );
+    commands.insert_resource(SimWorld(built.world));
+    commands.insert_resource(SimRng(built.rng));
+    let event_calendar = built.calendar;
 
     // Camera3d with a narrow perspective projection: zoom scales the orbit
     // distance (see `OrbitCamera`), so it keeps the "scale" feel of the old
     // orthographic camera while perspective adds the depth cue the darkfield
     // look relies on. `IsDefaultUiCamera` tells bevy_ui_render to use it.
     //
-    // HDR + mild Bloom + TonyMcMapface + distance fog. The pigment palette is
-    // no longer fully saturated, so the filmic tonemapper's highlight
-    // desaturation is welcome (Reinhard was kept before only to preserve
-    // saturated primaries). Fog color must match `ClearColor`.
+    // HDR + distance fog; the theme owns the lens look (tonemapping, bloom,
+    // exposure, vignette, aberration). Fog color must match `ClearColor`.
     let initial_orbit = OrbitCamera::from_env_or_default();
     // The resource drives the transform every frame, so it must carry the
     // same initial view as the camera entity.
@@ -155,10 +95,10 @@ pub(super) fn setup(
         Camera3d::default(),
         Hdr,
         theme.tonemapping(),
-        Bloom {
-            intensity: theme.bloom_intensity(),
-            ..Bloom::NATURAL
-        },
+        theme.bloom(),
+        theme.color_grading(),
+        theme.vignette(),
+        theme.chromatic_aberration(),
         DistanceFog {
             color: theme.background(),
             falloff: fog_falloff_for_distance(initial_orbit.distance()),
@@ -235,6 +175,8 @@ pub(super) fn setup(
         Transform::from_xyz(0.0, 0.0, -half[2] - 5.0)
             // Plane3d lies in xz by default; rotate into xy so the normal is +z.
             .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+        // The caustic sediment is the scene's backdrop; M hides it.
+        Visibility::Visible,
         WorldMapOverlay,
     ));
 
@@ -244,15 +186,17 @@ pub(super) fn setup(
     let cell_mesh_handle = meshes.add(Sphere::new(CELL_RADIUS).mesh().ico(3).unwrap());
     let visual_meshes = VisualMeshes {
         bristle: meshes.add(bristle_mesh()),
-        bridge: meshes.add(Cylinder::new(1.0, 1.0).mesh().resolution(14)),
+        flagellum: meshes.add(flagellum_mesh()),
+        burst: meshes.add(burst_mesh(CELL_RADIUS)),
+        // Height segments let the vertex shader pinch the neck.
+        bridge: meshes.add(Cylinder::new(1.0, 1.0).mesh().resolution(14).segments(8)),
         food: meshes.add(Sphere::new(1.0).mesh().ico(2).unwrap()),
-        snow: meshes.add(Sphere::new(1.0).mesh().ico(1).unwrap()),
     };
     let mut rng = rand::rng();
     let mut slot_map = CellSlotMap::default();
     let assets = CellVisualAssets {
         cell_mesh: &cell_mesh_handle,
-        bristle_mesh: &visual_meshes.bristle,
+        meshes: &visual_meshes,
         materials: &bio,
     };
     for i in 0..INITIAL_CELLS {
@@ -269,6 +213,187 @@ pub(super) fn setup(
 
     commands.insert_resource(EventCalendarResource(event_calendar));
     commands.insert_resource(config);
+}
+
+pub(super) enum WorldSource {
+    Fresh,
+    Checkpoint(PathBuf),
+}
+
+pub(super) struct BuiltWorld {
+    pub(super) world: World,
+    pub(super) rng: StdRng,
+    pub(super) calendar: EventCalendar,
+}
+
+/// The runtime overrides `bioscape.json` can carry; applied to fresh and
+/// checkpoint-loaded worlds alike since none of them is serialized.
+pub(super) fn apply_config_overrides(world: &mut World, config: &SimConfig) {
+    if let Some(x) = config.elite_reinject_fraction {
+        world.elite_reinject_fraction = x.clamp(0.0, 1.0);
+    }
+    if let Some(x) = config.brain_cost_per_util {
+        world.brain_cost_per_util = x.max(0.0);
+    }
+    if let Some(x) = config.basal_drain {
+        world.basal_drain_per_sec = x.max(0.0);
+    }
+    if let Some(x) = config.lifespan_median_gens {
+        world.lifespan_median_gens = x.max(0.0);
+    }
+    if let Some(x) = config.lesion_fraction {
+        world.lesion_fraction = x.clamp(0.0, 1.0);
+    }
+    if let Some(x) = config.birth_body_cost {
+        world.birth_body_cost = x.max(0.0);
+    }
+    if let Some(x) = config.food_factor_mult {
+        world.food_factor_mult = x.max(0.0);
+    }
+    if let Some(on) = config.regrowth {
+        world.regrowth_enabled = on;
+    }
+    if let Some(x) = config.regrowth_rate {
+        world.regrowth_rate_per_sec = x.max(0.0);
+    }
+    if let Some(x) = config.regrowth_depletion {
+        world.regrowth_depletion_per_food = x.max(0.0);
+    }
+    if let Some(x) = config.food_patch_drift {
+        world.food_patch_drift = x;
+    }
+    if let Some(x) = config.food_patch_contrast {
+        world.food_patch_contrast = x.clamp(0.0, 1.0);
+    }
+    if let Some(x) = config.food_sink_rate {
+        world.food_sink_rate = x.max(0.0);
+    }
+    if let Some(x) = config.bond_align {
+        world.set_bond_align_gain(x);
+    }
+    if let Some(x) = config.bond_align_sigma {
+        world.mutation_config.sigma_align_gain = x.max(0.0);
+    }
+    if let Some(x) = config.pack_flank_bonus {
+        world.pack_flank_bonus = x.max(0.0);
+    }
+    match config.size_gate.as_deref() {
+        Some("tissue") | None => {}
+        Some("cell") => world.size_gate_mode = 1,
+        Some("symmetric") => world.size_gate_mode = 2,
+        Some(other) => warn!("sim config: unknown size_gate {other:?}, keeping default"),
+    }
+    if let Some(x) = config.defense_floor {
+        world.defense_floor = x.clamp(0.0, 1.0);
+    }
+    if let Some(x) = config.spike_cost_per_sec {
+        world.spike_cost_per_sec = x.max(0.0);
+    }
+    if let Some(x) = config.spike_defense_gain {
+        world.spike_defense_gain = x.max(0.0);
+    }
+    if let Some(on) = config.birth_needs_space {
+        world.birth_needs_space = on;
+    }
+    if let Some(x) = config.birth_space_fraction {
+        world.birth_space_fraction = x.max(0.0);
+    }
+}
+
+/// Build the shared `World` the renderer drives: shock calendar from
+/// `config.seed`, founders (or a checkpoint), config overrides and the
+/// mandatory GPU pipeline. Used at startup and by every in-place restart.
+pub(super) fn build_world(config: &SimConfig, source: &WorldSource) -> Result<BuiltWorld, String> {
+    let shocks_mean_gens: u32 = std::env::var("BIOSCAPE_SHOCKS_MEAN_GENS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let shock_cfg = if shocks_mean_gens > 0 {
+        ShockScheduleConfig {
+            mean_gens_between: shocks_mean_gens,
+            ..Default::default()
+        }
+    } else {
+        ShockScheduleConfig::default()
+    };
+    let calendar = EventCalendar::generate(config.seed, &shock_cfg, 1_000_000);
+    if shocks_mean_gens > 0 {
+        info!(
+            "shocks: mean_gens_between={} scheduled={} (seed={})",
+            shocks_mean_gens,
+            calendar.events.len(),
+            config.seed,
+        );
+    }
+    let mut rng = StdRng::seed_from_u64(config.seed);
+    let mut world = match source {
+        WorldSource::Fresh => World::new_with_maze(
+            &mut rng,
+            config.resolved_map_seed(),
+            config.resolved_mating_radius(),
+            config.resolved_initial_cells(),
+            config.resolved_max_population(),
+            calendar.clone(),
+            config.resolved_maze(),
+        ),
+        WorldSource::Checkpoint(path) => {
+            let mut world = World::load_checkpoint(Path::new(path))
+                .map_err(|e| format!("checkpoint {} failed to load: {e}", path.display()))?;
+            world.events = calendar.clone();
+            // The checkpoint restores its own maze; the config only overrides
+            // it when it asks for a different layout (headless parity).
+            if let Some(diff) = config.resolved_maze() {
+                if world.obstacles.as_ref().map(|o| o.difficulty) != Some(diff) {
+                    let base_seed = world.maze_base_seed;
+                    world.rebuild_maze(diff, base_seed);
+                }
+            }
+            world
+        }
+    };
+    apply_config_overrides(&mut world, config);
+    info!(
+        "sim-world: elite_reinject_fraction={:.3} brain_cost_per_util={:.3} basal_drain={:.3} regrowth={} regrowth_rate={:.4} regrowth_depletion={:.4} food_patch_drift={:.3} food_patch_contrast={:.2} food_sink_rate={:.2} bond_align={:.2} bond_align_sigma={:.3} pack_flank_bonus={:.2} size_gate_mode={} defense_floor={:.2} birth_needs_space={} birth_space_fraction={:.2}",
+        world.elite_reinject_fraction,
+        world.brain_cost_per_util,
+        world.basal_drain_per_sec,
+        world.regrowth_enabled,
+        world.regrowth_rate_per_sec,
+        world.regrowth_depletion_per_food,
+        world.food_patch_drift,
+        world.food_patch_contrast,
+        world.food_sink_rate,
+        world.bond_align_gain,
+        world.mutation_config.sigma_align_gain,
+        world.pack_flank_bonus,
+        world.size_gate_mode,
+        world.defense_floor,
+        world.birth_needs_space,
+        world.birth_space_fraction
+    );
+    // Sprint 183: pre-seed Izhikevich fraction (mirror headless
+    // `--initial-izhikevich-frac` from S159). Founders only.
+    let izh_frac = config.initial_izhikevich_frac.clamp(0.0, 1.0);
+    if izh_frac > 0.0 && matches!(source, WorldSource::Fresh) {
+        let target = (izh_frac * world.cells.len() as f32).round() as usize;
+        for cell in world.cells.iter_mut().take(target) {
+            cell.genome.neuron_model = bioscape::NeuronModel::Izhikevich;
+        }
+        info!(
+            "sim-world: pre-seeded {} of {} cells as Izhikevich (frac={:.2})",
+            target,
+            world.cells.len(),
+            izh_frac
+        );
+    }
+    world
+        .init_gpu_full()
+        .map_err(|e| format!("init_gpu_full failed ({e})"))?;
+    Ok(BuiltWorld {
+        world,
+        rng,
+        calendar,
+    })
 }
 
 /// Cap virtual-time delta na 50 ms — bounds how much sim time can accumulate
@@ -312,12 +437,3 @@ pub(super) fn setup_stats_overlay(mut commands: Commands) {
     ));
 }
 
-/// Marine snow lives outside `setup` so `BIOSCAPE_NO_SNOW` can leave it out.
-pub(super) fn spawn_snow_field(
-    mut commands: Commands,
-    meshes: Res<VisualMeshes>,
-    materials: Res<BioMaterials>,
-) {
-    let mut rng = rand::rng();
-    spawn_snow(&mut commands, &meshes, &materials, &mut rng);
-}

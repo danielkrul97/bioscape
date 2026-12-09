@@ -1,6 +1,6 @@
 use core::f32::consts::{PI, TAU};
 
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
 
 use crate::*;
@@ -113,6 +113,7 @@ pub const MUTATION_CONFIG: MutationConfig = MutationConfig {
         0.012, // HazardAvoided (MAX 0.6) — same magnitude as EscapedAttack
         0.004, // ThreatEscaped (MAX 0.2) — ~2% of range, scaled with halved default
     ],
+    sigma_align_gain: SIGMA_ALIGN_GAIN,
 };
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -210,6 +211,8 @@ pub struct MutationConfig {
     /// slot = no drift on that kind (RNG draw skipped, byte-identical with
     /// pre-S187 baseline for that index).
     pub sigma_reward_weights: [f32; N_REWARD_KINDS],
+    /// Gaussian sigma for `align_gain`; zero = inherited verbatim, no RNG draw.
+    pub sigma_align_gain: f32,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -310,11 +313,9 @@ pub struct Genome {
     /// `birth_energy ≤ (reproduce_at_energy − SAFETY_MARGIN) / 2`.
     #[serde(default = "default_birth_energy")]
     pub birth_energy: f32,
-    /// Sprint 187: per-cell altruism. Donor's share fraction when bonded
-    /// cells eat food — the donor distributes a pool `value ×
-    /// altruism_share_frac × donor_state` split evenly across its bonded
-    /// partners (Sprint 193 `bonded_food_share`; pre-S193 each partner got the
-    /// full pool times a super-linear cluster bonus). Pre-S187 was a uniform
+    /// Sprint 187: per-cell altruism. Fraction of its harvest (× donor_state)
+    /// a bonded eater gives away, split evenly across its bonded partners
+    /// (`bonded_food_share`); the donor pays it, so it is a real cost. Pre-S187 was a uniform
     /// global forcing all cells altruistic; per-genome lets selfish / altruist
     /// polymorphism emerge, answering the core kin-selection question: does
     /// indirect selection favour the altruist phenotype when its kin benefits?
@@ -367,6 +368,11 @@ pub struct Genome {
     /// → sheets). serde default 0.0 = bud along heading.
     #[serde(default = "default_division_angle")]
     pub division_angle: f32,
+    /// Heading coupling toward bonded partners (rad/s per unit of sin(Δθ)),
+    /// clamped to `[0, MAX_BOND_ALIGN_GAIN]`. Founders take the world's
+    /// `bond_align_gain`; serde default 0 = uncoupled.
+    #[serde(default)]
+    pub align_gain: f32,
     /// Sprint 187: per-genome reward sensitivity weights. Multiplies the
     /// magnitude of each `RewardKind` event before the eligibility-trace
     /// integration. Models "dopamine-like" inter-lineage variation in
@@ -494,7 +500,7 @@ impl Genome {
         self
     }
 
-    pub fn random(rng: &mut impl Rng) -> Self {
+    pub fn random(rng: &mut impl RngExt) -> Self {
         // Isotropic body at gen 0 — mutations can create asymmetry only when
         // selection rewards it; no ellipsoid prior is baked in.
         let body_size = rng.random_range(0.7..1.3);
@@ -564,12 +570,12 @@ impl Genome {
             // (max birth at reproduce_at_energy = 120 is (120−20)/2 = 50;
             // the upper bound 70 is reached only when reproduce_at_energy ≥ 160).
             birth_energy: rng.random_range(40.0..70.0),
-            // Wide draw across [0, 3] so the initial population mixes selfish
+            // Full [0, 1] draw so the initial population mixes selfish
             // and altruist phenotypes. Convergence to a single attractor in
             // long runs is the signal that kin selection found an optimum;
             // sustained polymorphism is the signal of negative frequency-
             // dependent selection (cheater-vs-altruist balance).
-            altruism_share_frac: rng.random_range(0.0..3.0),
+            altruism_share_frac: rng.random_range(0.0..1.0),
             // S213: uniform so gen-0 spans the full sexual..asexual spectrum.
             sexual_pref: rng.random_range(0.0..1.0),
             // S213: gen-0 starts low — full-spectrum init crashes the early
@@ -581,6 +587,8 @@ impl Genome {
             // Axis C: uniform full circle — gen-0 lineages explore all bud
             // directions; only matters once bond_inherit_pref is selected up.
             division_angle: rng.random_range(-PI..PI),
+            // Not drawn: `World::set_bond_align_gain` overwrites the founders.
+            align_gain: BOND_ALIGN_GAIN,
             cluster_share_bonus: rng.random_range(0.0..0.5),
             // Gen-0 attackers span trigger-happy (0.05) to deliberate (0.4).
             // Wider than ATTACK_THRESHOLD=0.15 baseline so hawk/dove split
@@ -607,7 +615,7 @@ impl Genome {
         .clamp_birth_energy()
     }
 
-    pub fn mutate(&self, rng: &mut impl Rng, cfg: &MutationConfig) -> Self {
+    pub fn mutate(&self, rng: &mut impl RngExt, cfg: &MutationConfig) -> Self {
         let mut g = self.mutate_no_brain(rng, cfg);
         // `mutate_no_brain` already baked the inherited+mutated `hidden_n`
         // into the `Brain::zeros()` placeholder; thread it through so the
@@ -620,7 +628,7 @@ impl Genome {
     /// `Brain::zeros()`. Callers that materialise the brain via the GPU
     /// CPPN dispatch (or some other path) skip the CPU `Brain::from_cppn`
     /// cost. Production hot path: `--gpu-full` reproduce in headless.
-    pub fn mutate_no_brain(&self, rng: &mut impl Rng, cfg: &MutationConfig) -> Self {
+    pub fn mutate_no_brain(&self, rng: &mut impl RngExt, cfg: &MutationConfig) -> Self {
         let mutated_cppn = self.cppn.mutate(rng, &CPPN_MUTATION_CONFIG);
         // Discrete adhesion-type flip — pick a uniform replacement that is
         // strictly different from the current type. Falls back to the
@@ -831,6 +839,12 @@ impl Genome {
             } else {
                 self.division_angle
             },
+            align_gain: if cfg.sigma_align_gain > 0.0 {
+                (self.align_gain + gaussian(rng) * cfg.sigma_align_gain)
+                    .clamp(0.0, MAX_BOND_ALIGN_GAIN)
+            } else {
+                self.align_gain
+            },
             cluster_share_bonus: if cfg.sigma_cluster_share_bonus > 0.0 {
                 (self.cluster_share_bonus + gaussian(rng) * cfg.sigma_cluster_share_bonus)
                     .clamp(MIN_CLUSTER_SHARE_BONUS, MAX_CLUSTER_SHARE_BONUS)
@@ -876,7 +890,7 @@ impl Genome {
     /// thrown away. We return `Brain::zeros()` and trust the chained mutate
     /// (or an explicit `Brain::from_cppn(&genome.cppn)` for non-chained
     /// callers) to fill the brain. Doubles the speed of `make_mating_child`.
-    pub fn crossover(a: &Genome, b: &Genome, rng: &mut impl Rng) -> Genome {
+    pub fn crossover(a: &Genome, b: &Genome, rng: &mut impl RngExt) -> Genome {
         Self::crossover_with_homology(a, b, rng).0
     }
 
@@ -884,7 +898,7 @@ impl Genome {
     pub fn crossover_with_homology(
         a: &Genome,
         b: &Genome,
-        rng: &mut impl Rng,
+        rng: &mut impl RngExt,
     ) -> (Genome, CrossoverHomology) {
         let (child_cppn, homology) = Cppn::crossover_with_homology(&a.cppn, &b.cppn, rng);
         let genome = Genome {
@@ -937,7 +951,7 @@ impl Genome {
                 // the parents already agree, skip the RNG draw. This keeps
                 // the RNG sequence byte-identical with a baseline that left
                 // those attributes pinned (e.g., complexity = 0 throughout).
-                let pick_f32 = |a: f32, b: f32, rng: &mut dyn rand::RngCore| -> f32 {
+                let pick_f32 = |a: f32, b: f32, rng: &mut dyn rand::Rng| -> f32 {
                     if a == b {
                         a
                     } else if rng.random::<bool>() {
@@ -1132,6 +1146,13 @@ impl Genome {
             } else {
                 b.division_angle
             },
+            align_gain: if a.align_gain == b.align_gain {
+                a.align_gain
+            } else if rng.random::<bool>() {
+                a.align_gain
+            } else {
+                b.align_gain
+            },
             cluster_share_bonus: if a.cluster_share_bonus == b.cluster_share_bonus {
                 a.cluster_share_bonus
             } else if rng.random::<bool>() {
@@ -1184,7 +1205,7 @@ fn wrap_pi(a: f32) -> f32 {
     (a + PI).rem_euclid(TAU) - PI
 }
 
-pub fn gaussian(rng: &mut impl Rng) -> f32 {
+pub fn gaussian(rng: &mut impl RngExt) -> f32 {
     let u1: f32 = rng.random::<f32>().max(f32::EPSILON);
     let u2: f32 = rng.random();
     (-2.0 * u1.ln()).sqrt() * (TAU * u2).cos()

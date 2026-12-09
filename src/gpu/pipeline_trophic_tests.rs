@@ -5,7 +5,7 @@
 use super::*;
 use crate::*;
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 
 const CS: f32 = GRID_CELL_SIZE;
 const HALF_XY: [f32; 2] = [WORLD_HALF[0], WORLD_HALF[1]];
@@ -164,7 +164,7 @@ fn predate_from_cells_matches_upload_path() {
     let mut legacy = PredateGpu::with_context(&ctx, n).expect("predate init");
     let expected = legacy.compute(
         &positions,
-        &eff_radii,
+        &crate::gpu::predate::sphere_bodies(&eff_radii),
         &headings,
         &pitches,
         &spikes_packed,
@@ -200,7 +200,7 @@ fn predate_from_cells_matches_upload_path() {
         &mut enc,
         &cells,
         n,
-        &eff_radii,
+        &crate::gpu::predate::sphere_bodies(&eff_radii),
         &spikes_packed,
         &spike_counts,
         &attack_gates,
@@ -383,14 +383,15 @@ fn food_spawn_from_cells_matches_compute() {
         obstacle_nz: 1,
         generation: 3,
         food_patch_contrast: FOOD_PATCH_CONTRAST,
-        food_patch_scale: FOOD_PATCH_SCALE,
+        food_patch_scale_x: FOOD_PATCH_SCALE,
+        food_patch_scale_y: FOOD_PATCH_SCALE,
         food_patch_drift: FOOD_PATCH_DRIFT,
         ..FoodSpawnParamsGpu::default()
     };
     let hash = hash_for(&ctx, &positions);
 
     let mut legacy =
-        FoodSpawnGpu::with_context(&ctx, k, n, field.len() as u64, 0).expect("spawn init");
+        FoodSpawnGpu::with_context(&ctx, k, n, field.len() as u64, 0, 0).expect("spawn init");
     legacy.upload_world_map(&field);
     legacy.seed_attempts(&seeds);
     let expected = legacy.compute(k, &positions, &max_axes, &hash, params);
@@ -405,7 +406,7 @@ fn food_spawn_from_cells_matches_compute() {
 
     let cells = cells_gpu_with_pose(&ctx, &positions, &vec![0.0; n], &vec![0.0; n]);
     let mut fused =
-        FoodSpawnGpu::with_context(&ctx, k, n, field.len() as u64, 0).expect("spawn init");
+        FoodSpawnGpu::with_context(&ctx, k, n, field.len() as u64, 0, 0).expect("spawn init");
     fused.upload_world_map(&field);
     fused.seed_attempts(&seeds);
     let mut enc = encoder(&ctx);
@@ -415,4 +416,135 @@ fn food_spawn_from_cells_matches_compute() {
 
     assert_eq!(got.valid_mask, expected.valid_mask);
     assert_eq!(got.candidate_positions, expected.candidate_positions);
+}
+
+/// Runs one food-spawn dispatch over a fixed random scene. `regrowth` is the
+/// field to gate with, `None` leaves the gate disabled.
+fn food_spawn_with_regrowth(ctx: &GpuContext, regrowth: Option<&ResourceField>) -> FoodSpawnResult {
+    let mut rng = StdRng::seed_from_u64(1234);
+    let k = 2048;
+    let n = 300;
+    let positions: Vec<[f32; 3]> = (0..n)
+        .map(|_| {
+            [
+                rng.random_range(-WORLD_HALF[0]..WORLD_HALF[0]),
+                rng.random_range(-WORLD_HALF[1]..WORLD_HALF[1]),
+                rng.random_range(-WORLD_HALF[2]..WORLD_HALF[2]),
+            ]
+        })
+        .collect();
+    let max_axes: Vec<f32> = (0..n)
+        .map(|_| rng.random_range(1.0_f32..MAX_BODY_LENGTH))
+        .collect();
+    let seeds: Vec<[u32; 4]> = (0..k)
+        .map(|_| {
+            [
+                rng.random::<u32>() | 1,
+                rng.random::<u32>(),
+                rng.random::<u32>(),
+                rng.random::<u32>(),
+            ]
+        })
+        .collect();
+    let (mx, my, mz) = (8_usize, 8_usize, 2_usize);
+    let map: Vec<f32> = (0..mx * my * mz)
+        .map(|_| rng.random_range(0.0_f32..1.0))
+        .collect();
+    let shape = ResourceField::new(WORLD_HALF[0], WORLD_HALF[1]);
+    let params = FoodSpawnParamsGpu {
+        rejection_strength: FOOD_REJECTION_STRENGTH,
+        eat_radius: EAT_RADIUS,
+        cell_size: CS,
+        world_half_x: WORLD_HALF[0],
+        world_half_y: WORLD_HALF[1],
+        world_half_z: WORLD_HALF[2],
+        world_map_nx: mx as u32,
+        world_map_ny: my as u32,
+        world_map_nz: mz as u32,
+        obstacle_nx: 1,
+        obstacle_ny: 1,
+        obstacle_nz: 1,
+        generation: 3,
+        food_patch_contrast: FOOD_PATCH_CONTRAST,
+        food_patch_scale_x: FOOD_PATCH_SCALE,
+        food_patch_scale_y: FOOD_PATCH_SCALE,
+        food_patch_drift: FOOD_PATCH_DRIFT,
+        regrowth_enabled: regrowth.is_some() as u32,
+        regrowth_nx: shape.nx as u32,
+        regrowth_ny: shape.ny as u32,
+        regrowth_cell_size: shape.cell_size,
+        ..FoodSpawnParamsGpu::default()
+    };
+    let hash = hash_for(ctx, &positions);
+    let mut spawn = FoodSpawnGpu::with_context(
+        ctx,
+        k,
+        n,
+        map.len() as u64,
+        0,
+        shape.as_slice().len() as u64,
+    )
+    .expect("spawn init");
+    spawn.upload_world_map(&map);
+    if let Some(field) = regrowth {
+        spawn.upload_regrowth(field.as_slice());
+    }
+    spawn.seed_attempts(&seeds);
+    spawn.compute(k, &positions, &max_axes, &hash, params)
+}
+
+fn uniform_field(value: f32) -> ResourceField {
+    let mut f = ResourceField::new(WORLD_HALF[0], WORLD_HALF[1]);
+    deplete_where(&mut f, 1.0 - value, |_, _| true);
+    f
+}
+
+fn deplete_where(f: &mut ResourceField, amount: f32, pick: impl Fn(usize, usize) -> bool) {
+    for yi in 0..f.ny {
+        for xi in 0..f.nx {
+            if pick(xi, yi) {
+                let x = -f.half_x + (xi as f32 + 0.5) * f.cell_size;
+                let y = -f.half_y + (yi as f32 + 0.5) * f.cell_size;
+                f.deplete([x, y, 0.0], amount);
+            }
+        }
+    }
+}
+
+#[test]
+fn food_spawn_regrowth_gate_matches_field() {
+    let Some(ctx) = try_ctx() else { return };
+    let disabled = food_spawn_with_regrowth(&ctx, None);
+    let valid = |r: &FoodSpawnResult| r.valid_mask.iter().filter(|&&m| m != 0).count();
+    assert!(valid(&disabled) > 100, "scene must accept a fair share");
+
+    let empty = food_spawn_with_regrowth(&ctx, Some(&uniform_field(0.0)));
+    assert_eq!(valid(&empty), 0, "r = 0 everywhere rejects every attempt");
+    assert_eq!(empty.candidate_positions, disabled.candidate_positions);
+
+    let full = food_spawn_with_regrowth(&ctx, Some(&uniform_field(1.0)));
+    assert_eq!(full.valid_mask, disabled.valid_mask, "r = 1 never rejects");
+    assert_eq!(full.candidate_positions, disabled.candidate_positions);
+
+    // West half barren, east half full: the gate must follow the CPU indexing.
+    let mut half = ResourceField::new(WORLD_HALF[0], WORLD_HALF[1]);
+    let nx = half.nx;
+    deplete_where(&mut half, 1.0, |xi, _| xi < nx / 2);
+    let split = food_spawn_with_regrowth(&ctx, Some(&half));
+    let mut checked_east = 0;
+    for (i, p) in split.candidate_positions.iter().enumerate() {
+        if p[0].abs() < 1e-3 {
+            continue;
+        }
+        if half.get(p[0], p[1]) == 0.0 {
+            assert_eq!(split.valid_mask[i], 0, "west attempt {i} at {p:?} accepted");
+        } else {
+            assert_eq!(
+                split.valid_mask[i], disabled.valid_mask[i],
+                "east attempt {i}"
+            );
+            checked_east += disabled.valid_mask[i] as usize;
+        }
+    }
+    assert!(checked_east > 0 && valid(&split) == checked_east);
 }

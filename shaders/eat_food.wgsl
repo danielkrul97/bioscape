@@ -7,18 +7,20 @@
 // The shader iterates the food hash buckets in (-r_cells..=r_cells)³
 // around the cell's position and returns the FIRST food whose center
 // lies inside the cell's pose-rotated ellipsoid (eat_factor =
-// EAT_RADIUS). Bucket walk order is deterministic across runs (same as
+// EAT_RADIUS) or within SPIKE_GRAB_RADIUS of one of its spike rods
+// (`Cell::eat_test_with_spikes`). Bucket walk order is deterministic across runs (same as
 // `food_spawn.wgsl`'s cell-exclusion walk), so the per-cell first match
 // is reproducible without any cross-cell coordination.
-//
-// Headless `eat_food` uses plain `Cell::eat_test` (ellipsoid only) — the
-// spike-cone path (`eat_test_with_spikes`) isn't wired into either binary
-// today, so the shader skips it to keep the per-thread cost down.
 
 const GRID_NX: i32 = 64;
 const GRID_NY: i32 = 32;
 const GRID_NZ: i32 = 4;
 const HALF_NZ: i32 = 2;
+// Mirror `CELL_RADIUS`, `SPIKE_GRAB_RADIUS` and `COMPLEXITY_GRAB_GAIN`
+// (checked by a physics_utils test).
+const CELL_RADIUS: f32 = 5.0;
+const SPIKE_GRAB_RADIUS: f32 = 3.0;
+const COMPLEXITY_GRAB_GAIN: f32 = 1.0;
 
 // Mirrors `bioscape::food::FoodKind`: Plant = 0, Carrion = 1.
 const FOOD_KIND_PLANT: u32 = 0u;
@@ -58,6 +60,8 @@ struct EatFoodParams {
 @group(0) @binding(12) var<storage, read> world_map_field: array<f32>;
 @group(0) @binding(13) var<storage, read_write> out_food_idx: array<u32>;
 @group(0) @binding(14) var<storage, read_write> out_value: array<f32>;
+// SPIKE_SLOTS × (length, azimuth, elevation, complexity), length 0 = inactive.
+@group(0) @binding(15) var<storage, read> spike_rods: array<vec4<f32>>;
 
 fn min_image_xy(d: f32, half: f32) -> f32 {
     let w = 2.0 * half;
@@ -193,7 +197,19 @@ fn eat_food(@builtin(global_invocation_id) gid: vec3<u32>) {
     let inv_w = 1.0 / w;
     let inv_h = 1.0 / h;
 
-    let search_r = eat_f * max_axis;
+    var rod_root: array<vec3<f32>, SPIKE_SLOTS>;
+    var rod_tip: array<vec3<f32>, SPIKE_SLOTS>;
+    var rod_grab: array<f32, SPIKE_SLOTS>;
+    var search_r = eat_f * max_axis;
+    let axes = mat3x3<f32>(fwd, right, up);
+    for (var s = 0u; s < SPIKE_SLOTS; s = s + 1u) {
+        let spk = spike_rods[i * SPIKE_SLOTS + s];
+        let rod = spike_rod(spk, heading, pitch, axes, body, CELL_RADIUS);
+        rod_root[s] = rod.root;
+        rod_tip[s] = rod.tip;
+        rod_grab[s] = select(-1.0, SPIKE_GRAB_RADIUS * (1.0 + COMPLEXITY_GRAB_GAIN * clamp(spk.w, 0.0, 1.0)), spk.x > 0.0);
+        search_r = max(search_r, length(rod.tip) + rod_grab[s]);
+    }
     let r_cells = i32(ceil(search_r / params.cell_size));
     let center = bucket_coords_of(pos);
     let nx = axis_bucket_count(params.world_half_x, params.cell_size);
@@ -240,8 +256,14 @@ fn eat_food(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let dp_n = dp * inv_l;
                     let dr_n = dr * inv_w;
                     let du_n = du * inv_h;
-                    let inside =
+                    var inside =
                         dp_n * dp_n + dr_n * dr_n + du_n * du_n <= 1.0;
+                    let rel = vec3<f32>(mdx, mdy, mdz);
+                    for (var s = 0u; s < SPIKE_SLOTS; s = s + 1u) {
+                        let e = rod_tip[s] - rod_root[s];
+                        let t = clamp(dot(rel - rod_root[s], e) / max(dot(e, e), 1e-12), 0.0, 1.0);
+                        inside = inside || length(rel - rod_root[s] - e * t) <= rod_grab[s];
+                    }
                     if (!inside) {
                         continue;
                     }

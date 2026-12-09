@@ -897,7 +897,8 @@ fn cells_gpu_step_reads_own_body_dims_per_cell() {
         body_cost_factor: BODY_COST_FACTOR,
         age_decay_per_sec: AGE_DECAY_PER_SEC,
         fixed_timestep_hz: FIXED_TIMESTEP_HZ,
-        pitch_clamp: core::f32::consts::FRAC_PI_6 * 0.5,
+        pitch_clamp: crate::PITCH_LIMIT,
+        cell_radius_const: crate::CELL_RADIUS,
         ..StepParamsGpu::default()
     };
     let thermal_grid = ctx.device.create_buffer(&wgpu::BufferDescriptor {

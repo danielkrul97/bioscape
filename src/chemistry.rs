@@ -30,9 +30,9 @@ impl SmellField {
         (2.0 * self.world_half[axis]) / self.resolution[axis] as f32
     }
 
-    /// XY wraps toroidally; Z is bounded. Returns `None` when `pos.z` is
-    /// outside the z-volume; XY positions always project into the grid.
-    fn idx_of(&self, pos: [f32; 3]) -> Option<usize> {
+    /// XY wraps toroidally; Z clamps to the edge layer, consistent with the
+    /// zero-flux z walls of the diffusion.
+    fn idx_of(&self, pos: [f32; 3]) -> usize {
         let cs_x = self.cell_size(0);
         let cs_y = self.cell_size(1);
         let cs_z = self.cell_size(2);
@@ -41,21 +41,27 @@ impl SmellField {
         let nz = self.resolution[2] as i32;
         let xi = ((pos[0] + self.world_half[0]) / cs_x).floor() as i32;
         let yi = ((pos[1] + self.world_half[1]) / cs_y).floor() as i32;
-        let zi = ((pos[2] + self.world_half[2]) / cs_z).floor() as i32;
-        if zi < 0 || zi >= nz {
-            return None;
-        }
+        let zi = (((pos[2] + self.world_half[2]) / cs_z).floor() as i32).clamp(0, nz - 1);
         let xi_mod = xi.rem_euclid(nx) as usize;
         let yi_mod = yi.rem_euclid(ny) as usize;
         let nx_us = self.resolution[0];
         let ny_us = self.resolution[1];
-        Some((zi as usize) * nx_us * ny_us + yi_mod * nx_us + xi_mod)
+        (zi as usize) * nx_us * ny_us + yi_mod * nx_us + xi_mod
     }
 
     pub fn add_source(&mut self, pos: [f32; 3], amount: f32) {
-        if let Some(idx) = self.idx_of(pos) {
-            self.grid[idx] += amount;
-        }
+        let idx = self.idx_of(pos);
+        self.grid[idx] += amount;
+    }
+
+    /// Per-axis stencil weights: isotropic diffusion in world units on
+    /// non-cubic voxels, with the total weight kept at `6·diffusion` so the
+    /// stability bound `diffusion < 1/6` is unchanged. Mirrors
+    /// `field_diffuse.wgsl`.
+    fn axis_weights(&self, diffusion: f32) -> [f32; 3] {
+        let inv2 = [0, 1, 2].map(|a| 1.0 / (self.cell_size(a) * self.cell_size(a)));
+        let norm = 3.0 * diffusion / (inv2[0] + inv2[1] + inv2[2]);
+        inv2.map(|v| v * norm)
     }
 
     /// 7-point Jacobi stencil + multiplicative decay; stable for
@@ -73,9 +79,8 @@ impl SmellField {
     /// over the interior `i ∈ [1, simd_end)`. Boundary cells (i=0 and
     /// i ∈ [simd_end, nx-1]) fall back to the scalar path — these are the
     /// only places where left/right wrap across the x-boundary is possible.
-    /// The sequential `((((l+r)+u)+d)+b)+f` add chain is preserved so the
-    /// SIMD result stays bit-identical with the scalar reference (no
-    /// `reduce_add` reordering).
+    /// SIMD and scalar evaluate the same per-axis expression in the same
+    /// order, so they stay bit-identical.
     pub fn step(&mut self, diffusion: f32, decay_per_sec: f32, dt: f32) {
         use wide::f32x8;
         let nx = self.resolution[0];
@@ -83,10 +88,11 @@ impl SmellField {
         let nz = self.resolution[2];
         let decay = (1.0 - decay_per_sec * dt).max(0.0);
         let plane = nx * ny;
+        let [wx, wy, wz] = self.axis_weights(diffusion);
         let grid = &self.grid;
-        let diffusion_v = f32x8::splat(diffusion);
+        let (wx_v, wy_v, wz_v) = (f32x8::splat(wx), f32x8::splat(wy), f32x8::splat(wz));
         let decay_v = f32x8::splat(decay);
-        let six_v = f32x8::splat(6.0);
+        let two_v = f32x8::splat(2.0);
         // Largest multiple-of-8 + 1 such that i+7 ≤ nx-2 (right read at i+8
         // must stay ≤ nx-1). For nx=64 → simd_end = 57, covering chunks at
         // i = 1, 9, …, 49.
@@ -125,7 +131,9 @@ impl SmellField {
                         let back = grid[back_row + i];
                         let front = grid[front_row + i];
                         let new = center
-                            + diffusion * (left + right + up + down + back + front - 6.0 * center);
+                            + wx * (left + right - 2.0 * center)
+                            + wy * (up + down - 2.0 * center)
+                            + wz * (back + front - 2.0 * center);
                         new * decay
                     };
                     scratch_plane[j * nx] = scalar_cell(0);
@@ -151,13 +159,11 @@ impl SmellField {
                             f32x8::new(grid[back_row + i..back_row + i + 8].try_into().unwrap());
                         let front =
                             f32x8::new(grid[front_row + i..front_row + i + 8].try_into().unwrap());
-                        let mut acc = left + right;
-                        acc += up;
-                        acc += down;
-                        acc += back;
-                        acc += front;
-                        acc -= six_v * center;
-                        let new = (center + diffusion_v * acc) * decay_v;
+                        let new = (center
+                            + wx_v * (left + right - two_v * center)
+                            + wy_v * (up + down - two_v * center)
+                            + wz_v * (back + front - two_v * center))
+                            * decay_v;
                         let arr: [f32; 8] = new.into();
                         scratch_plane[j * nx + i..j * nx + i + 8].copy_from_slice(&arr);
                         i += 8;
@@ -184,6 +190,7 @@ impl SmellField {
         let nz = self.resolution[2];
         let plane = nx * ny;
         let decay = (1.0 - decay_per_sec * dt).max(0.0);
+        let [wx, wy, wz] = self.axis_weights(diffusion);
         let grid = &self.grid;
         self.scratch
             .par_chunks_mut(plane)
@@ -222,7 +229,9 @@ impl SmellField {
                         let back = read(back_plane + j * nx + i);
                         let front = read(front_plane + j * nx + i);
                         let new = center
-                            + diffusion * (left + right + up + down + back + front - 6.0 * center);
+                            + wx * (left + right - 2.0 * center)
+                            + wy * (up + down - 2.0 * center)
+                            + wz * (back + front - 2.0 * center);
                         scratch_plane[j * nx + i] = new * decay;
                     }
                 }
@@ -231,7 +240,7 @@ impl SmellField {
     }
 
     pub fn sample(&self, pos: [f32; 3]) -> f32 {
-        self.idx_of(pos).map(|i| self.grid[i]).unwrap_or(0.0)
+        self.grid[self.idx_of(pos)]
     }
 
     pub fn grid_ref(&self) -> &[f32] {
@@ -247,20 +256,17 @@ impl SmellField {
         self.grid.copy_from_slice(data);
     }
 
-    /// 3D central differences at `pos ± epsilon` along each axis. Returns
-    /// `[d/dx, d/dy, d/dz]`. Out-of-bounds samples count as 0.
+    /// 3D central differences at `pos ± eps` along each axis, `eps` floored
+    /// at one voxel per axis: samples are nearest-voxel, so a narrower stencil
+    /// reads the same voxel twice and reports zero gradient. Returns
+    /// `[d/dx, d/dy, d/dz]`. Mirror of `sensor_gather.wgsl`.
     pub fn gradient_at(&self, pos: [f32; 3], epsilon: f32) -> [f32; 3] {
-        let f_xp = self.sample([pos[0] + epsilon, pos[1], pos[2]]);
-        let f_xm = self.sample([pos[0] - epsilon, pos[1], pos[2]]);
-        let f_yp = self.sample([pos[0], pos[1] + epsilon, pos[2]]);
-        let f_ym = self.sample([pos[0], pos[1] - epsilon, pos[2]]);
-        let f_zp = self.sample([pos[0], pos[1], pos[2] + epsilon]);
-        let f_zm = self.sample([pos[0], pos[1], pos[2] - epsilon]);
-        let inv = 1.0 / (2.0 * epsilon);
-        [
-            (f_xp - f_xm) * inv,
-            (f_yp - f_ym) * inv,
-            (f_zp - f_zm) * inv,
-        ]
+        [0, 1, 2].map(|a| {
+            let eps = epsilon.max(self.cell_size(a));
+            let (mut hi, mut lo) = (pos, pos);
+            hi[a] += eps;
+            lo[a] -= eps;
+            (self.sample(hi) - self.sample(lo)) / (2.0 * eps)
+        })
     }
 }

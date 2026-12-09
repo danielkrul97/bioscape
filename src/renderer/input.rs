@@ -1,11 +1,6 @@
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
-use bioscape::{
-    EventCalendar, MazeDifficulty, ShockScheduleConfig, SimClock, GENERATIONS_PER_EPOCH,
-    TICKS_PER_GENERATION, WORLD_HALF, WORLD_MAP_SEED,
-};
-use rand::rngs::StdRng;
-use rand::SeedableRng;
+use bioscape::{MazeDifficulty, ObstacleField, WORLD_HALF, WORLD_MAP_SEED};
 
 use super::components::{CellEntity, MazeWallEntity, SpikeEntity, StatsRoot, WorldMapOverlay};
 use super::gizmos::ShowVibration;
@@ -13,9 +8,10 @@ use super::godmode::{GodMenuRoot, GodMode, GodModeState};
 use super::material::BioMaterials;
 use super::resources::{
     CellEntityLookups, CellEntityPool, CellMesh, CellSlotMap, Clock, ContactProgress,
-    CoopFoodResource, EventCalendarResource, FoodDensityFactor, NextCellId, SimRng, SimWorld,
-    TickCounter, VisualMeshes,
+    CoopFoodResource, EventCalendarResource, FoodDensityFactor, GenHistory, NextCellId,
+    RestartRequest, SimRng, SimWorld, TickCounter, UiRequests, VisualMeshes,
 };
+use super::setup::{build_world, WorldSource};
 use super::sim_config::SimConfig;
 use super::visual::{spawn_cell_visual, CellVisualAssets};
 
@@ -125,41 +121,13 @@ pub(super) fn toggle_world_map_overlay(
     }
 }
 
-/// `KeyL` toggles the maze on the shared `World` (its `obstacles` are the
-/// source of truth): on → `rebuild_maze`
-/// (medium difficulty; the seed walks so each toggle gets a fresh layout) and
-/// one wall-voxel mesh per occupied voxel; off → `clear_maze` and despawn the
-/// walls. The GPU step / sensor / field shaders pick the change up from the
-/// world's own uploads.
-pub(super) fn toggle_maze_world(
-    keys: Res<ButtonInput<KeyCode>>,
-    mut sim_world: ResMut<SimWorld>,
-    walls: Query<Entity, With<MazeWallEntity>>,
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+/// One wall-voxel mesh per occupied voxel of `field`.
+pub(super) fn spawn_maze_walls(
+    field: &ObstacleField,
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
 ) {
-    if !keys.just_pressed(KeyCode::KeyL) {
-        return;
-    }
-    if sim_world.0.obstacles.is_some() {
-        info!("maze: off");
-        sim_world.0.clear_maze();
-        for entity in &walls {
-            commands.entity(entity).despawn();
-        }
-        return;
-    }
-    sim_world
-        .0
-        .rebuild_maze(MazeDifficulty::Medium, WORLD_MAP_SEED);
-    let Some(field) = sim_world.0.obstacles.as_ref() else {
-        return;
-    };
-    info!(
-        "maze: on (medium, {}×{} voxels, goal at [{:.0}, {:.0}])",
-        field.resolution[0], field.resolution[1], field.goal_position[0], field.goal_position[1]
-    );
     let cs = field.voxel_size();
     let half_z = WORLD_HALF[2];
     let wall_mesh = meshes.add(Cuboid::new(cs[0], cs[1], 2.0 * half_z).mesh());
@@ -188,11 +156,74 @@ pub(super) fn toggle_maze_world(
     }
 }
 
+/// `KeyL` toggles the maze on the shared `World` (its `obstacles` are the
+/// source of truth), an MCP `set_maze` request sets it explicitly: on →
+/// `rebuild_maze` (the key uses medium difficulty and a walking seed so each
+/// toggle gets a fresh layout) plus one wall-voxel mesh per occupied voxel;
+/// off → `clear_maze` and despawn the walls. The GPU step / sensor / field
+/// shaders pick the change up from the world's own uploads.
+pub(super) fn toggle_maze_world(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut requests: ResMut<UiRequests>,
+    mut sim_world: ResMut<SimWorld>,
+    mut sim_rng: ResMut<SimRng>,
+    walls: Query<Entity, With<MazeWallEntity>>,
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    let (target, seed, from_request) = if keys.just_pressed(KeyCode::KeyL) {
+        let next = if sim_world.0.obstacles.is_some() {
+            None
+        } else {
+            Some(MazeDifficulty::Medium)
+        };
+        (next, None, false)
+    } else if let Some(req) = requests.maze.take() {
+        (req.difficulty, req.seed, true)
+    } else {
+        return;
+    };
+    // A fused tick may be in flight; drain it so the rebuild lands on a
+    // consistent world.
+    sim_world.0.finish_pending_tick(&mut sim_rng.0);
+    for entity in &walls {
+        commands.entity(entity).despawn();
+    }
+    match target {
+        None => {
+            info!("maze: off");
+            sim_world.0.clear_maze();
+        }
+        Some(difficulty) => {
+            sim_world
+                .0
+                .rebuild_maze(difficulty, seed.unwrap_or(WORLD_MAP_SEED));
+            if let Some(field) = sim_world.0.obstacles.as_ref() {
+                info!(
+                    "maze: on ({}, {}×{} voxels, goal at [{:.0}, {:.0}])",
+                    difficulty.label(),
+                    field.resolution[0],
+                    field.resolution[1],
+                    field.goal_position[0],
+                    field.goal_position[1]
+                );
+                spawn_maze_walls(field, &mut commands, &mut meshes, &mut materials);
+            }
+        }
+    }
+    if from_request {
+        requests.maze_done += 1;
+    }
+}
+
 #[derive(SystemParam)]
 pub(super) struct RestartAssets<'w> {
     pub(super) cell_mesh: Res<'w, CellMesh>,
     pub(super) visual_meshes: Res<'w, VisualMeshes>,
     pub(super) materials: Res<'w, BioMaterials>,
+    pub(super) meshes: ResMut<'w, Assets<Mesh>>,
+    pub(super) std_materials: ResMut<'w, Assets<StandardMaterial>>,
 }
 
 #[derive(SystemParam)]
@@ -215,6 +246,8 @@ pub(super) struct RestartSimResources<'w> {
     pub(super) sim_rng: ResMut<'w, SimRng>,
     pub(super) event_calendar: ResMut<'w, EventCalendarResource>,
     pub(super) sim_config: Res<'w, SimConfig>,
+    pub(super) requests: ResMut<'w, UiRequests>,
+    pub(super) history: ResMut<'w, GenHistory>,
 }
 
 #[derive(SystemParam)]
@@ -225,21 +258,40 @@ pub(super) struct RestartEntities<'w, 's> {
     pub(super) walls: Query<'w, 's, Entity, With<MazeWallEntity>>,
 }
 
-/// `KeyR` restarts the simulation in place: despawn all entities, rebuild
-/// the shared `SimWorld` from `SimConfig` (matching the original startup),
-/// and respawn visual entities sized to the freshly-initialised world.
-/// Camera and time speed are preserved; the maze follows the config.
+/// `KeyR` (or an MCP restart / load request) restarts the simulation in
+/// place: despawn all entities, rebuild the shared `SimWorld` from
+/// `SimConfig` (matching the original startup) or a checkpoint, and respawn
+/// visual entities sized to the freshly-initialised world. Camera and time
+/// speed are preserved; the maze follows the config / checkpoint.
 pub(super) fn restart_simulation(
     keys: Res<ButtonInput<KeyCode>>,
     mut commands: Commands,
     entities: RestartEntities,
-    assets: RestartAssets,
+    mut assets: RestartAssets,
     mut registries: RestartRegistries,
     mut sim_res: RestartSimResources,
 ) {
-    if !keys.just_pressed(KeyCode::KeyR) {
+    let request = sim_res.requests.restart.take();
+    if !keys.just_pressed(KeyCode::KeyR) && request.is_none() {
         return;
     }
+    let from_request = request.is_some();
+    let source = match request {
+        Some(RestartRequest::Checkpoint(path)) => WorldSource::Checkpoint(path),
+        Some(RestartRequest::Fresh) | None => WorldSource::Fresh,
+    };
+    // Build first so a failed load leaves the running world untouched.
+    let built = match build_world(&sim_res.sim_config, &source) {
+        Ok(built) => built,
+        Err(e) => {
+            error!("sim: restart failed ({e})");
+            if from_request {
+                sim_res.requests.last_restart_error = Some(e);
+                sim_res.requests.restart_done += 1;
+            }
+            return;
+        }
+    };
 
     for entity in &entities.cells {
         commands.entity(entity).despawn();
@@ -254,7 +306,7 @@ pub(super) fn restart_simulation(
         commands.entity(entity).despawn();
     }
 
-    sim_res.clock.0 = SimClock::new(TICKS_PER_GENERATION, GENERATIONS_PER_EPOCH);
+    sim_res.clock.0 = built.world.clock;
     *sim_res.tick_counter = TickCounter::default();
     sim_res.food_density.0 = 1.0;
     sim_res.contact_progress.0.clear();
@@ -264,6 +316,7 @@ pub(super) fn restart_simulation(
     sim_res.lookups.entity_to_idx.clear();
     sim_res.lookups.positions_by_idx.clear();
     sim_res.god.state = GodModeState::Idle;
+    sim_res.history.clear();
     registries.slot_map.slot_to_entity.clear();
     registries.slot_map.entity_to_slot.clear();
     // R-press despawns all CellEntity (including hidden+pooled ones), so any
@@ -273,61 +326,39 @@ pub(super) fn restart_simulation(
     // slot_map so the post-restart world starts with a fresh entity pool.
     registries.pool.free_cells.clear();
 
-    let config: &SimConfig = &sim_res.sim_config;
-    let mut new_sim_rng = StdRng::seed_from_u64(config.seed);
-    let shocks_mean_gens: u32 = std::env::var("BIOSCAPE_SHOCKS_MEAN_GENS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let shock_cfg = if shocks_mean_gens > 0 {
-        ShockScheduleConfig {
-            mean_gens_between: shocks_mean_gens,
-            ..Default::default()
-        }
-    } else {
-        ShockScheduleConfig::default()
-    };
-    let new_calendar = EventCalendar::generate(config.seed, &shock_cfg, 1_000_000);
-    let mut new_world = bioscape::sim::World::new_with_maze(
-        &mut new_sim_rng,
-        config.resolved_map_seed(),
-        config.resolved_mating_radius(),
-        config.resolved_initial_cells(),
-        config.resolved_max_population(),
-        new_calendar.clone(),
-        config.resolved_maze(),
-    );
-    let izh_frac = config.initial_izhikevich_frac.clamp(0.0, 1.0);
-    if izh_frac > 0.0 {
-        let target = (izh_frac * new_world.cells.len() as f32).round() as usize;
-        for cell in new_world.cells.iter_mut().take(target) {
-            cell.genome.neuron_model = bioscape::NeuronModel::Izhikevich;
-        }
-    }
-    if let Err(e) = new_world.init_gpu_full() {
-        panic!("sim: restart init_gpu_full failed ({e})");
-    }
-
-    registries.next_id.0 = new_world.cells.len() as u64;
+    registries.next_id.0 = built.world.next_cell_id;
 
     let visual_assets = CellVisualAssets {
         cell_mesh: &assets.cell_mesh.0,
-        bristle_mesh: &assets.visual_meshes.bristle,
+        meshes: &assets.visual_meshes,
         materials: &assets.materials,
     };
-    for cell in &new_world.cells {
+    for cell in &built.world.cells {
         let entity = spawn_cell_visual(&mut commands, &visual_assets, cell);
         registries.slot_map.allocate(entity);
     }
+    if let Some(field) = built.world.obstacles.as_ref() {
+        spawn_maze_walls(
+            field,
+            &mut commands,
+            &mut assets.meshes,
+            &mut assets.std_materials,
+        );
+    }
 
-    let new_cell_count = new_world.cells.len();
-    let new_food_count = new_world.foods.len();
-    sim_res.sim_world.0 = new_world;
-    sim_res.sim_rng.0 = new_sim_rng;
-    sim_res.event_calendar.0 = new_calendar;
+    let new_cell_count = built.world.cells.len();
+    let new_food_count = built.world.foods.len();
+    let generation = built.world.clock.generation;
+    sim_res.sim_world.0 = built.world;
+    sim_res.sim_rng.0 = built.rng;
+    sim_res.event_calendar.0 = built.calendar;
+    if from_request {
+        sim_res.requests.last_restart_error = None;
+        sim_res.requests.restart_done += 1;
+    }
 
     info!(
-        "sim: restarted (seed={}, sim cells={}, sim food={})",
-        config.seed, new_cell_count, new_food_count
+        "sim: restarted (seed={}, sim cells={}, sim food={}, gen={})",
+        sim_res.sim_config.seed, new_cell_count, new_food_count, generation
     );
 }

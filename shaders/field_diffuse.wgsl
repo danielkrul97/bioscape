@@ -113,7 +113,18 @@ fn diffuse(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (obstacle_mask[idx_front] != 0u) { front = center; }
     }
 
-    var new_val = center + params.diffusion * (left + right + up + down + back + front - 6.0 * center);
+    // Per-axis weights make diffusion isotropic in world units on non-cubic
+    // voxels; the total stays 6·diffusion, so the 1/6 stability bound holds.
+    let inv2 = vec3<f32>(
+        1.0 / (params.cell_size_x * params.cell_size_x),
+        1.0 / (params.cell_size_y * params.cell_size_y),
+        1.0 / (params.cell_size_z * params.cell_size_z),
+    );
+    let w = inv2 * (3.0 * params.diffusion / (inv2.x + inv2.y + inv2.z));
+    var new_val = center
+        + w.x * (left + right - 2.0 * center)
+        + w.y * (up + down - 2.0 * center)
+        + w.z * (back + front - 2.0 * center);
 
     // Sprint 202 — upwind advection: `c_new -= dt · (v · ∇c)`. Approximate
     // the gradient with the same six neighbors already read above by picking
@@ -128,10 +139,12 @@ fn diffuse(@builtin(global_invocation_id) gid: vec3<u32>) {
         let up_x = select(right, left, v.x >= 0.0);
         let up_y = select(down, up, v.y >= 0.0);
         let up_z = select(front, back, v.z >= 0.0);
+        // |cfl|: the upstream neighbour already carries the sign of v; a signed
+        // cfl would advect negative flow downstream (and anti-diffuse).
         new_val = new_val
-            - cfl_x * (center - up_x)
-            - cfl_y * (center - up_y)
-            - cfl_z * (center - up_z);
+            - abs(cfl_x) * (center - up_x)
+            - abs(cfl_y) * (center - up_y)
+            - abs(cfl_z) * (center - up_z);
     }
 
     grid_out[idx] = bitcast<u32>(new_val * params.decay);

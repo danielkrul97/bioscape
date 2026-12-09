@@ -6,7 +6,7 @@
 use bevy::prelude::*;
 use bevy::ui::FocusPolicy;
 use bioscape::{Cell, CoopFood, Food, FoodKind, ShockEvent, ShockKind, WORLD_HALF};
-use rand::Rng;
+use rand::RngExt;
 
 use super::resources::{SimRng, SimWorld, WorldExtent};
 use super::visual::theme::VisualTheme;
@@ -453,7 +453,7 @@ fn spawn_food_cluster(
     radius: f32,
     kind: FoodKind,
     half: [f32; 3],
-    rng: &mut impl Rng,
+    rng: &mut impl RngExt,
 ) {
     for _ in 0..count {
         let dx = rng.random_range(-radius..radius);

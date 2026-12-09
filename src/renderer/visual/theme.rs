@@ -1,12 +1,17 @@
 //! Dark (darkfield) vs. light (brightfield) look. The shader reads the
 //! theme from the shared materials' `emissive.r` (0 = dark, 1 = light), so a
 //! switch only rewrites three material assets, the clear color, the fog
-//! and the bloom strength.
+//! and the camera's lens look (tonemapping, bloom, vignette, aberration).
 
 use bevy::pbr::DistanceFog;
-use bevy::post_process::bloom::Bloom;
+use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
+use bevy::post_process::effect_stack::{ChromaticAberration, Vignette};
 use bevy::prelude::*;
-use bevy::render::view::Tonemapping;
+use bevy::render::view::{ColorGrading, ColorGradingGlobal, Tonemapping};
+
+/// three.js ACESFilmic multiplies by exposure / 0.6 before the same fit as
+/// Bevy's AcesFitted; the design reference used exposure 0.9: log2(1.5).
+const DARK_EXPOSURE_EV: f32 = 0.585;
 
 use super::super::material::{BioMaterial, BioMaterials};
 
@@ -54,19 +59,70 @@ impl VisualTheme {
         }
     }
 
-    /// The filmic curve suits the darkfield glow; brightfield wants its
-    /// paper white to stay white, which TonyMcMapface would grey out.
+    /// ACES gives the darkfield glow its contrast and hot highlights;
+    /// brightfield wants its paper white to stay white.
     pub(crate) fn tonemapping(self) -> Tonemapping {
         match self {
-            Self::Dark => Tonemapping::TonyMcMapface,
+            Self::Dark => Tonemapping::AcesFitted,
             Self::Light => Tonemapping::None,
         }
     }
 
     pub(crate) fn bloom_intensity(self) -> f32 {
         match self {
-            Self::Dark => 0.08,
+            Self::Dark => 0.22,
             Self::Light => 0.02,
+        }
+    }
+
+    /// Only highlights bloom, so the dark water around the cells stays clean.
+    pub(crate) fn bloom(self) -> Bloom {
+        Bloom {
+            intensity: self.bloom_intensity(),
+            prefilter: BloomPrefilter {
+                threshold: 0.6,
+                threshold_softness: 0.5,
+            },
+            composite_mode: BloomCompositeMode::Additive,
+            ..Bloom::NATURAL
+        }
+    }
+
+    pub(crate) fn color_grading(self) -> ColorGrading {
+        let exposure = match self {
+            Self::Dark => DARK_EXPOSURE_EV,
+            Self::Light => 0.0,
+        };
+        ColorGrading {
+            global: ColorGradingGlobal {
+                exposure,
+                ..default()
+            },
+            ..default()
+        }
+    }
+
+    /// Microscope-lens falloff and color fringing; zero intensity turns the
+    /// pass off entirely.
+    pub(crate) fn vignette(self) -> Vignette {
+        Vignette {
+            intensity: match self {
+                Self::Dark => 0.55,
+                Self::Light => 0.0,
+            },
+            radius: 0.8,
+            smoothness: 2.0,
+            ..default()
+        }
+    }
+
+    pub(crate) fn chromatic_aberration(self) -> ChromaticAberration {
+        ChromaticAberration {
+            intensity: match self {
+                Self::Dark => 0.006,
+                Self::Light => 0.0,
+            },
+            ..default()
         }
     }
 
@@ -90,7 +146,17 @@ pub(crate) fn apply_theme(
     materials: Res<BioMaterials>,
     mut assets: ResMut<Assets<BioMaterial>>,
     mut clear: ResMut<ClearColor>,
-    camera: Single<(&mut DistanceFog, &mut Bloom, &mut Tonemapping), With<Camera3d>>,
+    camera: Single<
+        (
+            &mut DistanceFog,
+            &mut Bloom,
+            &mut Tonemapping,
+            &mut ColorGrading,
+            &mut Vignette,
+            &mut ChromaticAberration,
+        ),
+        With<Camera3d>,
+    >,
 ) {
     if !theme.is_changed() {
         return;
@@ -105,10 +171,14 @@ pub(crate) fn apply_theme(
     }
     debug!("theme: {} materials updated", touched);
     clear.0 = theme.background();
-    let (mut fog, mut bloom, mut tonemapping) = camera.into_inner();
+    let (mut fog, mut bloom, mut tonemapping, mut grading, mut vignette, mut aberration) =
+        camera.into_inner();
     fog.color = theme.background();
-    bloom.intensity = theme.bloom_intensity();
+    *bloom = theme.bloom();
     tonemapping.set_if_neq(theme.tonemapping());
+    *grading = theme.color_grading();
+    *vignette = theme.vignette();
+    *aberration = theme.chromatic_aberration();
     info!("theme: {}", theme.label());
 }
 
@@ -159,5 +229,8 @@ mod tests {
             VisualTheme::Light.tonemapping(),
             VisualTheme::Dark.tonemapping()
         );
+        assert_eq!(VisualTheme::Light.vignette().intensity, 0.0);
+        assert_eq!(VisualTheme::Light.chromatic_aberration().intensity, 0.0);
+        assert!(VisualTheme::Dark.vignette().intensity > 0.0);
     }
 }

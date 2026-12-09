@@ -57,6 +57,12 @@ struct StepParams {
     thermal_res_x: u32,
     thermal_res_y: u32,
     thermal_res_z: u32,
+    // ClimateShift shocks (`climate_shock_gpu_terms`): global offset plus
+    // localized events packed as (cx, cy, radius, peak offset).
+    climate_global: f32,
+    climate_local_count: u32,
+    cell_radius_const: f32,
+    climate_local: array<vec4<f32>, 4>,
 }
 
 @group(0) @binding(0) var<uniform> params: StepParams;
@@ -86,6 +92,7 @@ struct StepParams {
 // Sprint 203 — Kleiber's-law exponent for body maintenance. Mirror of
 // `params::physics::BODY_COST_EXPONENT`; keep in sync for CPU/GPU parity.
 const BODY_COST_EXPONENT: f32 = 0.75;
+const TAU: f32 = 6.283185307;
 
 // Wrap a world coordinate into [0, 2·half) before bucketing: signed `%` with a
 // negative dividend is not portable across GPU stacks, so the index is made
@@ -95,6 +102,23 @@ fn wrapped_axis_index(pos_axis: f32, half: f32, inv_cell: f32, n: i32) -> i32 {
     let shifted = pos_axis + half;
     let wrapped = shifted - floor(shifted / w) * w;
     return clamp(i32(floor(wrapped * inv_cell)), 0, n - 1);
+}
+
+// Mirror of CPU `climate_shock_offset`: smoothstep falloff over toroidal xy.
+fn climate_offset_at(p: vec2<f32>) -> f32 {
+    var total = params.climate_global;
+    let span = 2.0 * vec2<f32>(params.world_half_x, params.world_half_y);
+    for (var e: u32 = 0u; e < params.climate_local_count; e = e + 1u) {
+        let ev = params.climate_local[e];
+        var d = p - ev.xy;
+        d = d - span * round(d / span);
+        let dist = length(d);
+        if (dist < ev.z) {
+            let t = clamp(1.0 - dist / ev.z, 0.0, 1.0);
+            total = total + ev.w * t * t * (3.0 - 2.0 * t);
+        }
+    }
+    return total;
 }
 
 @compute @workgroup_size(64)
@@ -136,19 +160,28 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
     let attack = aux_i.w;
 
     pos = pos + vel * dt;
+    // Kept in [−π, π): GPU sin/cos lose accuracy far outside it.
     heading = heading + ang_vel * dt;
+    heading = heading - TAU * floor((heading + 0.5 * TAU) / TAU);
     if (is_3d) {
         vel.z = vel.z - params.gravity * dt;
     }
     pitch = clamp(pitch + pitch_vel * dt, -params.pitch_clamp, params.pitch_clamp);
+    // A pinned pitch must not keep winding up velocity into the stop.
+    if (abs(pitch) >= params.pitch_clamp && pitch * pitch_vel > 0.0) {
+        pitch_vel = 0.0;
+    }
 
     let cp = cos(pitch);
     let fwd = vec3<f32>(cos(heading) * cp, sin(heading) * cp, sin(pitch));
     let v_par = dot(vel, fwd);
     let v_perp = vel - v_par * fwd;
-    let v_perp_mag = length(v_perp);
-    let drag_par_factor = params.drag * abs(v_par) * body_w * dt;
-    let drag_perp_factor = params.drag * v_perp_mag * body_l * dt;
+    // Quadratic drag scales with the full speed; each component only picks
+    // the cross-section it sweeps, so a symmetric body drags the same at any
+    // angle to its heading.
+    let speed = length(vel);
+    let drag_par_factor = params.drag * speed * body_w * dt;
+    let drag_perp_factor = params.drag * speed * body_l * dt;
     let new_v_par = v_par - drag_par_factor * v_par;
     let new_v_perp = v_perp - drag_perp_factor * v_perp;
     vel = new_v_par * fwd + new_v_perp;
@@ -168,7 +201,7 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
         let base = params.thermal_bottom + (params.thermal_top - params.thermal_bottom) * norm;
         let seasonal_offset = params.thermal_seasonal_amp * params.thermal_seasonal_sin;
         let diurnal_offset = params.thermal_diurnal_amp * norm * params.thermal_diurnal_sin;
-        var temp = base + seasonal_offset + diurnal_offset;
+        var temp = base + seasonal_offset + diurnal_offset + climate_offset_at(pos.xy);
         // Sprint 202: nearest-voxel sample of the advected thermal pert field.
         if (params.thermal_pert_active != 0u) {
             let nx = params.thermal_res_x;
@@ -236,9 +269,18 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
             pos.y = p - floor(p / wy) * wy - params.world_half_y;
         }
     }
-    if (is_3d && abs(pos.z) > params.world_half_z) {
-        vel.z = -vel.z;
-        pos.z = clamp(pos.z, -params.world_half_z, params.world_half_z);
+    // The body (not just its centre) stays inside the floor/ceiling — its
+    // vertical extent includes the pitch tilt; only velocity still heading out
+    // is reflected.
+    if (is_3d) {
+        let extent_z = length(vec2<f32>(body_l * sin(pitch), body_h * cp));
+        let wall_z = max(params.world_half_z - params.cell_radius_const * extent_z, 0.0);
+        if (abs(pos.z) > wall_z) {
+            if (pos.z * vel.z > 0.0) {
+                vel.z = -vel.z;
+            }
+            pos.z = clamp(pos.z, -wall_z, wall_z);
+        }
     }
 
     // Wave 4 maze collision_push: mirror of `Cell::apply_obstacle_collision`.
@@ -247,7 +289,7 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Damage to `damage_accum` is NOT written here (binding budget) — CPU/GPU
     // diverge in the brain's wall-bump signal but motion stays identical.
     if (params.maze_active != 0u && params.maze_res_x > 0u && params.maze_res_y > 0u) {
-        let radius = max((body_l + body_w + body_h) / 3.0, 2.5);
+        let radius = max(params.cell_radius_const * (body_l + body_w + body_h) / 3.0, 2.5);
         let cs_x = (2.0 * params.world_half_x) / f32(params.maze_res_x);
         let cs_y = (2.0 * params.world_half_y) / f32(params.maze_res_y);
         let xi_f = floor((pos.x + params.world_half_x) / cs_x);

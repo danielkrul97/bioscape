@@ -1,5 +1,5 @@
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 
 use super::*;
 
@@ -48,6 +48,7 @@ fn dummy_brain() -> Brain {
 
 fn dummy_genome() -> Genome {
     Genome {
+        align_gain: 0.0,
         max_speed: 60.0,
         color_hue: 0.0,
         vision_radius: 40.0,
@@ -92,6 +93,7 @@ fn dummy_genome() -> Genome {
 
 fn zero_cfg() -> MutationConfig {
     MutationConfig {
+        sigma_align_gain: 0.0,
         sigma_speed: 0.0,
         sigma_hue: 0.0,
         sigma_vision: 0.0,
@@ -137,6 +139,7 @@ fn zero_cfg() -> MutationConfig {
 fn mutation_with_zero_sigma_is_identity() {
     let mut rng = rand::rng();
     let g = Genome {
+        align_gain: 0.0,
         max_speed: 50.0,
         color_hue: 120.0,
         vision_radius: 40.0,
@@ -214,6 +217,7 @@ fn mutation_keeps_genes_in_valid_ranges() {
     let mut rng = rand::rng();
     let g = dummy_genome();
     let cfg = MutationConfig {
+        sigma_align_gain: 0.0,
         sigma_speed: 100.0,
         sigma_hue: 1000.0,
         sigma_vision: 100.0,
@@ -1005,7 +1009,7 @@ fn base_cell() -> Cell {
 fn division_child_is_clonal_with_single_birth_energy() {
     let mut rng = StdRng::seed_from_u64(4113);
     let parent = base_cell();
-    let child = crate::make_division_child_no_brain(&parent, &mut rng, 777);
+    let child = crate::make_division_child_no_brain(&parent, &mut rng, 777, &MUTATION_CONFIG);
     // Single-parent birth: one birth_energy donation (not two), clone inherits
     // the parent's lineage + species.
     assert_eq!(child.energy, parent.genome.birth_energy);
@@ -1193,6 +1197,7 @@ fn try_eat_outside_radius_returns_false_and_keeps_energy() {
 fn crossover_picks_genes_from_either_parent() {
     let mut rng = rand::rng();
     let a = Genome {
+        align_gain: 0.0,
         max_speed: 30.0,
         color_hue: 10.0,
         vision_radius: 20.0,
@@ -1231,6 +1236,7 @@ fn crossover_picks_genes_from_either_parent() {
         reward_weights: REWARD_WEIGHT_DEFAULTS,
     };
     let b = Genome {
+        align_gain: 0.0,
         max_speed: 90.0,
         color_hue: 200.0,
         vision_radius: 80.0,
@@ -1370,6 +1376,33 @@ fn world_map_sample_xy_wraps_z_clamps() {
     assert!((0.0..=1.0).contains(&above));
     assert!((0.0..=1.0).contains(&below));
     assert!((0.0..=1.0).contains(&inside));
+}
+
+#[test]
+fn world_map_is_seamless_across_xy_wrap() {
+    let m = WorldMap::new([64, 32, 4], [8, 4, 2], [960.0, 540.0, 100.0], 11);
+    let (nx, ny) = (64, 32);
+    let f = m.field();
+    let at = |i: usize, j: usize| f[j * nx + i];
+    let mut interior = 0.0_f32;
+    for j in 0..ny {
+        for i in 0..nx - 1 {
+            interior = interior.max((at(i + 1, j) - at(i, j)).abs());
+        }
+    }
+    for i in 0..nx {
+        for j in 0..ny - 1 {
+            interior = interior.max((at(i, j + 1) - at(i, j)).abs());
+        }
+    }
+    for j in 0..ny {
+        let seam = (at(0, j) - at(nx - 1, j)).abs();
+        assert!(seam <= interior + 1e-6, "x seam {seam} > interior {interior}");
+    }
+    for i in 0..nx {
+        let seam = (at(i, 0) - at(i, ny - 1)).abs();
+        assert!(seam <= interior + 1e-6, "y seam {seam} > interior {interior}");
+    }
 }
 
 #[test]
@@ -1848,6 +1881,66 @@ fn anisotropic_drag_isotropic_when_axes_equal() {
 }
 
 #[test]
+fn symmetric_body_drags_the_same_at_any_angle_to_its_heading() {
+    let physics = PhysicsConfig {
+        drag: 0.01,
+        angular_drag: 0.0,
+        energy_cost_per_v_sq: 0.0,
+        angular_energy_cost: 0.0,
+        vision_cost_per_radius: 0.0,
+        body_cost_factor: 0.0,
+        thermal_optimum_penalty: 0.0,
+    };
+    let speed_after = |angle: f32| {
+        let mut cell = base_cell();
+        cell.phenotype.body_length = 1.0;
+        cell.phenotype.body_width = 1.0;
+        cell.velocity = [10.0 * angle.cos(), 10.0 * angle.sin(), 0.0];
+        cell.step(1.0, [1000.0, 1000.0, 0.0], 0, 0, &physics);
+        cell.velocity[0].hypot(cell.velocity[1])
+    };
+    let head_on = speed_after(0.0);
+    let oblique = speed_after(std::f32::consts::FRAC_PI_4);
+    assert!((head_on - oblique).abs() < 1e-4, "head-on {head_on} vs 45° {oblique}");
+}
+
+#[test]
+fn floor_keeps_the_body_inside_and_reflects_only_outward_motion() {
+    let physics = PhysicsConfig {
+        drag: 0.0,
+        angular_drag: 0.0,
+        energy_cost_per_v_sq: 0.0,
+        angular_energy_cost: 0.0,
+        vision_cost_per_radius: 0.0,
+        body_cost_factor: 0.0,
+        thermal_optimum_penalty: 0.0,
+    };
+    let half = [1000.0, 1000.0, 100.0];
+    let floor = -(half[2] - CELL_RADIUS * base_cell().phenotype.body_height);
+    let mut sinking = base_cell();
+    sinking.position = [0.0, 0.0, floor + 0.1];
+    sinking.velocity = [0.0, 0.0, -30.0];
+    sinking.step(1.0 / 60.0, half, 0, 0, &physics);
+    assert!((sinking.position[2] - floor).abs() < 1e-3, "z {}", sinking.position[2]);
+    assert!(sinking.velocity[2] > 0.0);
+    // Pushed below the floor while already rising: keep rising.
+    let mut rising = base_cell();
+    rising.position = [0.0, 0.0, -half[2] - 1.0];
+    rising.velocity = [0.0, 0.0, 30.0];
+    rising.step(1.0 / 60.0, half, 0, 0, &physics);
+    assert!(rising.velocity[2] > 0.0, "vz {}", rising.velocity[2]);
+    // A long body pitched nose-down reaches further down than its height.
+    let mut tilted = base_cell();
+    (tilted.phenotype.body_length, tilted.phenotype.body_height) = (4.0, 0.3);
+    tilted.pitch = -crate::PITCH_LIMIT;
+    tilted.position = [0.0, 0.0, -half[2]];
+    tilted.step(1.0 / 60.0, half, 0, 0, &physics);
+    let reach = CELL_RADIUS * (4.0 * crate::PITCH_LIMIT.sin()).hypot(0.3 * crate::PITCH_LIMIT.cos());
+    let lowest = tilted.position[2] - reach;
+    assert!((lowest + half[2]).abs() < 1e-3, "tip at {lowest}, floor {}", -half[2]);
+}
+
+#[test]
 fn spike_bonus_only_when_target_in_front_cone() {
     let mut cell = base_cell();
     cell.position = [0.0, 0.0, 0.0];
@@ -2079,42 +2172,6 @@ fn max_axis_returns_largest_dimension() {
 }
 
 #[test]
-fn shell_absorbs_predation_drain() {
-    // shell=1.0, ABSORB_PER_TICK=2.0, dt=1 → absorbed 2.0; raw damage 3.0
-    // → damage_accum after = 1.0.
-    let mut cell = base_cell();
-    cell.phenotype.shell_thickness = 1.0;
-    cell.damage_accum = PREDATION_DRAIN_PER_TICK; // = 3.0
-    cell.apply_shell_absorb(1.0);
-    let expected = PREDATION_DRAIN_PER_TICK - 1.0 * SHELL_ABSORB_PER_TICK;
-    assert!(
-        (cell.damage_accum - expected).abs() < 1e-5,
-        "got {}, expected {}",
-        cell.damage_accum,
-        expected
-    );
-}
-
-#[test]
-fn shell_zero_no_effect() {
-    let mut cell = base_cell();
-    cell.phenotype.shell_thickness = 0.0;
-    cell.damage_accum = 2.5;
-    cell.apply_shell_absorb(1.0);
-    assert_eq!(cell.damage_accum, 2.5);
-}
-
-#[test]
-fn shell_does_not_absorb_below_zero() {
-    // Big shell, small damage → clamp to 0, ne na negative.
-    let mut cell = base_cell();
-    cell.phenotype.shell_thickness = MAX_SHELL_THICKNESS;
-    cell.damage_accum = 1.0;
-    cell.apply_shell_absorb(1.0);
-    assert_eq!(cell.damage_accum, 0.0);
-}
-
-#[test]
 fn shell_cost_scales_linearly() {
     let mut cell = base_cell();
     cell.phenotype.shell_thickness = 1.0;
@@ -2142,6 +2199,7 @@ fn shell_mutation_clamps_to_range() {
     let mut rng = rand::rng();
     let g = dummy_genome();
     let cfg = MutationConfig {
+        sigma_align_gain: 0.0,
         sigma_speed: 0.0,
         sigma_hue: 0.0,
         sigma_vision: 0.0,
@@ -2368,7 +2426,7 @@ fn child_starts_with_zero_age_and_cooldown() {
     let g = dummy_genome();
     let cell_a = Cell::from_genome(&mut rng, g, [100.0, 100.0, 0.0], 0, 0, 1);
     let cell_b = Cell::from_genome(&mut rng, g, [100.0, 100.0, 0.0], 0, 0, 2);
-    let child = make_mating_child(&cell_a, &cell_b, &mut rng, 3);
+    let child = make_mating_child(&cell_a, &cell_b, &mut rng, 3, &MUTATION_CONFIG);
     assert_eq!(child.age, 0);
     assert_eq!(child.reproduce_cooldown_ticks, 0);
 }
@@ -2640,6 +2698,29 @@ fn bond_damping_never_reverses_relative_velocity() {
 }
 
 #[test]
+fn overlapping_closing_bond_leaves_damping_to_contact() {
+    let w = bond_inv_mass(1, 0.5, 1, 0.5);
+    let closing = bond_impulse(BOND_STIFFNESS, BOND_DAMPING, -1.0, -10.0, w, BOND_TEST_DT);
+    assert_eq!(closing, 0.0, "contact damping already stops a closing overlap");
+    let separating = bond_impulse(BOND_STIFFNESS, BOND_DAMPING, -1.0, 10.0, w, BOND_TEST_DT);
+    assert!(separating < 0.0, "separation inside contact is still damped");
+}
+
+#[test]
+fn pitch_velocity_stops_at_the_pitch_limit() {
+    let limit = PITCH_LIMIT;
+    let mut c = base_cell();
+    c.pitch = limit;
+    c.pitch_velocity = 2.0;
+    c.step(1.0 / 60.0, WORLD_HALF, 0, 0, &crate::genetics::PHYSICS_CONFIG);
+    assert_eq!(c.pitch, limit);
+    assert_eq!(c.pitch_velocity, 0.0, "pinned pitch kept winding up velocity");
+    c.pitch_velocity = -2.0;
+    c.step(1.0 / 60.0, WORLD_HALF, 0, 0, &crate::genetics::PHYSICS_CONFIG);
+    assert!(c.pitch < limit, "pitch must leave the stop at once");
+}
+
+#[test]
 fn bond_tears_at_once_past_break_factor() {
     let contact = 10.0;
     assert_eq!(
@@ -2789,7 +2870,7 @@ fn mating_child_spawns_near_bonded_parent() {
     // Force child adhesion=3 by making both parents have type 3 →
     // crossover deterministic na typu (pre-mutation), mutation sice může
     // flipnout, ale 5% rate × seed 123 to nestane (test verifuje deterministic).
-    let child = make_mating_child(&a, &b, &mut rng, 42);
+    let child = make_mating_child(&a, &b, &mut rng, 42, &MUTATION_CONFIG);
     // Child adhesion mohl mutovat, ale spawn pozice byla rozhodnuta podle
     // child.genome.adhesion_type. Pokud child má type 3, spawn by měl
     // být blízko a (jediný bonded). Pokud mutoval, jeden z parents stejně
@@ -2817,7 +2898,7 @@ fn mating_child_spawns_at_midpoint_when_neither_parent_bonded() {
     a.position = [100.0, 100.0, 0.0];
     b.position = [-100.0, -100.0, 0.0];
     // Žádný bond → midpoint (0, 0, 0).
-    let child = make_mating_child(&a, &b, &mut rng, 42);
+    let child = make_mating_child(&a, &b, &mut rng, 42, &MUTATION_CONFIG);
     assert!(
         child.position[0].abs() < 1e-3 && child.position[1].abs() < 1e-3,
         "child spawn pozice měla být midpoint (0, 0), got {:?}",
@@ -3375,8 +3456,8 @@ fn izhikevich_strong_input_drives_spiking_over_multiple_ticks() {
     for _ in 0..20 {
         let (hidden, _) = brain.forward_izhikevich_with_state(&inputs, 0, 0.0);
         for h in hidden.iter().take(h_n) {
-            // spike_count = (h + 1) × IZH_SUBSTEPS / 2; sum across neurons.
-            let spikes = (((h + 1.0) * IZH_SUBSTEPS as f32 / 2.0).round()) as u32;
+            // spike_count = (h + 1) × IZH_FULL_SCALE_SPIKES / 2 (saturating).
+            let spikes = (((h + 1.0) * IZH_FULL_SCALE_SPIKES / 2.0).round()) as u32;
             total_spikes += spikes;
         }
     }
@@ -3385,6 +3466,29 @@ fn izhikevich_strong_input_drives_spiking_over_multiple_ticks() {
         "expected at least 1 spike per neuron over 20 ticks at strong input, got {}",
         total_spikes
     );
+}
+
+#[test]
+fn izhikevich_moderate_current_spans_hidden_range() {
+    // Brains produce currents of order 10–20; the hidden layer must move well
+    // off its silent floor there (with a 32-spike full scale it sat at −0.96).
+    let mut brain = dummy_brain();
+    let h_n = brain.hidden_n as usize;
+    for i in 0..h_n {
+        brain.b1[i] = 20.0;
+    }
+    let inputs = [0.0_f32; BRAIN_INPUTS];
+    let ticks = 200;
+    let mut sum = 0.0_f32;
+    for t in 0..ticks {
+        let (hidden, _) = brain.forward_izhikevich_with_state(&inputs, t, 0.0);
+        sum += hidden[0];
+    }
+    let mean = sum / ticks as f32;
+    assert!(mean > -0.6, "mean hidden at I=20 stuck near silence: {mean}");
+    assert_eq!(izhikevich_activation(0), -1.0);
+    assert_eq!(izhikevich_activation(1), 0.0);
+    assert_eq!(izhikevich_activation(32), 1.0);
 }
 
 #[test]

@@ -220,6 +220,7 @@ fn tick_start_records_instant_and_tick_end_increments_counter() {
     let mut app = App::new();
     app.init_resource::<TickCounter>();
     app.init_resource::<Time<Fixed>>();
+    app.init_resource::<Time<Virtual>>();
     app.add_systems(Startup, (tick_start, tick_end).chain());
     app.update();
 
@@ -229,7 +230,7 @@ fn tick_start_records_instant_and_tick_end_increments_counter() {
     assert!(counter.sim_ms_this_frame >= 0.0);
 }
 
-fn overstep_after_tick_end(sim_ms_before: f64) -> Duration {
+fn overstep_after_tick_end(sim_ms_before: f64, speed: f32) -> Duration {
     use bevy::app::App;
     use bevy::prelude::*;
 
@@ -241,6 +242,9 @@ fn overstep_after_tick_end(sim_ms_before: f64) -> Duration {
     let mut fixed = Time::<Fixed>::default();
     fixed.accumulate_overstep(Duration::from_millis(100));
     app.insert_resource(fixed);
+    let mut virtual_time = Time::<Virtual>::default();
+    virtual_time.set_relative_speed(speed);
+    app.insert_resource(virtual_time);
     app.add_systems(Startup, tick_end);
     app.update();
     app.world().resource::<Time<Fixed>>().overstep()
@@ -250,14 +254,87 @@ fn overstep_after_tick_end(sim_ms_before: f64) -> Duration {
 fn tick_end_discards_overstep_once_frame_budget_is_spent() {
     use super::config::SIM_BUDGET_MS_PER_FRAME;
     assert_eq!(
-        overstep_after_tick_end(SIM_BUDGET_MS_PER_FRAME),
+        overstep_after_tick_end(SIM_BUDGET_MS_PER_FRAME, 1.0),
         Duration::ZERO
     );
 }
 
 #[test]
-fn tick_end_keeps_overstep_within_frame_budget() {
-    assert_eq!(overstep_after_tick_end(0.0), Duration::from_millis(100));
+fn tick_end_keeps_overstep_within_frame_budget_when_sped_up() {
+    assert_eq!(
+        overstep_after_tick_end(0.0, 2.0),
+        Duration::from_millis(100)
+    );
+}
+
+/// Ticks each frame runs when the frames take `frame_ms`.
+fn ticks_per_frame(speed: f32, frame_ms: &[f64]) -> Vec<u32> {
+    use bevy::app::App;
+    use bevy::prelude::*;
+    use bevy::time::{TimePlugin, TimeUpdateStrategy};
+
+    let mut app = App::new();
+    app.add_plugins(TimePlugin);
+    app.insert_resource(Time::<Fixed>::from_hz(FIXED_TIMESTEP_HZ as f64));
+    app.init_resource::<TickCounter>();
+    app.add_systems(FixedUpdate, tick_end);
+    app.world_mut()
+        .resource_mut::<Time<Virtual>>()
+        .set_relative_speed(speed);
+    frame_ms
+        .iter()
+        .map(|ms| {
+            app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
+                ms / 1000.0,
+            )));
+            app.update();
+            let mut counter = app.world_mut().resource_mut::<TickCounter>();
+            std::mem::take(&mut counter.ticks_this_frame)
+        })
+        .collect()
+}
+
+#[test]
+fn normal_speed_runs_one_tick_per_frame_through_jitter_and_hiccups() {
+    let period = 1000.0 / FIXED_TIMESTEP_HZ as f64;
+    let mut frames = Vec::new();
+    for i in 0..600 {
+        frames.push(match i % 10 {
+            0 => period + 4.0,
+            1 => period - 4.0,
+            _ => period,
+        });
+    }
+    frames[200] = 47.0;
+    let ticks = ticks_per_frame(1.0, &frames);
+    assert!(ticks.iter().all(|&t| t <= 1), "{ticks:?}");
+    let skipped = ticks[201..].iter().filter(|&&t| t == 0).count();
+    assert_eq!(skipped, 0, "the hiccup must not echo: {ticks:?}");
+}
+
+#[test]
+fn sped_up_sim_still_runs_several_ticks_per_frame() {
+    let period = 1000.0 / FIXED_TIMESTEP_HZ as f64;
+    let ticks = ticks_per_frame(4.0, &[period; 60]);
+    assert!(ticks.iter().sum::<u32>() >= 4 * 58, "{ticks:?}");
+}
+
+#[test]
+fn average_fps_counts_frames_not_the_last_frame() {
+    use bevy::diagnostic::{
+        Diagnostic, DiagnosticMeasurement, DiagnosticsStore, FrameTimeDiagnosticsPlugin,
+    };
+    let mut store = DiagnosticsStore::default();
+    assert_eq!(super::diagnostics::average_fps(&store), 0.0);
+    let mut frame_time = Diagnostic::new(FrameTimeDiagnosticsPlugin::FRAME_TIME);
+    for value in [30.0, 10.0, 30.0, 10.0] {
+        frame_time.add_measurement(DiagnosticMeasurement {
+            time: std::time::Instant::now(),
+            value,
+        });
+    }
+    store.add(frame_time);
+    assert!((super::diagnostics::average_fps(&store) - 50.0).abs() < 1e-9);
 }
 
 #[test]
@@ -394,8 +471,10 @@ fn shader_tag_layout_matches_rust_packing() {
         ("KIND_BRIDGE", KIND_BRIDGE),
         ("KIND_FOOD_PLANT", KIND_FOOD_PLANT),
         ("KIND_FOOD_CARRION", KIND_FOOD_CARRION),
-        ("KIND_SNOW", KIND_SNOW),
         ("KIND_FLOOR", KIND_FLOOR),
+        ("KIND_VACUOLE", KIND_VACUOLE),
+        ("KIND_FLAGELLUM", KIND_FLAGELLUM),
+        ("KIND_BURST", KIND_BURST),
     ] {
         let value: u32 = shader_const(kind_name)
             .unwrap_or_else(|| panic!("{kind_name} in shader"))
@@ -409,7 +488,7 @@ fn shader_tag_layout_matches_rust_packing() {
 #[test]
 fn shader_pigment_tables_match_rust_palette() {
     for (i, p) in PIGMENTS.iter().enumerate() {
-        for hex in [p.base, p.nucleus, p.rim] {
+        for hex in [p.base, p.nucleus, p.rim, p.glow] {
             let r = ((hex >> 16) & 0xFF) as f32 / 255.0;
             let g = ((hex >> 8) & 0xFF) as f32 / 255.0;
             let b = (hex & 0xFF) as f32 / 255.0;

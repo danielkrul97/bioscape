@@ -305,15 +305,12 @@ fn wrapped_axis_index(pos_axis: f32, half: f32, inv_cell: f32, n: i32) -> i32 {
 }
 
 // Single-position sample of all five grids. xy is toroidal (wrapped); z
-// out of range yields a zero triple (matches CPU SmellField sample-on-bounds).
+// clamps to the edge layer so the zero-flux walls show no fake gradient.
 // All fields share the same resolution + world_half (renderer/headless both
 // allocate them on the same FieldGpu shape), so one addressing pass serves
 // every read.
 fn sample_all_at(pos: vec3<f32>, fc: FieldConsts) -> FieldSample {
-    let zi = i32(floor((pos.z + params.field_world_half_z) * fc.inv_cell_z));
-    if (zi < 0 || zi >= fc.nz) {
-        return FieldSample(0.0, 0.0, 0.0, 0.0, 0.0);
-    }
+    let zi = clamp(i32(floor((pos.z + params.field_world_half_z) * fc.inv_cell_z)), 0, fc.nz - 1);
     let xi = wrapped_axis_index(pos.x, params.field_world_half_x, fc.inv_cell_x, fc.nx);
     let yi = wrapped_axis_index(pos.y, params.field_world_half_y, fc.inv_cell_y, fc.ny);
     let idx = u32(zi * fc.nx * fc.ny + yi * fc.nx + xi);
@@ -488,13 +485,15 @@ fn sensor_gather(@builtin(global_invocation_id) gid: vec3<u32>) {
         f32(params.field_res_y) / (2.0 * params.field_world_half_y),
         f32(params.field_res_z) / (2.0 * params.field_world_half_z),
     );
-    let eps = params.field_eps;
-    let s_xp = sample_all_at(vec3<f32>(pos_i.x + eps, pos_i.y, pos_i.z), fc);
-    let s_xm = sample_all_at(vec3<f32>(pos_i.x - eps, pos_i.y, pos_i.z), fc);
-    let s_yp = sample_all_at(vec3<f32>(pos_i.x, pos_i.y + eps, pos_i.z), fc);
-    let s_ym = sample_all_at(vec3<f32>(pos_i.x, pos_i.y - eps, pos_i.z), fc);
-    let s_zp = sample_all_at(vec3<f32>(pos_i.x, pos_i.y, pos_i.z + eps), fc);
-    let s_zm = sample_all_at(vec3<f32>(pos_i.x, pos_i.y, pos_i.z - eps), fc);
+    // Stencil floored at one voxel per axis: nearest-voxel samples closer
+    // than that read the same voxel twice and see no gradient.
+    let eps = max(vec3<f32>(params.field_eps), 1.0 / vec3<f32>(fc.inv_cell_x, fc.inv_cell_y, fc.inv_cell_z));
+    let s_xp = sample_all_at(vec3<f32>(pos_i.x + eps.x, pos_i.y, pos_i.z), fc);
+    let s_xm = sample_all_at(vec3<f32>(pos_i.x - eps.x, pos_i.y, pos_i.z), fc);
+    let s_yp = sample_all_at(vec3<f32>(pos_i.x, pos_i.y + eps.y, pos_i.z), fc);
+    let s_ym = sample_all_at(vec3<f32>(pos_i.x, pos_i.y - eps.y, pos_i.z), fc);
+    let s_zp = sample_all_at(vec3<f32>(pos_i.x, pos_i.y, pos_i.z + eps.z), fc);
+    let s_zm = sample_all_at(vec3<f32>(pos_i.x, pos_i.y, pos_i.z - eps.z), fc);
     // 7th sample at cell position for vibration amplitude (smell/pheromone use
     // gradient only). Reuses the same addressing path — no extra divergence
     // hit, just one extra grid read.
@@ -502,29 +501,29 @@ fn sensor_gather(@builtin(global_invocation_id) gid: vec3<u32>) {
     let inv_2eps = 0.5 / eps;
 
     let smell_grad = vec3<f32>(
-        (s_xp.smell - s_xm.smell) * inv_2eps,
-        (s_yp.smell - s_ym.smell) * inv_2eps,
-        (s_zp.smell - s_zm.smell) * inv_2eps,
+        (s_xp.smell - s_xm.smell) * inv_2eps.x,
+        (s_yp.smell - s_ym.smell) * inv_2eps.y,
+        (s_zp.smell - s_zm.smell) * inv_2eps.z,
     );
     let pheromone_grad = vec3<f32>(
-        (s_xp.pheromone - s_xm.pheromone) * inv_2eps,
-        (s_yp.pheromone - s_ym.pheromone) * inv_2eps,
-        (s_zp.pheromone - s_zm.pheromone) * inv_2eps,
+        (s_xp.pheromone - s_xm.pheromone) * inv_2eps.x,
+        (s_yp.pheromone - s_ym.pheromone) * inv_2eps.y,
+        (s_zp.pheromone - s_zm.pheromone) * inv_2eps.z,
     );
     let pheromone_grad_ch1 = vec3<f32>(
-        (s_xp.pheromone_ch1 - s_xm.pheromone_ch1) * inv_2eps,
-        (s_yp.pheromone_ch1 - s_ym.pheromone_ch1) * inv_2eps,
-        (s_zp.pheromone_ch1 - s_zm.pheromone_ch1) * inv_2eps,
+        (s_xp.pheromone_ch1 - s_xm.pheromone_ch1) * inv_2eps.x,
+        (s_yp.pheromone_ch1 - s_ym.pheromone_ch1) * inv_2eps.y,
+        (s_zp.pheromone_ch1 - s_zm.pheromone_ch1) * inv_2eps.z,
     );
     let pheromone_grad_ch2 = vec3<f32>(
-        (s_xp.pheromone_ch2 - s_xm.pheromone_ch2) * inv_2eps,
-        (s_yp.pheromone_ch2 - s_ym.pheromone_ch2) * inv_2eps,
-        (s_zp.pheromone_ch2 - s_zm.pheromone_ch2) * inv_2eps,
+        (s_xp.pheromone_ch2 - s_xm.pheromone_ch2) * inv_2eps.x,
+        (s_yp.pheromone_ch2 - s_ym.pheromone_ch2) * inv_2eps.y,
+        (s_zp.pheromone_ch2 - s_zm.pheromone_ch2) * inv_2eps.z,
     );
     let vibration_grad = vec3<f32>(
-        (s_xp.vibration - s_xm.vibration) * inv_2eps,
-        (s_yp.vibration - s_ym.vibration) * inv_2eps,
-        (s_zp.vibration - s_zm.vibration) * inv_2eps,
+        (s_xp.vibration - s_xm.vibration) * inv_2eps.x,
+        (s_yp.vibration - s_ym.vibration) * inv_2eps.y,
+        (s_zp.vibration - s_zm.vibration) * inv_2eps.z,
     );
     let vibration_amp = s_center.vibration;
 

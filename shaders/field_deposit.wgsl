@@ -69,10 +69,7 @@ fn deposit(@builtin(global_invocation_id) gid: vec3<u32>) {
     let nx = i32(params.res_x);
     let ny = i32(params.res_y);
     let nz = i32(params.res_z);
-    let zi = i32(floor((pos.z + params.world_half_z) / params.cell_size_z));
-    if (zi < 0 || zi >= nz) {
-        return;
-    }
+    let zi = clamp(i32(floor((pos.z + params.world_half_z) / params.cell_size_z)), 0, nz - 1);
     let xi = wrapped_axis_index(pos.x, params.world_half_x, 1.0 / params.cell_size_x, nx);
     let yi = wrapped_axis_index(pos.y, params.world_half_y, 1.0 / params.cell_size_y, ny);
     let idx = u32(zi * nx * ny + yi * nx + xi);

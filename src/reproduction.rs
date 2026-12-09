@@ -1,4 +1,4 @@
-use rand::Rng;
+use rand::RngExt;
 
 use crate::*;
 
@@ -7,7 +7,7 @@ use crate::*;
 /// `FOOD_REJECTION_STRENGTH × (1 - richness)`. Volá se per uniformně
 /// vzorkovaný kandidát; spawn loop drží retry budget (`MAX_SPAWN_ATTEMPTS`),
 /// takže clustering jen ladí distribuci, neblokuje úplně.
-pub fn reject_food_for_richness(rng: &mut impl Rng, richness: f32) -> bool {
+pub fn reject_food_for_richness(rng: &mut impl RngExt, richness: f32) -> bool {
     let r = richness.clamp(0.0, 1.0);
     rng.random::<f32>() < FOOD_REJECTION_STRENGTH * (1.0 - r)
 }
@@ -105,10 +105,11 @@ pub fn pick_cluster_parent<'a>(
 pub fn make_mating_child(
     parent_a: &Cell,
     parent_b: &Cell,
-    rng: &mut impl Rng,
+    rng: &mut impl RngExt,
     cell_id: u64,
+    cfg: &MutationConfig,
 ) -> Cell {
-    let mut child = make_mating_child_no_brain(parent_a, parent_b, rng, cell_id);
+    let mut child = make_mating_child_no_brain(parent_a, parent_b, rng, cell_id, cfg);
     // `make_mating_child_no_brain` carries the inherited+mutated `hidden_n`
     // in the placeholder brain; preserve it through CPPN materialisation.
     child.genome.brain = Brain::from_cppn(&child.genome.cppn, child.genome.brain.hidden_n);
@@ -122,10 +123,11 @@ pub fn make_mating_child(
 pub fn make_mating_child_no_brain(
     parent_a: &Cell,
     parent_b: &Cell,
-    rng: &mut impl Rng,
+    rng: &mut impl RngExt,
     cell_id: u64,
+    cfg: &MutationConfig,
 ) -> Cell {
-    make_mating_child_no_brain_with_homology(parent_a, parent_b, rng, cell_id).0
+    make_mating_child_no_brain_with_homology(parent_a, parent_b, rng, cell_id, cfg).0
 }
 
 /// `make_mating_child_no_brain` plus the CPPN crossover homology census,
@@ -133,14 +135,15 @@ pub fn make_mating_child_no_brain(
 pub fn make_mating_child_no_brain_with_homology(
     parent_a: &Cell,
     parent_b: &Cell,
-    rng: &mut impl Rng,
+    rng: &mut impl RngExt,
     cell_id: u64,
+    cfg: &MutationConfig,
 ) -> (Cell, CrossoverHomology) {
     // RNG draw order zachovává pre-refactor sekvenci: crossover/mutate FIRST,
     // pak direction. Změna pořadí by porušila CSV identity / reproducibility.
     let (crossed, homology) =
         Genome::crossover_with_homology(&parent_a.genome, &parent_b.genome, rng);
-    let child_genome = crossed.mutate_no_brain(rng, &MUTATION_CONFIG);
+    let child_genome = crossed.mutate_no_brain(rng, cfg);
     let direction = rng.random_range(0.0..TAU);
     // Sprint 70: cluster-aware jitter. Draw vždycky (i když ho nepoužijeme)
     // — RNG draw order pak zůstane consistent napříč all children, ne jen
@@ -148,11 +151,12 @@ pub fn make_mating_child_no_brain_with_homology(
     let jitter_x: f32 = rng.random_range(-CLUSTER_SPAWN_RADIUS..CLUSTER_SPAWN_RADIUS);
     let jitter_y: f32 = rng.random_range(-CLUSTER_SPAWN_RADIUS..CLUSTER_SPAWN_RADIUS);
     let jitter_z: f32 = rng.random_range(-CLUSTER_SPAWN_RADIUS * 0.3..CLUSTER_SPAWN_RADIUS * 0.3);
-    let mid_pos = [
-        (parent_a.position[0] + parent_b.position[0]) * 0.5,
-        (parent_a.position[1] + parent_b.position[1]) * 0.5,
-        (parent_a.position[2] + parent_b.position[2]) * 0.5,
-    ];
+    // Partners pair by min-image distance, so the midpoint must too.
+    let half_gap = min_image_delta(parent_a.position, parent_b.position, WORLD_HALF);
+    let mid_pos = wrap_position_xy(
+        [0, 1, 2].map(|k| parent_a.position[k] + 0.5 * half_gap[k]),
+        WORLD_HALF,
+    );
     // Sprint 70: pokud má kterýkoliv parent bondy + jeho adhesion_type matchuje
     // childovu, spawn dítě uvnitř jeho bond clusteru. Tím dochází k tipping
     // pointu mezi „cells occasionally bond" a „persistent multi-cell
@@ -176,13 +180,12 @@ pub fn make_mating_child_no_brain_with_homology(
         None => mid_pos,
     };
     let child_phenotype = Phenotype::from_genome(&child_genome);
+    let (m_a, m_b) = (parent_a.phenotype.mass(), parent_b.phenotype.mass());
     let child = Cell {
         position: pos,
-        velocity: [
-            direction.cos() * child_genome.max_speed,
-            direction.sin() * child_genome.max_speed,
-            0.0,
-        ],
+        // Born moving with its parents, not launched from rest-frame nothing.
+        velocity: [0, 1, 2]
+            .map(|k| (m_a * parent_a.velocity[k] + m_b * parent_b.velocity[k]) / (m_a + m_b)),
         angular_velocity: 0.0,
         pitch_velocity: 0.0,
         energy: parent_a.genome.birth_energy + parent_b.genome.birth_energy,
@@ -245,8 +248,13 @@ pub fn make_mating_child_no_brain_with_homology(
 /// then overrides energy to a single birth donation — self-cross would otherwise
 /// grant two parents' worth. Same RNG draw count as a real mating, so the
 /// stream stays well-defined; the child is clonal + mutated, lineage preserved.
-pub fn make_division_child_no_brain(parent: &Cell, rng: &mut impl Rng, cell_id: u64) -> Cell {
-    let mut child = make_mating_child_no_brain(parent, parent, rng, cell_id);
+pub fn make_division_child_no_brain(
+    parent: &Cell,
+    rng: &mut impl RngExt,
+    cell_id: u64,
+    cfg: &MutationConfig,
+) -> Cell {
+    let mut child = make_mating_child_no_brain(parent, parent, rng, cell_id, cfg);
     child.energy = parent.genome.birth_energy;
     child
 }
@@ -319,8 +327,10 @@ pub fn bond_inv_mass(bonds_i: u32, mass_i: f32, bonds_j: u32, mass_j: f32) -> f3
 /// Scalar impulse on a bonded pair along the bond normal (partner → self),
 /// mirroring `collision.wgsl`: a tension-only spring toward the touching
 /// distance (`stretch = dist − contact`) plus exact exponential decay of the
-/// normal relative velocity `v_rel_n`, so damping never reverses it. `w` comes
-/// from [`bond_inv_mass`]; the cell applies `impulse / mass` along the normal.
+/// normal relative velocity `v_rel_n`, so damping never reverses it. An
+/// overlapping (`stretch < 0`), closing pair gets no damping: contact damping
+/// already stops it. `w` comes from [`bond_inv_mass`]; the cell applies
+/// `impulse / mass` along the normal.
 pub fn bond_impulse(
     stiffness: f32,
     damping: f32,
@@ -330,5 +340,10 @@ pub fn bond_impulse(
     dt: f32,
 ) -> f32 {
     let k = stiffness.min(BOND_SPRING_STABILITY_LIMIT / (w * dt * dt));
-    -k * stretch.max(0.0) * dt - (1.0 - (-damping * w * dt).exp()) * v_rel_n / w
+    let damp = if stretch < 0.0 && v_rel_n < 0.0 {
+        0.0
+    } else {
+        (1.0 - (-damping * w * dt).exp()) * v_rel_n / w
+    };
+    -k * stretch.max(0.0) * dt - damp
 }

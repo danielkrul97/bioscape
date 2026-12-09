@@ -23,15 +23,15 @@ use crate::{
     FLOW_MAGNITUDE, FLOW_SCALE, FOOD_DECAY_PER_SEC, GRAM_SCHMIDT_STRENGTH, GRAVITY as PHYS_GRAVITY,
     GS_PERIOD_TICKS, LATERAL_INHIBITION_ALPHA, PHEROMONE_NORMALIZATION_GAIN, PLANT_FOOD_VALUE,
     PREDATION_REWARD_MAX, SCALING_PERIOD_TICKS, SCARCITY_FLOOR, SCARCITY_RAMP_END_GEN,
-    SHELL_COST_PER_SEC, SMELL_NORMALIZATION_GAIN, SPIKE_COST_PER_SEC, THERMAL_NOISE,
+    SHELL_COST_PER_SEC, SMELL_NORMALIZATION_GAIN, THERMAL_NOISE,
     THERMAL_PERTURBATION_AMP, THERMAL_PERTURBATION_SOURCES_PER_GEN, VELOCITY_CAP_FACTOR,
     WEIGHT_DECAY_PER_TICK, W_NORM_CAP, W_NORM_FLOOR,
 };
 use crate::{
     reject_food_for_richness, Bond, Cell, CoopFood, EventCalendar, Food, MazeDifficulty,
-    ObstacleField, RipeningFood, ShockEvent, ShockKind, SimClock, SmellField, SpatialGrid,
-    WorldMap, BOND_BREAK_THRESHOLD, BOND_FORMATION_COST, BOND_FORM_THRESHOLD, BOND_FORM_TICKS,
-    BOND_MAINTENANCE_PER_SEC, BRAIN_RECURRENT, CARRION_FOOD_COUNT, CELL_RADIUS,
+    ObstacleField, ResourceField, RipeningFood, ShockEvent, ShockKind, SimClock, SmellField,
+    SpatialGrid, WorldMap, BOND_BREAK_THRESHOLD, BOND_FORMATION_COST, BOND_FORM_THRESHOLD,
+    BOND_FORM_TICKS, BOND_MAINTENANCE_PER_SEC, BRAIN_RECURRENT, CARRION_FOOD_COUNT, CELL_RADIUS,
     CONTACT_DECAY_TICKS, COOP_FOOD_MAX_CONCURRENT, COOP_FOOD_SPAWN_RATE_PER_TICK, CYCLE_AMPLITUDE,
     CYCLE_GEN_PERIOD, EAT_RADIUS, FIXED_TIMESTEP_HZ, FOOD_SPAWN_RATE, GENERATIONS_PER_EPOCH,
     GRID_CELL_SIZE, HAZARD_AMP, HAZARD_DRAIN_PER_SEC, HAZARD_FLOOR, MATING_COOLDOWN_TICKS,
@@ -45,7 +45,7 @@ use crate::{
     WORLD_MAP_RES, WORLD_MAP_RES_Z, WORLD_UNITS_PER_FOOD,
 };
 use crate::{BRAIN_HIDDEN, BRAIN_INPUTS};
-use rand::Rng;
+use rand::RngExt;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -79,7 +79,8 @@ const CHECKPOINT_MAGIC: &[u8; 8] = b"BIOSCP01";
 // S203: removed 2 symbiont brain-input slots → BRAIN_INPUTS 86→84, w1 reshaped.
 // S213+: added 1 coop-call sensory slot → BRAIN_INPUTS 84→85, w1 reshaped again.
 // Bonds dropped their stored rest length (they target the touching distance).
-const CHECKPOINT_VERSION: u32 = 16;
+// V17: depletable plant-food `ResourceField` persisted.
+const CHECKPOINT_VERSION: u32 = 18;
 
 /// Sprint 48: serializovatelný snapshot sim state. Skip fields:
 /// - SpatialGrid (rebuild from cells/foods on load)
@@ -119,6 +120,30 @@ pub struct Checkpoint {
     pub maze_base_seed: u64,
     /// Adaptive speciation threshold (see `SPECIES_TARGET`).
     pub speciation_threshold: f32,
+    /// Saved even when regrowth is off so a resume with `--regrowth` picks
+    /// up the depletion state it was saved with.
+    pub resource: ResourceField,
+}
+
+impl Checkpoint {
+    /// A world saved with another height keeps its floor: life stays as far
+    /// above it as it was, and the water column changes at the top. The grids
+    /// stretch, so their bottom layer remains the bottom layer.
+    fn fit_world_height(&mut self) {
+        let half = WORLD_HALF[2];
+        let shift = self.map.world_half[2] - half;
+        if shift == 0.0 {
+            return;
+        }
+        let cells = self.cells.iter_mut().map(|c| &mut c.position);
+        for position in cells.chain(self.foods.iter_mut().map(|f| &mut f.position)) {
+            position[2] = (position[2] + shift).clamp(-half, half);
+        }
+        self.map.world_half[2] = half;
+        for field in self.pheromone_fields.iter_mut().chain([&mut self.smell, &mut self.vibration]) {
+            field.world_half[2] = half;
+        }
+    }
 }
 
 /// Sprint 43: per-fáze accumulator (mikrosekundy). World::tick zvyšuje každou
@@ -225,6 +250,10 @@ pub struct World {
     pub hidden_snapshot_scratch: Vec<[f32; BRAIN_HIDDEN]>,
     pub inputs_scratch: Vec<[f32; BRAIN_INPUTS]>,
     pub births_gen: u64,
+    /// Births refused for lack of free space this generation (space lever).
+    pub births_no_space_gen: u64,
+    /// Deaths rolled by the age hazard this generation (subset of `deaths_gen`).
+    pub age_deaths_gen: u64,
     pub deaths_gen: u64,
     pub fertile_ticks_gen: u64,
     pub predation_events_gen: u64,
@@ -256,6 +285,10 @@ pub struct World {
     pub pack_attacks_gen: u64,
     /// 2026-10: victims hit from ≥2 sides in one tick (flank bonus fired).
     pub flank_attacks_gen: u64,
+    /// Energy credited to attackers / debited from victims by predation this
+    /// generation. Their difference is energy the predation rules create.
+    pub pred_gain_energy_gen: f64,
+    pub pred_drain_energy_gen: f64,
     pub attack_victims_gen: u64,
     pub mating_radius: f32,
     // Sprint 43: runtime override `MAX_POPULATION` consts. Default = const, CLI
@@ -377,6 +410,55 @@ pub struct World {
     pub price_terms: [PriceTerms; PRICE_TRAITS],
     /// Runtime `BRAIN_COST_PER_UTIL` (headless `--brain-cost-per-util`).
     pub brain_cost_per_util: f32,
+    /// Runtime `BASAL_DRAIN_PER_SEC` (headless `--basal-drain`).
+    pub basal_drain_per_sec: f32,
+    /// Runtime `LIFESPAN_MEDIAN_GENS` (headless `--lifespan-median-gens`).
+    pub lifespan_median_gens: f32,
+    /// Runtime `LESION_FRACTION` (headless `--lesion-fraction`).
+    pub lesion_fraction: f32,
+    /// Runtime `BIRTH_BODY_COST` (headless `--birth-body-cost`).
+    pub birth_body_cost: f32,
+    pub lesion: crate::sim::stats::LesionTally,
+    /// Runtime `ELITE_REINJECT_FRACTION` (headless `--elite-reinject-fraction`).
+    pub elite_reinject_fraction: f32,
+    /// Energy drained by brain metabolism this generation and the cell-seconds
+    /// it was drained over, so the CSV can report the mean per-cell rate.
+    pub brain_cost_energy_gen: f64,
+    pub brain_cost_cell_secs_gen: f64,
+    /// Depletable plant-food resource: eating lowers it, it regrows
+    /// logistically, and `food_spawn.wgsl` accepts spawns with probability r.
+    /// Persists across generations by design.
+    pub resource: ResourceField,
+    pub regrowth_enabled: bool,
+    pub regrowth_rate_per_sec: f32,
+    pub regrowth_depletion_per_food: f32,
+    /// Patch-pattern drift in radians per generation; the shader moves the
+    /// pattern only at generation boundaries, never within one.
+    pub food_patch_drift: f32,
+    /// Desert rejection strength of the patch pattern (1 = barren regions spawn nothing).
+    pub food_patch_contrast: f32,
+    /// Units per second all food sinks at; 0 = it floats where it spawned.
+    pub food_sink_rate: f32,
+    /// Founders' `Genome::align_gain` (heading coupling along bonds, rad/s per
+    /// unit of sin(Δθ)); the live gene is what the alignment phase reads.
+    pub bond_align_gain: f32,
+    /// Per-run mutation sigmas. Flags edit it before the first tick so a sweep
+    /// arm can unfreeze one gene without a rebuild.
+    pub mutation_config: crate::MutationConfig,
+    /// `PACK_FLANK_BONUS` override; 0 disables the flank pass.
+    pub pack_flank_bonus: f32,
+    /// `SIZE_GATE_MODE` override (0 tissue vs cell, 1 cell vs cell, 2 tissue vs tissue).
+    pub size_gate_mode: u32,
+    /// `DEFENSE_FLOOR` override; 1.0 switches partner defense off.
+    pub defense_floor: f32,
+    /// `SPIKE_COST_PER_SEC` override: spine maintenance per unit length per second.
+    pub spike_cost_per_sec: f32,
+    /// `SPIKE_DEFENSE_GAIN` override; 0 switches spine defense off.
+    pub spike_defense_gain: f32,
+    /// `BIRTH_NEEDS_SPACE` override: newborns need free space.
+    pub birth_needs_space: bool,
+    /// `BIRTH_SPACE_FRACTION` override.
+    pub birth_space_fraction: f32,
 }
 
 /// Traits decomposed by `PriceWindow`, in `PRICE_TRAITS` order.
@@ -384,6 +466,7 @@ pub fn price_traits(c: &Cell) -> [f64; PRICE_TRAITS] {
     [
         c.genome.brain.hidden_n as f64,
         c.genome.cppn.num_nodes as f64,
+        c.genome.align_gain as f64,
     ]
 }
 
@@ -493,7 +576,7 @@ pub struct GpuFullState {
 impl World {
     #[allow(dead_code)]
     pub fn new(
-        rng: &mut impl Rng,
+        rng: &mut impl RngExt,
         map_seed: u64,
         mating_radius: f32,
         initial_cells: usize,
@@ -512,7 +595,7 @@ impl World {
     }
 
     pub fn new_with_maze(
-        rng: &mut impl Rng,
+        rng: &mut impl RngExt,
         map_seed: u64,
         mating_radius: f32,
         initial_cells: usize,
@@ -625,6 +708,8 @@ impl World {
             hidden_snapshot_scratch: Vec::new(),
             inputs_scratch: Vec::new(),
             births_gen: 0,
+            births_no_space_gen: 0,
+            age_deaths_gen: 0,
             deaths_gen: 0,
             fertile_ticks_gen: 0,
             predation_events_gen: 0,
@@ -639,6 +724,8 @@ impl World {
             swarm_attacks_gen: 0,
             pack_attacks_gen: 0,
             flank_attacks_gen: 0,
+            pred_gain_energy_gen: 0.0,
+            pred_drain_energy_gen: 0.0,
             attack_victims_gen: 0,
             mating_radius,
             max_population,
@@ -679,6 +766,30 @@ impl World {
             price_window: PriceWindow::default(),
             price_terms: [PriceTerms::default(); PRICE_TRAITS],
             brain_cost_per_util: crate::BRAIN_COST_PER_UTIL,
+            basal_drain_per_sec: crate::BASAL_DRAIN_PER_SEC,
+            lifespan_median_gens: crate::LIFESPAN_MEDIAN_GENS,
+            lesion_fraction: crate::LESION_FRACTION,
+            birth_body_cost: crate::BIRTH_BODY_COST,
+            lesion: Default::default(),
+            elite_reinject_fraction: crate::ELITE_REINJECT_FRACTION,
+            brain_cost_energy_gen: 0.0,
+            brain_cost_cell_secs_gen: 0.0,
+            resource: ResourceField::new(WORLD_HALF[0], WORLD_HALF[1]),
+            regrowth_enabled: crate::REGROWTH_ENABLED_DEFAULT,
+            regrowth_rate_per_sec: crate::REGROWTH_RATE_PER_SEC,
+            regrowth_depletion_per_food: crate::REGROWTH_DEPLETION_PER_FOOD,
+            food_patch_drift: crate::FOOD_PATCH_DRIFT,
+            food_patch_contrast: crate::FOOD_PATCH_CONTRAST,
+            food_sink_rate: crate::FOOD_SINK_RATE,
+            bond_align_gain: crate::BOND_ALIGN_GAIN,
+            mutation_config: crate::MUTATION_CONFIG,
+            pack_flank_bonus: crate::PACK_FLANK_BONUS,
+            size_gate_mode: crate::SIZE_GATE_MODE,
+            defense_floor: crate::DEFENSE_FLOOR,
+            spike_cost_per_sec: crate::SPIKE_COST_PER_SEC,
+            spike_defense_gain: crate::SPIKE_DEFENSE_GAIN,
+            birth_needs_space: crate::BIRTH_NEEDS_SPACE,
+            birth_space_fraction: crate::BIRTH_SPACE_FRACTION,
         };
         // Fitness sharing reads `species_id` from tick 1; without this the whole
         // founder generation is one pseudo-species at maximum share penalty.
@@ -762,7 +873,7 @@ impl World {
             &ctx,
             [SMELL_GRID_RES, SMELL_GRID_RES, SMELL_GRID_RES_Z],
             WORLD_HALF,
-            THERMAL_PERTURBATION_SOURCES_PER_GEN.max(1),
+            THERMAL_PERTURBATION_SOURCES_PER_GEN.max(1) * thermal_patch_stencil().len(),
         )?;
         let cell_hash = SpatialHashGpu::with_context(
             &ctx,
@@ -782,8 +893,7 @@ impl World {
         let motor = MotorGpu::with_context(&ctx, cap)?;
         let step = StepGpu::with_context(&ctx, cap)?;
         let predate = PredateGpu::with_context(&ctx, cap)?;
-        let food_spawn_cap =
-            FOOD_SPAWN_RATE * crate::FOOD_SPAWN_PERIOD_TICKS as usize * MAX_SPAWN_ATTEMPTS;
+        let food_spawn_cap = food_spawn_quota(crate::FOOD_FACTOR_MULT_MAX) * MAX_SPAWN_ATTEMPTS;
         let world_map_size =
             (crate::WORLD_MAP_RES * crate::WORLD_MAP_RES * crate::WORLD_MAP_RES_Z) as u64;
         let obstacle_mask_cap: u64 = 256 * 256 * 4;
@@ -793,6 +903,7 @@ impl World {
             cap,
             world_map_size,
             obstacle_mask_cap,
+            self.resource.as_slice().len() as u64,
         )?;
         food_spawn.upload_world_map(self.map.field());
         if let Some(obs) = self.obstacles.as_ref() {
@@ -940,8 +1051,7 @@ impl World {
                 let frac = (s as f32 + 0.5) / THERMAL_PERTURBATION_SOURCES_PER_GEN as f32;
                 let x = (frac * 2.0 - 1.0) * WORLD_HALF[0] * 0.9;
                 let y = (frac * 6.28).sin() * WORLD_HALF[1] * 0.9;
-                gpu.thermal_perturbation
-                    .add_source([x, y, 0.0], THERMAL_PERTURBATION_AMP);
+                add_thermal_patch(&mut gpu.thermal_perturbation, [x, y, 0.0], THERMAL_PERTURBATION_AMP);
             }
             gpu.thermal_perturbation.step(
                 crate::THERMAL_PERTURBATION_DIFFUSION,
@@ -981,6 +1091,7 @@ impl World {
             maze_seed_step: self.maze_seed_step,
             maze_base_seed: self.maze_base_seed,
             speciation_threshold: self.speciation_threshold,
+            resource: self.resource.clone(),
         };
         let mut f = std::fs::File::create(path)?;
         f.write_all(CHECKPOINT_MAGIC)?;
@@ -999,7 +1110,7 @@ impl World {
                 "bad checkpoint magic",
             ));
         }
-        let chk: Checkpoint = bincode::deserialize(&data[8..])
+        let mut chk: Checkpoint = bincode::deserialize(&data[8..])
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         if chk.version != CHECKPOINT_VERSION {
             return Err(std::io::Error::new(
@@ -1010,6 +1121,7 @@ impl World {
                 ),
             ));
         }
+        chk.fit_world_height();
         // Sprint 66: re-derive next_cell_id z max(cell.cell_id) + 1. Contact
         // progress se neukládá (per-tick state); restartuje prázdný.
         let next_cell_id = chk
@@ -1081,6 +1193,8 @@ impl World {
             hidden_snapshot_scratch: Vec::new(),
             inputs_scratch: Vec::new(),
             births_gen: chk.births_gen,
+            births_no_space_gen: 0,
+            age_deaths_gen: 0,
             deaths_gen: chk.deaths_gen,
             fertile_ticks_gen: chk.fertile_ticks_gen,
             predation_events_gen: chk.predation_events_gen,
@@ -1095,6 +1209,8 @@ impl World {
             swarm_attacks_gen: 0,
             pack_attacks_gen: 0,
             flank_attacks_gen: 0,
+            pred_gain_energy_gen: 0.0,
+            pred_drain_energy_gen: 0.0,
             attack_victims_gen: 0,
             mating_radius: chk.mating_radius,
             max_population: chk.max_population,
@@ -1139,6 +1255,30 @@ impl World {
             price_window: PriceWindow::default(),
             price_terms: [PriceTerms::default(); PRICE_TRAITS],
             brain_cost_per_util: crate::BRAIN_COST_PER_UTIL,
+            basal_drain_per_sec: crate::BASAL_DRAIN_PER_SEC,
+            lifespan_median_gens: crate::LIFESPAN_MEDIAN_GENS,
+            lesion_fraction: crate::LESION_FRACTION,
+            birth_body_cost: crate::BIRTH_BODY_COST,
+            lesion: Default::default(),
+            elite_reinject_fraction: crate::ELITE_REINJECT_FRACTION,
+            brain_cost_energy_gen: 0.0,
+            brain_cost_cell_secs_gen: 0.0,
+            resource: chk.resource,
+            regrowth_enabled: crate::REGROWTH_ENABLED_DEFAULT,
+            regrowth_rate_per_sec: crate::REGROWTH_RATE_PER_SEC,
+            regrowth_depletion_per_food: crate::REGROWTH_DEPLETION_PER_FOOD,
+            food_patch_drift: crate::FOOD_PATCH_DRIFT,
+            food_patch_contrast: crate::FOOD_PATCH_CONTRAST,
+            food_sink_rate: crate::FOOD_SINK_RATE,
+            bond_align_gain: crate::BOND_ALIGN_GAIN,
+            mutation_config: crate::MUTATION_CONFIG,
+            pack_flank_bonus: crate::PACK_FLANK_BONUS,
+            size_gate_mode: crate::SIZE_GATE_MODE,
+            defense_floor: crate::DEFENSE_FLOOR,
+            spike_cost_per_sec: crate::SPIKE_COST_PER_SEC,
+            spike_defense_gain: crate::SPIKE_DEFENSE_GAIN,
+            birth_needs_space: crate::BIRTH_NEEDS_SPACE,
+            birth_space_fraction: crate::BIRTH_SPACE_FRACTION,
         };
         world.price_window = world.open_price_window();
         Ok(world)
@@ -1288,6 +1428,45 @@ impl World {
         }
     }
 
+    /// Zero the per-generation flow counters once their consumer (CSV row,
+    /// HUD, MCP history) has read them, so the next generation starts clean.
+    pub fn reset_generation_counters(&mut self) {
+        self.births_gen = 0;
+        self.births_no_space_gen = 0;
+        self.age_deaths_gen = 0;
+        self.lesion = Default::default();
+        self.deaths_gen = 0;
+        self.xover_matched_gen = 0;
+        self.xover_links_gen = 0;
+        self.xover_count_gen = 0;
+        self.reinject_count_gen = 0;
+        self.brain_cost_energy_gen = 0.0;
+        self.brain_cost_cell_secs_gen = 0.0;
+        self.fertile_ticks_gen = 0;
+        self.predation_events_gen = 0;
+        self.bonds_formed_gen = 0;
+        self.bonds_broken_gen = 0;
+        self.bonded_attacks_gen = 0;
+        self.solo_attacks_gen = 0;
+        self.bonded_attack_gain_sum_gen = 0.0;
+        self.solo_attack_gain_sum_gen = 0.0;
+        self.swarm_attacks_gen = 0;
+        self.pack_attacks_gen = 0;
+        self.flank_attacks_gen = 0;
+        self.pred_gain_energy_gen = 0.0;
+        self.pred_drain_energy_gen = 0.0;
+        self.attack_victims_gen = 0;
+        self.coop_food_solved_gen = 0;
+        self.coop_food_failed_gen = 0;
+        self.coop_food_arrivals_sum_gen = 0;
+        self.coop_food_events_gen = 0;
+        self.goal_zone_ticks_gen = 0;
+        self.goal_unique_reachers_gen.clear();
+        for cell in &mut self.cells {
+            cell.burst_accum = [0.0; N_PHEROMONE_CHANNELS];
+        }
+    }
+
     /// Sprint 206: fold the live population into the MAP-Elites archive. For
     /// each behavioural cell keep the genome of the longest-lived (highest
     /// `age`) individual ever seen there — survival is the implicit fitness, so
@@ -1311,22 +1490,68 @@ impl World {
         }
     }
 
+
+    /// Set the founders' heading-coupling gain. The live population's genes
+    /// are overwritten so a frozen gene (`sigma_align_gain` 0) reproduces the
+    /// global-gain behaviour exactly; with drift on, this is only the start.
+    /// The Price window restarts so the override is not booked as selection.
+    pub fn set_bond_align_gain(&mut self, gain: f32) {
+        self.bond_align_gain = gain.clamp(0.0, crate::MAX_BOND_ALIGN_GAIN);
+        for c in &mut self.cells {
+            c.genome.align_gain = self.bond_align_gain;
+        }
+        self.price_window = self.open_price_window();
+    }
+
+    /// Kuramoto-style heading coupling along bonds: every bonded cell turns
+    /// toward its partners at `align_gain · Σ sin(θ_j − θ_i)` rad/s, with its
+    /// own heritable gain. This gives a bonded cluster a way to agree on one
+    /// direction; with random headings the members' thrusts cancel and the
+    /// cluster can only spin. Headings are GPU-resident between ticks, so the
+    /// edited mirror is pushed back on the next upload; an all-zero gene
+    /// touches nothing.
+    pub fn apply_bond_alignment(&mut self, dt: f32) {
+        if !bond_align_active(&self.cells) {
+            return;
+        }
+        let n = self.cells.len();
+        let headings: Vec<f32> = self.cells.iter().map(|c| c.heading).collect();
+        let mut partner_idx = Vec::with_capacity(n * MAX_BONDS_PER_CELL);
+        for cell in &self.cells {
+            for slot in cell.bonds.iter() {
+                let j = slot
+                    .and_then(|b| self.id_to_idx_scratch.get(&b.other_cell_id).copied())
+                    .filter(|&j| j < n && self.cells[j].cell_id == slot.unwrap().other_cell_id)
+                    .map_or(-1, |j| j as i32);
+                partner_idx.push(j);
+            }
+        }
+        let deltas = bond_alignment_deltas(&headings, &partner_idx, MAX_BONDS_PER_CELL);
+        for (cell, d) in self.cells.iter_mut().zip(deltas) {
+            cell.heading += (cell.genome.align_gain * dt) * d;
+        }
+    }
+
     /// Sprint 208: drain each cell's energy by its utilization-weighted brain
     /// metabolism cost. CPU-side — energy and
     /// `last_hidden` round-trip to the CPU every tick in `--gpu-full`, so no
     /// shader is involved. Silent neurons are free; computation that carries
     /// signal pays a little, giving complexity a cost/benefit gradient.
     pub fn apply_brain_metabolism(&mut self, dt: f32) {
+        let basal = self.basal_drain_per_sec * dt;
         for cell in &mut self.cells {
             let cost = brain_metabolism_cost(
+                cell.genome.neuron_model,
                 &cell.last_hidden,
                 cell.genome.brain.hidden_n as usize,
                 crate::BRAIN_UTIL_EPSILON,
                 self.brain_cost_per_util,
                 dt,
             );
-            cell.energy -= cost;
+            cell.energy -= cost + basal;
+            self.brain_cost_energy_gen += cost as f64;
         }
+        self.brain_cost_cell_secs_gen += self.cells.len() as f64 * dt as f64;
     }
 
     /// Sprint 203 — clamp each cell's energy to its volume-scaled storage
@@ -1353,32 +1578,25 @@ impl World {
         }
         let bins = crate::REDQUEEN_PHENO_BINS;
         let inv_n = 1.0 / n as f32;
-        // One pass: defence-bin histogram (S210) + prey count for the S212
-        // diet-rarity bonus (prey = herbivore-leaning cells below the split).
         let mut freq = vec![0.0_f32; bins];
-        let mut prey_count = 0usize;
         for c in &self.cells {
             freq[bin_unit(c.genome.defense_contribution, bins)] += inv_n;
-            if c.genome.carnivore_score < crate::PREY_CARNIVORE_SPLIT {
-                prey_count += 1;
-            }
         }
-        // Sprint 212: carnivory pays ∝ its score × prey abundance, so the
-        // predator niche is sustained when prey is plentiful and self-limits as
-        // predators crowd it out — keeping S210's arms race alive instead of
-        // letting carnivory go extinct.
-        let prey_frac = prey_count as f32 * inv_n;
         for cell in &mut self.cells {
             let b = bin_unit(cell.genome.defense_contribution, bins);
             cell.energy -= crate::REDQUEEN_FREQ_STRENGTH * freq[b] * dt;
-            cell.energy +=
-                crate::CARNIVORE_RARITY_BONUS * prey_frac * cell.genome.carnivore_score * dt;
             // Handshake signalling tax (folded into this per-tick energy pass to
             // avoid a second sweep): charge for raw A+B emission so signalling is
             // conditional — see `HANDSHAKE_SIGNAL_COST`.
             let sig = cell.last_outputs[crate::HANDSHAKE_A_OUTPUT].max(0.0)
                 + cell.last_outputs[crate::HANDSHAKE_B_OUTPUT].max(0.0);
             cell.energy -= crate::HANDSHAKE_SIGNAL_COST * sig * dt;
+        }
+    }
+
+    pub fn step_resource_regrowth(&mut self, dt: f32) {
+        if self.regrowth_enabled {
+            self.resource.step(dt, self.regrowth_rate_per_sec);
         }
     }
 
@@ -1393,7 +1611,7 @@ impl World {
         }
     }
 
-    pub fn tick(&mut self, rng: &mut impl Rng) -> Option<u64> {
+    pub fn tick(&mut self, rng: &mut impl RngExt) -> Option<u64> {
         if self.fused_tick_enabled() {
             self.tick_begin(rng);
             return self.tick_end(rng);
@@ -1405,6 +1623,7 @@ impl World {
     /// curriculum, generation-boundary bookkeeping, field diffusion and the
     /// CPU-side pooling that feeds the brain inputs. Shared by both tick paths.
     fn tick_prologue(&mut self, dt: f32) -> Option<u64> {
+        self.clamp_foods_to_gpu_capacity();
         let transitions = self.clock.advance();
         // Filter the calendar down to events overlapping the current
         // generation so per-cell shock callers (`apply_hazards`,
@@ -1488,7 +1707,7 @@ impl World {
         transitions.generation_ended
     }
 
-    fn tick_legacy(&mut self, rng: &mut impl Rng) -> Option<u64> {
+    fn tick_legacy(&mut self, rng: &mut impl RngExt) -> Option<u64> {
         let dt = 1.0 / FIXED_TIMESTEP_HZ;
         let generation_ended = self.tick_prologue(dt);
 
@@ -1518,8 +1737,10 @@ impl World {
         // Sprint 208: utilization-weighted brain metabolism (CPU, mirrors the
         // symbiont energy pattern — energy round-trips to the GPU each tick).
         self.apply_brain_metabolism(dt);
+        self.apply_bond_alignment(dt);
         // Sprint 210: Red Queen frequency-dependent pressure on defence (CPU).
         self.apply_redqueen_pressure(dt);
+        self.step_resource_regrowth(dt);
         timed!(apply_food_gravity, self.apply_food_gravity(dt));
         timed!(apply_hazards, self.apply_hazards(dt));
         timed!(resolve_collisions, self.resolve_collisions());
@@ -1569,7 +1790,7 @@ impl World {
     /// Everything after the trophic phases: coop/ripening food, reproduction,
     /// deaths, storage cap, novelty reward, synaptic scaling, goal metrics.
     /// Shared by both tick paths.
-    fn tick_epilogue(&mut self, rng: &mut impl Rng) {
+    fn tick_epilogue(&mut self, rng: &mut impl RngExt) {
         macro_rules! timed {
             ($field:ident, $call:expr) => {{
                 let _t = Instant::now();
@@ -1604,7 +1825,7 @@ impl World {
                 gpu.scratch.hidden_ns.clear();
                 gpu.scratch
                     .hidden_ns
-                    .extend(self.cells.iter().map(|c| c.genome.brain.hidden_n));
+                    .extend(self.cells.iter().map(|c| gpu_hidden_n(c, self.lesion_fraction)));
                 gpu.brain.upload_hidden_n(&gpu.scratch.hidden_ns);
                 // Cap/decay/floor run every tick; the O(hidden_n²) GS pass is
                 // throttled to every GS_PERIOD_TICKS with its per-application
@@ -1640,7 +1861,7 @@ impl World {
     /// Sprint 128: per-tick spawn pokud pod cap. Poisson-like Bernoulli draw
     /// — drobná pravděpodobnost na každý tick než hard quota per gen, aby
     /// distribuce events byla rozprostřena rovnoměrně časem.
-    fn spawn_coop_food(&mut self, rng: &mut impl Rng) {
+    fn spawn_coop_food(&mut self, rng: &mut impl RngExt) {
         if self.coop_foods.len() >= COOP_FOOD_MAX_CONCURRENT {
             return;
         }
@@ -1652,7 +1873,7 @@ impl World {
     }
 
     /// Sprint 209: per-tick Bernoulli spawn of a ripening node under the cap.
-    fn spawn_ripening_food(&mut self, rng: &mut impl Rng) {
+    fn spawn_ripening_food(&mut self, rng: &mut impl RngExt) {
         if self.ripening_foods.len() >= crate::RIPENING_FOOD_MAX_CONCURRENT {
             return;
         }
@@ -1826,7 +2047,7 @@ impl World {
         }
     }
 
-    fn apply_brownian(&mut self, _rng: &mut impl Rng, _dt: f32) {
+    fn apply_brownian(&mut self, _rng: &mut impl RngExt, _dt: f32) {
         // Brownian noise is fused into `brain_act_gpu_full` (motor →
         // brownian → batch readback). This phase is a no-op on the
         // mandatory GPU path; kept as a tick-loop call site so per-phase
@@ -1965,7 +2186,7 @@ impl World {
                 } else {
                     -crate::THERMAL_PERTURBATION_AMP
                 };
-                gpu.thermal_perturbation.add_source([x, y, 0.0], amp);
+                add_thermal_patch(&mut gpu.thermal_perturbation, [x, y, 0.0], amp);
             }
         }
         gpu.thermal_perturbation.step_into(
@@ -2031,7 +2252,7 @@ impl World {
 
     /// Sprint 51/60/61/62: --gpu-full brain_act.
     /// Sprint 62 pipeline (single Wait barrier):
-    ///   1. CPU `apply_shell_absorb` + snapshot.
+    ///   1. CPU snapshot.
     ///   2. CellsGpu uploads (metadata + velocity + ang_vel + pitch_vel).
     ///   3. GPU spatial_hash dispatch cell + food (no readback).
     ///   4. GPU SensorGather dispatch_no_readback (output stays GPU).
@@ -2061,12 +2282,10 @@ impl World {
             return;
         }
 
-        // Phase 1: CPU snapshots + apply_shell_absorb (lib helper) na CPU side
-        // pre-upload. Damage absorb se aplikuje na CPU damage_accum, pak
-        // upload do GPU; populate_inputs shader read+reset.
+        // Phase 1: CPU snapshots pre-upload; populate_inputs shader reads and
+        // resets damage_accum.
         let mut izhikevich_count = 0usize;
         for cell in &mut self.cells {
-            cell.apply_shell_absorb(dt);
             // eat_food skip optim: GPU sensor pipeline nesdílí best_food_d2 zpět
             // do CPU. Nastavíme 0.0 aby `cell_eats_food` skip nikdy netrigeroval
             // (food_grid query běží jako pre-skip baseline).
@@ -2107,7 +2326,7 @@ impl World {
                 cell.genome.vision_radius,
                 cell.last_outputs[6].max(0.0),
             ]);
-            s.hidden_ns.push(cell.genome.brain.hidden_n);
+            s.hidden_ns.push(gpu_hidden_n(cell, self.lesion_fraction));
             s.bonded_inboxes.push(cell.bonded_inbox);
             s.coop_call_signals.push(cell.coop_call_signal);
             for slot in cell.bonds.iter() {
@@ -2150,6 +2369,13 @@ impl World {
             .upload_metadata(&energies, &damage_accums, &max_speeds, &eff_radii, &masses);
         gpu.cells.upload_velocities(&velocities);
         gpu.cells.upload_angular_pitch(&angular_vels, &pitch_vels);
+        if bond_align_active(&self.cells) {
+            // Headings are GPU-resident; only the alignment phase edits the
+            // CPU mirror, so push it back just when that phase is active.
+            let headings: Vec<f32> = self.cells.iter().map(|c| c.heading).collect();
+            let pitches: Vec<f32> = self.cells.iter().map(|c| c.pitch).collect();
+            gpu.cells.upload_heading_pitch(&headings, &pitches);
+        }
         // Sprint 63: step shader uploads.
         gpu.cells.upload_positions(&positions_for_step);
         gpu.cells.upload_age_cooldown(&ages, &cooldowns);
@@ -2297,6 +2523,8 @@ impl World {
         // (kinematics + drag + energy costs + world bounce). Mutuje position/
         // velocity/heading/pitch/ang_vel/pitch_vel/age/cooldown/energy.
         // Sprint 63: skip CPU `step` fáze v `--gpu-full`.
+        let (climate_global, climate_local_count, climate_local) =
+            crate::climate_shock_gpu_terms(&self.active_climate_events, self.clock.generation);
         let step_params = StepParamsGpu {
             num_cells: n as u32,
             _pad_a0: 0,
@@ -2315,10 +2543,10 @@ impl World {
             body_cost_factor: PHYSICS_CONFIG.body_cost_factor,
             age_decay_per_sec: AGE_DECAY_PER_SEC,
             fixed_timestep_hz: FIXED_TIMESTEP_HZ,
-            spike_cost_per_sec: SPIKE_COST_PER_SEC,
+            spike_cost_per_sec: self.spike_cost_per_sec,
             shell_cost_per_sec: SHELL_COST_PER_SEC,
             attack_cost_per_sec: ATTACK_COST_PER_SEC,
-            pitch_clamp: core::f32::consts::FRAC_PI_6 * 0.5,
+            pitch_clamp: crate::PITCH_LIMIT,
             thermal_top: crate::THERMAL_TOP,
             thermal_bottom: crate::THERMAL_BOTTOM,
             thermal_q10: crate::THERMAL_Q10,
@@ -2355,6 +2583,10 @@ impl World {
             thermal_res_x: crate::SMELL_GRID_RES as u32,
             thermal_res_y: crate::SMELL_GRID_RES as u32,
             thermal_res_z: crate::SMELL_GRID_RES_Z as u32,
+            climate_global,
+            climate_local_count,
+            cell_radius_const: crate::CELL_RADIUS,
+            climate_local,
         };
         let thermal_grid_buf = gpu.thermal_perturbation.current_grid_buffer();
         gpu.step
@@ -2465,8 +2697,8 @@ impl World {
         let tick = self.clock.tick;
         let gen = self.clock.generation;
 
-        // Phase 1: par_iter_mut nad cells — sensor gather, populate inputs,
-        // apply_shell_absorb. Vrací inputs[N] pro GPU dispatch.
+        // Phase 1: par_iter_mut nad cells — sensor gather, populate inputs.
+        // Vrací inputs[N] pro GPU dispatch.
         let inputs_vec: Vec<[f32; BRAIN_INPUTS]> = self
             .cells
             .par_iter_mut()
@@ -2574,7 +2806,6 @@ impl World {
                     vibration_amp,
                     whisker_distances: cell.last_whisker_distances,
                 };
-                cell.apply_shell_absorb(dt);
                 // eat_food skip optim: cache nejbližší food d² (viz CPU path).
                 cell.last_best_food_d2 = best_food_d2;
                 let mut inputs = crate::populate_brain_inputs(cell, &sensors, vision_r);
@@ -2877,7 +3108,6 @@ impl World {
                     whisker_distances: cell.last_whisker_distances,
                 };
 
-                cell.apply_shell_absorb(dt);
                 // eat_food skip optim: cache squared distance k nejbližšímu food
                 // (vision-radius scope) pro pozdější `eat_food` early skip.
                 cell.last_best_food_d2 = best_food_d2;
@@ -3181,7 +3411,7 @@ impl World {
 
     fn apply_food_gravity(&mut self, dt: f32) {
         for food in &mut self.foods {
-            food.apply_gravity(dt, WORLD_HALF[2]);
+            food.apply_gravity(dt, WORLD_HALF[2], self.food_sink_rate);
         }
         // Sprint 42: aging + despawn expired food (value_factor ≤ 0).
         self.foods.retain_mut(|f| f.age_step());
@@ -3264,6 +3494,7 @@ impl World {
         s.lt_max_axes.clear();
         s.lt_body_dims.clear();
         s.lt_adhesion_types.clear();
+        pack_spike_rods(cells, &mut s.lt_spike_rods);
         for c in cells.iter() {
             s.lt_positions.push(c.position);
             s.lt_eff_radii.push(c.phenotype.effective_radius());
@@ -3310,6 +3541,7 @@ impl World {
                 }
             }
         }
+        gpu.collision.upload_spike_rods(&s.lt_spike_rods);
     }
 
     fn resolve_collisions_gpu_dispatch_and_drain(&mut self) {
@@ -3512,7 +3744,6 @@ impl World {
         let positions_snapshot = self.positions_snapshot_scratch.as_slice();
         for i in 0..self.cells.len() {
             let outputs_9_i = self.cells[i].last_outputs[9];
-            let pos_i = positions_snapshot[i];
             let mut bond_count = 0_usize;
             for slot in 0..MAX_BONDS_PER_CELL {
                 let Some(bond) = self.cells[i].bonds[slot] else {
@@ -3537,16 +3768,17 @@ impl World {
                     bonds_broken_this_tick += counts_break as u64;
                     continue;
                 }
-                let pos_j = positions_snapshot[j_idx];
-                let d_vec = crate::min_image_delta(pos_j, pos_i, WORLD_HALF);
+                // Evaluated in the pair's id order so both endpoints get the
+                // bit-identical distance and contact and drop the bond together.
+                let (lo, hi) = if counts_break { (i, j_idx) } else { (j_idx, i) };
+                let d_vec =
+                    crate::min_image_delta(positions_snapshot[lo], positions_snapshot[hi], WORLD_HALF);
                 let d = (d_vec[0] * d_vec[0] + d_vec[1] * d_vec[1] + d_vec[2] * d_vec[2]).sqrt();
                 let contact = if d > f32::EPSILON {
                     crate::contact_distance(
                         [d_vec[0] / d, d_vec[1] / d, d_vec[2] / d],
-                        self.cells[i].heading,
-                        &self.cells[i].phenotype,
-                        self.cells[j_idx].heading,
-                        &self.cells[j_idx].phenotype,
+                        &self.cells[lo],
+                        &self.cells[hi],
                     )
                 } else {
                     0.0
@@ -3584,22 +3816,17 @@ impl World {
                 let key = (cell_id_i, other_id);
                 self.seen_pairs_scratch.insert(key);
                 let entry = self.contact_progress.entry(key).or_insert(0);
-                *entry = entry.saturating_add(1);
+                *entry = (*entry + 1).min(CONTACT_DECAY_TICKS.max(BOND_FORM_TICKS));
             }
         }
-        // Decay / prune unseen pairs. Použijeme retain s decrementing.
+        // Unseen pairs lose one tick of progress per tick, so a lost pair
+        // reaches 0 (pruned) within CONTACT_DECAY_TICKS.
         let seen_pairs = &self.seen_pairs_scratch;
         self.contact_progress.retain(|key, ticks| {
-            if seen_pairs.contains(key) {
-                true
-            } else {
-                if *ticks > CONTACT_DECAY_TICKS {
-                    *ticks -= CONTACT_DECAY_TICKS;
-                    true
-                } else {
-                    false
-                }
+            if !seen_pairs.contains(key) {
+                *ticks -= 1;
             }
+            *ticks > 0
         });
         // Sprint 66: attempt bond formation pro pairs co dosáhly thresholdu.
         // Kontrola: same adhesion_type, oba bond_active, oba mají volný slot.
@@ -3674,10 +3901,8 @@ impl World {
             }
             let contact = crate::contact_distance(
                 [d_vec[0] / dist, d_vec[1] / dist, d_vec[2] / dist],
-                self.cells[i_a].heading,
-                &self.cells[i_a].phenotype,
-                self.cells[i_b].heading,
-                &self.cells[i_b].phenotype,
+                &self.cells[i_a],
+                &self.cells[i_b],
             );
             // contact_progress outlives the contact by a few ticks; a pair that
             // has already drifted past the tear distance would be pruned next tick.
@@ -3837,7 +4062,7 @@ impl World {
         gpu.cell_hash.dispatch(&s.lt_positions);
         let result = gpu.predate.compute(
             &s.lt_positions,
-            &s.lt_eff_radii,
+            &s.lt_bodies,
             &s.lt_headings,
             &s.lt_pitches,
             &s.lt_spikes_packed,
@@ -3858,17 +4083,15 @@ impl World {
     fn predate_params(&self) -> PredateParamsGpu {
         // Sprint 187: `size_ratio_threshold` and `attack_threshold` migrated
         // to per-cell genome (uploaded as `predation_size_ratios` /
-        // `attack_gates` buffers); the uniform slot for attack_threshold is
-        // kept as a pad to preserve UBO layout. `defense_floor` matches the
-        // pre-S187 `bond_defense_factor` floor (0.4) so the max protection
-        // remains capped.
+        // `attack_gates` buffers). `defense_floor` matches the pre-S187
+        // `bond_defense_factor` floor (0.4) so the max protection remains capped.
         PredateParamsGpu {
             num_cells: 0, // filled by compute()
             cell_size: crate::GRID_CELL_SIZE,
             cell_radius_const: crate::CELL_RADIUS,
-            defense_floor: 0.4,
+            defense_floor: self.defense_floor,
             herd_radius_sq: crate::HERD_RADIUS * crate::HERD_RADIUS,
-            _pad_attack_threshold: 0.0,
+            spike_defense: self.spike_defense_gain,
             predation_gain: crate::PREDATION_GAIN_PER_TICK * self.predation_gain_mult,
             predation_drain: crate::PREDATION_DRAIN_PER_TICK * self.predation_drain_mult,
             spike_dot_threshold: crate::SPIKE_DOT_THRESHOLD,
@@ -3877,8 +4100,11 @@ impl World {
             bonds_per_cell: MAX_BONDS_PER_CELL as u32,
             world_half_x: WORLD_HALF[0],
             world_half_y: WORLD_HALF[1],
-            flank_bonus: crate::PACK_FLANK_BONUS,
+            flank_bonus: self.pack_flank_bonus,
             flank_min_cos: crate::PACK_FLANK_MIN_COS,
+            size_gate_mode: self.size_gate_mode,
+            // Scaled with the live bite so the shell keeps its share of it.
+            shell_absorb: crate::SHELL_ABSORB_PER_TICK * self.predation_drain_mult,
             ..PredateParamsGpu::default()
         }
     }
@@ -3895,6 +4121,7 @@ impl World {
         let s = &mut gpu.scratch;
         s.lt_positions.clear();
         s.lt_eff_radii.clear();
+        s.lt_bodies.clear();
         s.lt_headings.clear();
         s.lt_pitches.clear();
         s.lt_attack_signals.clear();
@@ -3907,6 +4134,13 @@ impl World {
         for cell in cells.iter() {
             s.lt_positions.push(cell.position);
             s.lt_eff_radii.push(cell.phenotype.effective_radius());
+            let ph = &cell.phenotype;
+            s.lt_bodies.push([
+                ph.body_length,
+                ph.body_width,
+                ph.body_height,
+                ph.shell_thickness,
+            ]);
             s.lt_headings.push(cell.heading);
             s.lt_pitches.push(cell.pitch);
             s.lt_attack_signals.push(cell.last_outputs[6].max(0.0));
@@ -4038,9 +4272,13 @@ impl World {
         // a damage-free tick. Push events through the per-tick accumulator
         // and dispatch a separate Hebbian apply pass on the GPU.
         let mut acc = RewardAccumulator::with_capacity(self.cells.len() / 8);
+        let (mut gain_energy, mut drain_energy) = (0.0_f64, 0.0_f64);
         for (i, cell) in self.cells.iter_mut().enumerate().take(n_cells) {
             let gained = result.energy_delta[i];
             let damage_this_tick = result.damage_delta[i];
+            // `energy_delta` is attacker credit minus victim debit per cell.
+            gain_energy += (gained + damage_this_tick) as f64;
+            drain_energy += damage_this_tick as f64;
 
             cell.energy += gained;
             cell.damage_accum += damage_this_tick;
@@ -4086,6 +4324,8 @@ impl World {
                 cell.under_attack_streak = 0;
             }
         }
+        self.pred_gain_energy_gen += gain_energy;
+        self.pred_drain_energy_gen += drain_energy;
         self.predation_events_gen += result.total_events as u64;
 
         if !acc.is_empty() {
@@ -4190,6 +4430,8 @@ impl World {
             s.lt_carnivore.push(c.genome.carnivore_score);
             s.lt_max_axes.push(c.phenotype.max_axis());
         }
+        pack_spike_rods(cells, &mut s.lt_spike_rods);
+        gpu.eat_food.upload_spike_rods(&s.lt_spike_rods);
         s.lt_food_positions.clear();
         s.lt_food_kinds.clear();
         s.lt_food_age_ticks.clear();
@@ -4254,11 +4496,8 @@ impl World {
         // Pass 2 (sequential): resolve. Per cell_idx v insertion order — first
         // cell to claim a food wins. Matches pre-Sprint-57 ordering (sekvenční
         // outer loop with eaten_scratch shortcut).
-        // Sprint 78: cluster food share. Pokud má eater bondy, partner cells
-        // dostávají `value × BOND_FOOD_SHARE_FRAC` extra energy (free reward,
-        // no conservation — modeluje tissue cooperation). Sebráno do
-        // share_deltas Vec během iterace, aplikováno post-loop kvůli
-        // simultaneous mutable borrow.
+        // Bonded food share is a transfer out of the eater's harvest, collected
+        // in share_deltas and applied post-loop (simultaneous mutable borrow).
         let mut ate_cell_indices: Vec<usize> = Vec::new();
         let mut share_deltas: Vec<(usize, f32)> = Vec::new();
         for (cell_idx, opt) in candidates.iter().enumerate() {
@@ -4267,9 +4506,13 @@ impl World {
                     continue;
                 }
                 self.eaten_scratch[*food_idx] = true;
-                let bonds_copy;
+                let eaten = &self.foods[*food_idx];
+                if self.regrowth_enabled && eaten.kind == crate::FoodKind::Plant {
+                    self.resource
+                        .deplete(eaten.position, self.regrowth_depletion_per_food);
+                }
+                let n_bonds;
                 let donor_state;
-                let donor_lineage;
                 let donor_altruism;
                 let harvested;
                 {
@@ -4282,42 +4525,21 @@ impl World {
                     // taken from the actual harvest, not the raw value.
                     harvested = *value * cell.phenotype.sa_v_uptake_factor();
                     cell.energy += harvested;
-                    bonds_copy = cell.bonds;
+                    n_bonds = cell.n_bonds();
                     donor_state = cell.cell_state;
-                    donor_lineage = cell.kin_key;
                     donor_altruism = cell.genome.altruism_share_frac;
                 }
-                // Sprint 80: donor's cell_state modulates share fraction.
-                // State≈0 (selfish) → ~0%; state≈1 (altruist) → full rate.
-                // Sprint 193: share is conservative + sub-linear. The donor
-                // distributes a FIXED pool `value × altruism × state` split
-                // evenly across its bonded partners, so per-partner share is
-                // `1/n` and total energy injected into a cluster no longer
-                // scales with its size. Pre-S193 each partner received the
-                // full pool times a super-linear `cluster_mult`, making large
-                // clusters a runaway free-energy attractor that swamped any
-                // foraging-skill selection (S193 5×100-gen sweep:
-                // bond_active_frac 0 → 0.93). `self.kin_filter` (Sprint 87
-                // Hamilton sweep) still gates sharing to same-lineage
-                // partners when set.
-                let n_bonds = bonds_copy.iter().filter(|b| b.is_some()).count() as u32;
                 let share_value =
                     bonded_food_share(harvested, donor_altruism, donor_state, n_bonds);
                 if share_value > 0.0 {
-                    for bond_opt in bonds_copy.iter() {
-                        if let Some(bond) = bond_opt {
-                            if let Some(&partner_idx) = id_to_idx.get(&bond.other_cell_id) {
-                                if self.kin_filter
-                                    && self.cells[partner_idx].kin_key != donor_lineage
-                                {
-                                    continue;
-                                }
-                                if partner_idx != cell_idx {
-                                    share_deltas.push((partner_idx, share_value));
-                                }
-                            }
-                        }
-                    }
+                    push_bond_share(
+                        &self.cells,
+                        id_to_idx,
+                        self.kin_filter,
+                        cell_idx,
+                        share_value,
+                        &mut share_deltas,
+                    );
                 }
                 if use_gpu_hebbian {
                     // Sprint 187: per-cell food-drive weight (pre-S187: 1.0).
@@ -4390,7 +4612,7 @@ impl World {
     /// candidates in parallel, CPU pushes the first `budget` valid ones into
     /// `self.foods`. Variable allocation stays CPU-side; GPU only does the
     /// rejection work (world_map richness + obstacle mask + cell exclusion).
-    fn spawn_food_dispatch(&mut self, rng: &mut impl Rng, budget: usize) {
+    fn spawn_food_dispatch(&mut self, rng: &mut impl RngExt, budget: usize) {
         if budget == 0 || self.cells.is_empty() {
             // wgpu refuses zero-sized storage bindings; the food-spawn shader
             // also has nothing to reject against if the population is dead.
@@ -4413,6 +4635,9 @@ impl World {
             // `cell_hash` still holds predate's rebuild from these same
             // positions: nothing moves cells between predate and here.
             gpu.food_spawn.seed_attempts(&seeds);
+            if self.regrowth_enabled {
+                gpu.food_spawn.upload_regrowth(self.resource.as_slice());
+            }
             let r =
                 gpu.food_spawn
                     .compute(k, &s.lt_positions, &s.lt_max_axes, &gpu.cell_hash, params);
@@ -4422,7 +4647,7 @@ impl World {
         self.spawn_food_push(&result, k, budget);
     }
 
-    fn food_spawn_seeds(rng: &mut impl Rng, k: usize) -> Vec<[u32; 4]> {
+    fn food_spawn_seeds(rng: &mut impl RngExt, k: usize) -> Vec<[u32; 4]> {
         (0..k)
             .map(|_| {
                 [
@@ -4464,11 +4689,15 @@ impl World {
             obstacle_nx: obs_nx,
             obstacle_ny: obs_ny,
             obstacle_nz: obs_nz,
-            _pad0: 0,
+            food_patch_scale_y: crate::periodic_wavenumber(crate::FOOD_PATCH_SCALE, WORLD_HALF[1]),
             generation: self.clock.generation as u32,
-            food_patch_contrast: crate::FOOD_PATCH_CONTRAST,
-            food_patch_scale: crate::FOOD_PATCH_SCALE,
-            food_patch_drift: crate::FOOD_PATCH_DRIFT,
+            food_patch_contrast: self.food_patch_contrast,
+            food_patch_scale_x: crate::periodic_wavenumber(crate::FOOD_PATCH_SCALE, WORLD_HALF[0]),
+            food_patch_drift: self.food_patch_drift,
+            regrowth_enabled: self.regrowth_enabled as u32,
+            regrowth_nx: self.resource.nx as u32,
+            regrowth_ny: self.resource.ny as u32,
+            regrowth_cell_size: self.resource.cell_size,
         }
     }
 
@@ -4490,7 +4719,16 @@ impl World {
         }
     }
 
-    fn spawn_food(&mut self, rng: &mut impl Rng) {
+    /// Drops the newest foods that would overflow the fixed-size GPU food
+    /// buffers; the sensor pool holds foods and coop foods together.
+    pub fn clamp_foods_to_gpu_capacity(&mut self) {
+        if let Some(gpu) = self.gpu_full.as_ref() {
+            let cap = gpu.eat_food.food_capacity().saturating_sub(self.coop_foods.len());
+            self.foods.truncate(cap);
+        }
+    }
+
+    fn spawn_food(&mut self, rng: &mut impl RngExt) {
         let to_spawn = self.spawn_food_budget();
         if to_spawn > 0 {
             self.spawn_food_dispatch(rng, to_spawn);
@@ -4509,8 +4747,9 @@ impl World {
         if self.foods.len() >= target {
             return 0;
         }
-        let quota = FOOD_SPAWN_RATE * crate::FOOD_SPAWN_PERIOD_TICKS as usize;
-        (target - self.foods.len()).min(quota)
+        // The multiplier scales the influx too: cells keep the stock below the
+        // target, so a lower target alone never reaches them.
+        (target - self.foods.len()).min(food_spawn_quota(self.food_factor_mult))
     }
 
     /// Sync `Genome.brain` for every cell from the persistent GPU buffer
@@ -4641,14 +4880,51 @@ impl World {
         }
     }
 
-    fn reproduce(&mut self, rng: &mut impl Rng) {
+    /// Orders candidates for a binding birth budget: richest first, so a slot
+    /// goes to whoever gathered the most energy instead of the lowest index,
+    /// and only parents with room, so a walled-in cell cannot hold a slot it
+    /// would waste every tick.
+    fn ration_fertile(&self, fertile: &mut Vec<(usize, [f32; 3])>) {
+        fertile.sort_by(|a, b| self.cells[b.0].energy.total_cmp(&self.cells[a.0].energy));
+        if !self.birth_needs_space {
+            return;
+        }
+        let fraction = self.birth_space_fraction;
+        let mut grid = crate::OccupancyGrid::new(WORLD_HALF, crate::BIRTH_SPACE_BUCKET);
+        for c in &self.cells {
+            grid.insert(c.position, crate::Footprint::of(c));
+        }
+        fertile.retain(|&(idx, _)| {
+            let parent = &self.cells[idx];
+            let body = crate::Footprint::of(parent);
+            // The parent's own spot is taken, so this only sweeps the ring,
+            // which clears the parent in every direction.
+            crate::find_free_spot(
+                &grid,
+                parent.position,
+                None,
+                parent.position,
+                fraction * crate::CELL_RADIUS * 2.0 * body.max_axis() * 1.001,
+                parent.heading,
+                crate::BIRTH_SPACE_ATTEMPTS,
+                body,
+                fraction,
+            )
+            .is_some()
+        });
+    }
+
+    fn reproduce(&mut self, rng: &mut impl RngExt) {
         let current_pop = self.cells.len();
         if current_pop >= self.max_population {
             return;
         }
         let budget = self.max_population - current_pop;
-        let fertile = self.collect_fertile();
+        let mut fertile = self.collect_fertile();
         self.fertile_ticks_gen += fertile.len() as u64;
+        if fertile.len() > budget {
+            self.ration_fertile(&mut fertile);
+        }
         // S213: facultative split — each fertile cell rolls sexual (seek a mate)
         // vs asexual (divide alone) by its `sexual_pref` gene. Evolution tunes
         // the gene, revealing which strategy wins in this environment.
@@ -4662,18 +4938,57 @@ impl World {
             }
         }
         let mating_r2 = self.mating_radius * self.mating_radius;
-        let matings = crate::pair_fertile(&sexual, mating_r2, budget, WORLD_HALF);
+        let mut matings = crate::pair_fertile(&sexual, mating_r2, budget, WORLD_HALF);
         let child_start = self.cells.len();
-        let (mut to_spawn, mut reinjected) = self.spawn_children_from_matings(&matings, rng);
-        let n_matings = to_spawn.len();
+        let (mut to_spawn, mut reinjected, mut xover_stats) =
+            self.spawn_children_from_matings(&matings, rng);
         // S213: asexual divisions fill the remaining birth budget.
         let division_budget = budget.saturating_sub(to_spawn.len());
-        let (division_children, division_parents) =
+        let (division_children, mut division_parents) =
             self.spawn_children_from_divisions(&asexual, division_budget, rng);
         to_spawn.extend(division_children);
         reinjected.resize(to_spawn.len(), false);
+        if self.birth_needs_space {
+            self.place_births_in_free_space(
+                &mut to_spawn,
+                &mut reinjected,
+                &mut xover_stats,
+                &mut matings,
+                &mut asexual,
+                &mut division_parents,
+            );
+        }
+        let n_matings = matings.len();
         let n_births = to_spawn.len();
+        // Parent-side bookkeeping only for births that are final.
+        for &(a, _) in matings.iter() {
+            self.cells[a].adopt_offspring_kin_key();
+        }
+        for &p in asexual.iter().take(division_parents.len()) {
+            self.cells[p].adopt_offspring_kin_key();
+        }
+        for (stats, &elite) in xover_stats.iter().zip(reinjected.iter()) {
+            match (elite, stats) {
+                (true, _) => self.reinject_count_gen += 1,
+                (false, Some((matched, links))) => {
+                    self.xover_matched_gen += matched;
+                    self.xover_links_gen += links;
+                    self.xover_count_gen += 1;
+                }
+                (false, None) => {}
+            }
+        }
         self.births_gen += n_births as u64;
+        if self.lesion_fraction > 0.0 {
+            let parents = matings
+                .iter()
+                .flat_map(|&(a, b)| [a, b])
+                .chain(asexual.iter().take(division_parents.len()).copied());
+            for p in parents {
+                let k = is_lesioned(self.cells[p].cell_id, self.lesion_fraction) as usize;
+                self.lesion.births[k] += 1;
+            }
+        }
         if let Some(x) = self.sexual_pref_lock {
             for child in &mut to_spawn {
                 child.genome.sexual_pref = x;
@@ -4765,7 +5080,10 @@ impl World {
             for (k, &parent_opt) in division_parents.iter().enumerate() {
                 if let Some(parent_idx) = parent_opt {
                     let child_idx = child_start + n_matings + k;
-                    self.orient_division_daughter(parent_idx, child_idx);
+                    // The space lever already placed the daughter pre-extend.
+                    if !self.birth_needs_space {
+                        self.orient_division_daughter(parent_idx, child_idx);
+                    }
                     self.attach_birth_bond(parent_idx, child_idx);
                 }
             }
@@ -4780,19 +5098,118 @@ impl World {
     /// sheets). World-bounds wrap is left to next tick's `step` (same accepted
     /// race as the jitter path).
     fn orient_division_daughter(&mut self, parent_idx: usize, child_idx: usize) {
-        let parent = &self.cells[parent_idx];
-        let child = &self.cells[child_idx];
-        let angle = parent.heading + parent.genome.division_angle;
-        let dir = [angle.cos(), angle.sin(), 0.0];
-        let pos_p = parent.position;
-        let d = crate::contact_distance(
-            dir,
-            parent.heading,
-            &parent.phenotype,
-            child.heading,
-            &child.phenotype,
-        );
-        self.cells[child_idx].position = [pos_p[0] + dir[0] * d, pos_p[1] + dir[1] * d, pos_p[2]];
+        self.cells[child_idx].position =
+            division_daughter_position(&self.cells[parent_idx], &self.cells[child_idx]);
+    }
+
+    /// Space as a birth resource: keep only newborns that fit into free space
+    /// (their canonical spot, or a ring around the parent at contact distance);
+    /// a refused birth refunds the parents' investment, their cooldown stays as
+    /// the price of the attempt. The parallel bookkeeping vectors are compacted
+    /// so the rest of `reproduce` only sees real births.
+    fn place_births_in_free_space(
+        &mut self,
+        to_spawn: &mut Vec<Cell>,
+        reinjected: &mut Vec<bool>,
+        xover_stats: &mut Vec<Option<(u64, u64)>>,
+        matings: &mut Vec<(usize, usize)>,
+        asexual: &mut Vec<usize>,
+        division_parents: &mut Vec<Option<usize>>,
+    ) {
+        if to_spawn.is_empty() {
+            return;
+        }
+        let n_matings = matings.len();
+        let n_div = division_parents.len();
+        debug_assert_eq!(to_spawn.len(), n_matings + n_div);
+        let fraction = self.birth_space_fraction;
+        let mut grid = crate::OccupancyGrid::new(WORLD_HALF, crate::BIRTH_SPACE_BUCKET);
+        for c in &self.cells {
+            grid.insert(c.position, crate::Footprint::of(c));
+        }
+        let mut keep = Vec::with_capacity(to_spawn.len());
+        let mut refunds: Vec<(usize, bool)> = Vec::new();
+        for (i, child) in to_spawn.iter_mut().enumerate() {
+            let (anchor_idx, inheriting) = if i < n_matings {
+                let (a, b) = matings[i];
+                // The parent the canonical spot was derived from (cluster
+                // parent + jitter, or either side of the midpoint).
+                let da = crate::min_image_delta(child.position, self.cells[a].position, WORLD_HALF);
+                let db = crate::min_image_delta(child.position, self.cells[b].position, WORLD_HALF);
+                let (la, lb) = (da[0] * da[0] + da[1] * da[1], db[0] * db[0] + db[1] * db[1]);
+                (if lb < la { b } else { a }, false)
+            } else {
+                let k = i - n_matings;
+                (asexual[k], division_parents[k].is_some())
+            };
+            let parent = &self.cells[anchor_idx];
+            // A polarity daughter sits at the parent's contact distance by
+            // construction: the parent must not block that spot, and the ring
+            // sweep starts from the polarity so a blocked spot stays nearby.
+            let (canonical, canonical_except, base_angle) = if inheriting {
+                (
+                    division_daughter_position(parent, child),
+                    Some(parent.position),
+                    parent.heading + parent.genome.division_angle,
+                )
+            } else {
+                (child.position, None, child.heading)
+            };
+            let body = crate::Footprint::of(child);
+            let ring = fraction
+                * crate::CELL_RADIUS
+                * (crate::Footprint::of(parent).max_axis() + body.max_axis())
+                * 1.001;
+            let spot = crate::find_free_spot(
+                &grid,
+                canonical,
+                canonical_except,
+                parent.position,
+                ring,
+                base_angle,
+                crate::BIRTH_SPACE_ATTEMPTS,
+                body,
+                fraction,
+            );
+            match spot {
+                Some(p) => {
+                    child.position = p;
+                    grid.insert(p, body);
+                    keep.push(true);
+                }
+                None => {
+                    if i < n_matings {
+                        refunds.extend([(matings[i].0, true), (matings[i].1, true)]);
+                    } else {
+                        refunds.push((anchor_idx, false));
+                    }
+                    keep.push(false);
+                }
+            }
+        }
+        for (idx, mated) in refunds {
+            let c = &self.cells[idx];
+            let cost = if mated { self.mating_cost(c) } else { self.division_cost(c) };
+            self.cells[idx].energy += cost;
+        }
+        let refused = keep.iter().filter(|&&k| !k).count();
+        self.births_no_space_gen += refused as u64;
+        if refused == 0 {
+            return;
+        }
+        let mut it = keep.iter();
+        to_spawn.retain(|_| *it.next().unwrap());
+        let mut it = keep.iter();
+        reinjected.retain(|_| *it.next().unwrap());
+        let mut it = keep[..n_matings].iter();
+        matings.retain(|_| *it.next().unwrap());
+        let mut it = keep[..n_matings].iter();
+        xover_stats.retain(|_| *it.next().unwrap());
+        asexual.truncate(n_div);
+        let mut it = keep[n_matings..].iter();
+        asexual.retain(|_| *it.next().unwrap());
+        let mut it = keep[n_matings..].iter();
+        division_parents.retain(|_| *it.next().unwrap());
     }
 
     /// Symmetric parent↔daughter bond at birth (heritable multicellularity).
@@ -4878,12 +5295,23 @@ impl World {
     /// daughter inherits a bond to its parent (gated by the parent's
     /// `bond_inherit_pref` gene), else `None`. The caller wires the bonds
     /// post-extend.
+    /// What a dividing parent pays: the child's energy plus its whole body.
+    fn division_cost(&self, parent: &Cell) -> f32 {
+        parent.genome.birth_energy + self.birth_body_cost
+    }
+
+    /// What each mating parent pays: its donation plus half of the one body.
+    fn mating_cost(&self, parent: &Cell) -> f32 {
+        parent.genome.birth_energy + 0.5 * self.birth_body_cost
+    }
+
     fn spawn_children_from_divisions(
         &mut self,
         divisions: &[usize],
         budget: usize,
-        rng: &mut impl Rng,
+        rng: &mut impl RngExt,
     ) -> (Vec<Cell>, Vec<Option<usize>>) {
+        let mcfg = self.mutation_config;
         let mut children = Vec::new();
         let mut parents = Vec::new();
         for &idx in divisions {
@@ -4893,13 +5321,15 @@ impl World {
             let cell_id = self.next_cell_id;
             self.next_cell_id += 1;
             let inherit_pref = self.cells[idx].genome.bond_inherit_pref;
+            let cost = self.division_cost(&self.cells[idx]);
             let kin_key = {
                 let parent = &mut self.cells[idx];
-                parent.energy -= parent.genome.birth_energy;
+                parent.energy -= cost;
                 parent.reproduce_cooldown_ticks = MATING_COOLDOWN_TICKS;
-                parent.kin_key_for_offspring()
+                parent.offspring_kin_key()
             };
-            let mut child = crate::make_division_child_no_brain(&self.cells[idx], rng, cell_id);
+            let mut child =
+                crate::make_division_child_no_brain(&self.cells[idx], rng, cell_id, &mcfg);
             child.kin_key = kin_key;
             children.push(child);
             // Heritable-multicellularity gene: roll whether this daughter keeps
@@ -4959,7 +5389,7 @@ impl World {
                     lineage_norm,
                     sf,
                     bf,
-                    c.genome.birth_energy,
+                    self.division_cost(c),
                     c.phenotype.max_energy_capacity(),
                 );
                 c.energy >= scaled
@@ -4977,9 +5407,12 @@ impl World {
     fn spawn_children_from_matings(
         &mut self,
         matings: &[(usize, usize)],
-        rng: &mut impl Rng,
-    ) -> (Vec<Cell>, Vec<bool>) {
+        rng: &mut impl RngExt,
+    ) -> (Vec<Cell>, Vec<bool>, Vec<Option<(u64, u64)>>) {
         let generation = self.clock.generation;
+        let mcfg = self.mutation_config;
+        // Per child: (matched, links) of the crossover, None for an elite copy.
+        let mut xover_stats = Vec::with_capacity(matings.len());
         // Wave K: skip the per-pair `download_brain_at` round-trip — mating
         // only touches `Genome.cppn` (`make_mating_child_no_brain`), so the
         // parent brain isn't actually read here. CPU `Cell.genome.brain`
@@ -5016,6 +5449,10 @@ impl World {
         let mut children = Vec::with_capacity(matings.len());
         let mut reinjected = Vec::with_capacity(matings.len());
         for (i, &(a, b)) in matings.iter().enumerate() {
+            let (cost_a, cost_b) = (
+                self.mating_cost(&self.cells[a]),
+                self.mating_cost(&self.cells[b]),
+            );
             let (lo, hi) = if a < b { (a, b) } else { (b, a) };
             let (left, right) = self.cells.split_at_mut(hi);
             let cell_lo = &mut left[lo];
@@ -5025,22 +5462,26 @@ impl World {
             } else {
                 (cell_hi, cell_lo)
             };
-            // Sprint 187: absolute donation replaces halve-and-give. Each
-            // parent pays its own gene-encoded `birth_energy`; child energy
-            // is the sum, computed inside `make_mating_child` from parent
-            // genomes. The fertile-check (`reproduce_at_energy`) plus the
-            // `clamp_birth_energy` invariant guarantee the post-subtraction
-            // energy stays at or above `REPRODUCE_BIRTH_SAFETY_MARGIN`.
-            cell_a.energy -= cell_a.genome.birth_energy;
-            cell_b.energy -= cell_b.genome.birth_energy;
+            // Each parent donates its own gene-encoded `birth_energy` (the
+            // child's energy is the sum, set in `make_mating_child`) and half
+            // of the body. The floor in `reproduce_threshold` keeps the
+            // post-payment energy above `REPRODUCE_BIRTH_SAFETY_MARGIN`.
+            cell_a.energy -= cost_a;
+            cell_b.energy -= cost_b;
             cell_a.reproduce_cooldown_ticks = MATING_COOLDOWN_TICKS;
             cell_b.reproduce_cooldown_ticks = MATING_COOLDOWN_TICKS;
-            let kin_key = cell_a.kin_key_for_offspring();
+            let kin_key = cell_a.offspring_kin_key();
             let (mut child, homology) = if use_gpu_cppn {
-                crate::make_mating_child_no_brain_with_homology(cell_a, cell_b, rng, child_ids[i])
+                crate::make_mating_child_no_brain_with_homology(
+                    cell_a,
+                    cell_b,
+                    rng,
+                    child_ids[i],
+                    &mcfg,
+                )
             } else {
                 (
-                    crate::make_mating_child(cell_a, cell_b, rng, child_ids[i]),
+                    crate::make_mating_child(cell_a, cell_b, rng, child_ids[i], &mcfg),
                     crate::CrossoverHomology::default(),
                 )
             };
@@ -5051,43 +5492,62 @@ impl World {
             // GPU CPPN dispatch materialises its brain weights identically; the
             // placeholder brain carries the elite's hidden_n.
             let elite =
-                !elite_pool.is_empty() && rng.random::<f32>() < crate::ELITE_REINJECT_FRACTION;
+                !elite_pool.is_empty() && rng.random::<f32>() < self.elite_reinject_fraction;
             if elite {
                 let pick = rng.random_range(0..elite_pool.len());
-                child.genome = elite_pool[pick].mutate_no_brain(rng, &crate::MUTATION_CONFIG);
+                child.genome = elite_pool[pick].mutate_no_brain(rng, &mcfg);
                 child.phenotype = crate::Phenotype::from_genome(&child.genome);
                 // An archived genome re-entering the population is a new
                 // founder: it starts its own lineage and family, so the
                 // genealogy counter keeps reflecting innovation events
                 // instead of decaying to the last surviving founder.
                 found_new_lineage(&mut child, generation);
-                self.reinject_count_gen += 1;
-            } else {
-                self.xover_matched_gen += homology.matched as u64;
-                self.xover_links_gen += homology.links() as u64;
-                self.xover_count_gen += 1;
             }
+            xover_stats.push(if elite {
+                None
+            } else {
+                Some((homology.matched as u64, homology.links() as u64))
+            });
             children.push(child);
             reinjected.push(elite);
         }
-        (children, reinjected)
+        (children, reinjected, xover_stats)
     }
 
-    fn die_and_drop_carrion(&mut self, rng: &mut impl Rng) {
+    fn die_and_drop_carrion(&mut self, rng: &mut impl RngExt) {
         let half = WORLD_HALF;
+        if self.lifespan_median_gens > 0.0 {
+            let median = self.lifespan_median_gens;
+            for cell in &mut self.cells {
+                if cell.energy > 0.0
+                    && rng.random::<f32>() < age_death_probability(cell.age, median)
+                {
+                    cell.energy = 0.0;
+                    self.age_deaths_gen += 1;
+                }
+            }
+        }
+        if self.lesion_fraction > 0.0 {
+            for cell in &self.cells {
+                let k = is_lesioned(cell.cell_id, self.lesion_fraction) as usize;
+                self.lesion.cell_ticks[k] += 1;
+                self.lesion.deaths[k] += (cell.energy <= 0.0) as u64;
+            }
+        }
         let mut new_foods: Vec<Food> = Vec::new();
 
         // Phase 1: emit carrion food for dead cells (read-only iteration).
         for cell in &self.cells {
             if cell.energy <= 0.0 {
                 for _ in 0..CARRION_FOOD_COUNT {
-                    let pos = [
-                        (cell.position[0] + rng.random_range(-CELL_RADIUS..CELL_RADIUS))
-                            .clamp(-half[0], half[0]),
-                        (cell.position[1] + rng.random_range(-CELL_RADIUS..CELL_RADIUS))
-                            .clamp(-half[1], half[1]),
-                        cell.position[2].clamp(-half[2], half[2]),
-                    ];
+                    let pos = crate::spatial::wrap_position_xy(
+                        [
+                            cell.position[0] + rng.random_range(-CELL_RADIUS..CELL_RADIUS),
+                            cell.position[1] + rng.random_range(-CELL_RADIUS..CELL_RADIUS),
+                            cell.position[2].clamp(-half[2], half[2]),
+                        ],
+                        half,
+                    );
                     new_foods.push(Food {
                         position: pos,
                         age_ticks: 0,
@@ -5164,12 +5624,61 @@ impl World {
 // World-map richness → food-value multiplier. Used only by tests now (eat_food
 // moved to GPU shader which inlines the formula directly).
 #[allow(dead_code)]
+/// Voxel offsets (world units) and Gaussian weights of one thermal patch:
+/// every voxel within 2σ of the centre. A patch is a blob of temperature, not
+/// a point: a lone voxel at the amplitude diffuses below 0.01 K within a
+/// second.
+pub fn thermal_patch_stencil() -> Vec<([f32; 3], f32)> {
+    let res = [SMELL_GRID_RES, SMELL_GRID_RES, SMELL_GRID_RES_Z];
+    let cs: [f32; 3] = [0, 1, 2].map(|a| 2.0 * WORLD_HALF[a] / res[a] as f32);
+    let sigma = crate::THERMAL_PATCH_SIGMA;
+    let reach = cs.map(|c| (2.0 * sigma / c).floor() as i32);
+    let mut out = Vec::new();
+    for k in -reach[2]..=reach[2] {
+        for j in -reach[1]..=reach[1] {
+            for i in -reach[0]..=reach[0] {
+                let off = [i as f32 * cs[0], j as f32 * cs[1], k as f32 * cs[2]];
+                let r2: f32 = off.iter().map(|o| o * o).sum();
+                if r2 <= 4.0 * sigma * sigma {
+                    out.push((off, (-r2 / (2.0 * sigma * sigma)).exp()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `SPIKE_SLOTS` × (length, azimuth, elevation, complexity) per cell; slots
+/// past the active count are dormant genes, so their rods get length 0.
+fn pack_spike_rods(cells: &[Cell], out: &mut Vec<[f32; 4]>) {
+    out.clear();
+    for c in cells {
+        let active = c.phenotype.spike_count as usize;
+        out.extend(c.phenotype.spikes.iter().enumerate().map(|(k, sp)| {
+            let length = if k < active { sp.length } else { 0.0 };
+            [length, sp.azimuth_offset, sp.elevation_offset, sp.complexity]
+        }));
+    }
+}
+
+fn add_thermal_patch(field: &mut FieldGpu, center: [f32; 3], amp: f32) {
+    for (off, w) in thermal_patch_stencil() {
+        field.add_source([0, 1, 2].map(|a| center[a] + off[a]), amp * w);
+    }
+}
+
 pub fn food_multiplier(noise: f32) -> f32 {
     WORLD_MAP_FOOD_FLOOR + WORLD_MAP_FOOD_AMP * noise
 }
 
 pub fn hazard_drain(noise: f32) -> f32 {
     HAZARD_DRAIN_PER_SEC * (HAZARD_FLOOR + HAZARD_AMP * noise)
+}
+
+/// Plants one spawn burst may add at the given `food_factor_mult`.
+fn food_spawn_quota(mult: f32) -> usize {
+    let per_burst = FOOD_SPAWN_RATE as f32 * crate::FOOD_SPAWN_PERIOD_TICKS as f32;
+    (per_burst * mult.min(crate::FOOD_FACTOR_MULT_MAX)).round() as usize
 }
 
 pub fn food_target(factor: f32) -> usize {
@@ -5195,22 +5704,37 @@ pub fn scarcity_factor(generation: u64) -> f32 {
     1.0 + (SCARCITY_FLOOR - 1.0) * t
 }
 
-/// Sprint 193: per-partner bonded food-share amount. When a bonded cell eats
-/// food worth `value`, it distributes a fixed pool `value × altruism × state`
-/// split evenly across its `n_bonds` partners — so per-partner share is `1/n`
-/// and the total energy injected into a cluster is independent of its size.
-///
-/// Pre-S193 every partner received the full pool scaled by a super-linear
-/// `cluster_mult = 1 + (n−1) × cluster_bonus`, making total energy injected
-/// per food grow ~quadratically with cluster size. That turned "join the
-/// largest cluster" into a runaway attractor that swamped foraging-skill
-/// selection; the S193 scarcity ramp amplified it instead of breaking it
-/// (see `docs/sprints/193-202-environment-pressure.md`).
+/// Per-partner bonded food share: the eater gives away the fraction
+/// `altruism × state` (≤ 1) of its harvest `value`, split evenly across its
+/// `n_bonds` partners, so the cluster's take never depends on its size.
 pub fn bonded_food_share(value: f32, altruism: f32, state: f32, n_bonds: u32) -> f32 {
     if n_bonds == 0 {
         return 0.0;
     }
-    (value * altruism * state) / n_bonds as f32
+    value * (altruism * state).clamp(0.0, 1.0) / n_bonds as f32
+}
+
+/// Moves `share` from the donor to each bonded partner (kin only under
+/// `kin_filter`) as `(cell index, energy delta)` pairs that sum to zero.
+fn push_bond_share(
+    cells: &[Cell],
+    id_to_idx: &rustc_hash::FxHashMap<u64, usize>,
+    kin_filter: bool,
+    donor: usize,
+    share: f32,
+    out: &mut Vec<(usize, f32)>,
+) {
+    let kin = cells[donor].kin_key;
+    for bond in cells[donor].bonds.iter().flatten() {
+        let Some(&partner) = id_to_idx.get(&bond.other_cell_id) else {
+            continue;
+        };
+        if partner == donor || (kin_filter && cells[partner].kin_key != kin) {
+            continue;
+        }
+        out.push((partner, share));
+        out.push((donor, -share));
+    }
 }
 
 /// Sprint 205: fitness-sharing multiplier on the reproduction energy threshold.
@@ -5238,15 +5762,15 @@ pub fn novelty_reproduce_scale(weight: f32, behavior_freq: f32) -> f32 {
 /// lowers it for rare ones. The result is clamped to `capacity − margin` so the
 /// S203 storage cap can still throttle a dominant lineage (it must fill nearer
 /// its ceiling) without ever making reproduction physically impossible, and
-/// floored at `birth_energy + margin` so a fertile parent keeps the safety
-/// margin after giving birth.
+/// floored at `birth_cost + margin` so a fertile parent keeps the safety
+/// margin after paying for the most expensive birth it can give.
 pub fn reproduce_threshold(
     reproduce_at_energy: f32,
     lineage_freq: f32,
     lineage_norm: f32,
     species_freq: f32,
     behavior_freq: f32,
-    birth_energy: f32,
+    birth_cost: f32,
     capacity: f32,
 ) -> f32 {
     (reproduce_at_energy
@@ -5255,7 +5779,7 @@ pub fn reproduce_threshold(
         * species_fitness_share_scale(crate::FITNESS_SHARE_PRESSURE, species_freq)
         * novelty_reproduce_scale(crate::NOVELTY_BONUS_WEIGHT, behavior_freq))
     .min(capacity - crate::REPRODUCE_BIRTH_SAFETY_MARGIN)
-    .max(birth_energy + crate::REPRODUCE_BIRTH_SAFETY_MARGIN)
+    .max(birth_cost + crate::REPRODUCE_BIRTH_SAFETY_MARGIN)
 }
 
 /// NEAT dynamic compatibility threshold: nudge it up when the population
@@ -5289,10 +5813,11 @@ pub fn found_new_lineage(child: &mut Cell, generation: u64) {
 }
 
 /// Sprint 208: utilization-weighted brain metabolism cost for one cell. Sums
-/// each active hidden neuron's activation magnitude above `epsilon` (silent
-/// neurons cost nothing) and scales by `cost_per_util × dt`. Pure — testable
-/// without a `World`.
+/// each active hidden neuron's activity (`NeuronModel::activity`) above
+/// `epsilon` (silent neurons cost nothing) and scales by `cost_per_util × dt`.
+/// Pure — testable without a `World`.
 pub fn brain_metabolism_cost(
+    model: crate::NeuronModel,
     last_hidden: &[f32],
     hidden_n: usize,
     epsilon: f32,
@@ -5301,7 +5826,7 @@ pub fn brain_metabolism_cost(
 ) -> f32 {
     let mut util = 0.0_f32;
     for &a in last_hidden.iter().take(hidden_n.min(last_hidden.len())) {
-        let m = a.abs();
+        let m = model.activity(a);
         if m > epsilon {
             util += m - epsilon;
         }
@@ -5518,5 +6043,492 @@ mod birth_bond_tests {
         // Parent full → no inherited bond on either side.
         assert_eq!(world.cells[0].n_bonds() as usize, MAX_BONDS_PER_CELL);
         assert_eq!(world.cells[1].n_bonds(), 0);
+    }
+}
+
+/// Axis C: an inheriting division daughter sits at the parent's touching
+/// distance along its heritable polarity (`heading + division_angle`).
+fn division_daughter_position(parent: &Cell, child: &Cell) -> [f32; 3] {
+    let angle = parent.heading + parent.genome.division_angle;
+    let dir = [angle.cos(), angle.sin(), 0.0];
+    let pos_p = parent.position;
+    let d = crate::contact_distance(dir, parent, child);
+    [pos_p[0] + dir[0] * d, pos_p[1] + dir[1] * d, pos_p[2]]
+}
+
+/// The alignment phase (and its heading write-back) runs only while some
+/// cell carries a nonzero gain — exact, so a frozen zero gene costs nothing.
+fn bond_align_active(cells: &[Cell]) -> bool {
+    cells.iter().any(|c| c.genome.align_gain > 0.0)
+}
+
+/// Σ sin(θ_j − θ_i) over the bonded partners of each cell; `partner_idx` is the
+/// flat `n × bonds_per_cell` slot table with −1 for empty slots.
+pub fn bond_alignment_deltas(headings: &[f32], partner_idx: &[i32], bonds_per_cell: usize) -> Vec<f32> {
+    let n = headings.len();
+    assert_eq!(partner_idx.len(), n * bonds_per_cell, "one slot row per cell");
+    (0..n)
+        .map(|i| {
+            partner_idx[i * bonds_per_cell..(i + 1) * bonds_per_cell]
+                .iter()
+                .filter(|&&j| j >= 0)
+                .map(|&j| (headings[j as usize] - headings[i]).sin())
+                .sum()
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod bond_align_tests {
+    use super::bond_alignment_deltas;
+    use std::f32::consts::{PI, TAU};
+
+    #[test]
+    fn bonded_pair_turns_toward_each_other() {
+        let d = bond_alignment_deltas(&[0.0, PI / 2.0], &[1, -1, 0, -1], 2);
+        assert!((d[0] - 1.0).abs() < 1e-6 && (d[1] + 1.0).abs() < 1e-6, "{d:?}");
+    }
+
+    #[test]
+    fn unbonded_cells_and_empty_input_get_zero() {
+        assert_eq!(bond_alignment_deltas(&[0.3, 2.0], &[-1, -1, -1, -1], 2), vec![0.0, 0.0]);
+        assert!(bond_alignment_deltas(&[], &[], 2).is_empty());
+    }
+
+    #[test]
+    fn coupling_takes_the_short_way_around_the_circle() {
+        // 0.1 and 2π − 0.1 are 0.2 rad apart, not 6.08.
+        let d = bond_alignment_deltas(&[0.1, TAU - 0.1], &[1, 0], 1);
+        assert!((d[0] + (0.2_f32).sin()).abs() < 1e-5, "{d:?}");
+        assert!((d[1] - (0.2_f32).sin()).abs() < 1e-5, "{d:?}");
+    }
+
+    #[test]
+    fn chain_sums_over_all_partners() {
+        // Cell 1 bonded to 0 (at −π/2) and 2 (at +π/2): the pulls cancel.
+        let d = bond_alignment_deltas(&[-PI / 2.0, 0.0, PI / 2.0], &[1, -1, 0, 2, 1, -1], 2);
+        assert!(d[1].abs() < 1e-6 && d[0] > 0.99 && d[2] < -0.99, "{d:?}");
+    }
+}
+
+#[cfg(test)]
+mod align_gene_tests {
+    use super::World;
+    use core::f32::consts::PI;
+    use rand::SeedableRng;
+
+    fn two_bonded_cells() -> World {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(1);
+        let mut world = World::new(
+            &mut rng,
+            crate::WORLD_MAP_SEED,
+            crate::MATING_RADIUS,
+            0,
+            100,
+            crate::EventCalendar::default(),
+        );
+        let mut a = crate::test_helpers::base_cell();
+        a.cell_id = 1;
+        a.heading = 0.0;
+        let mut b = crate::test_helpers::base_cell();
+        b.cell_id = 2;
+        b.heading = PI / 2.0;
+        b.position = [12.0, 0.0, 0.0];
+        world.cells = vec![a, b];
+        world.attach_birth_bond(0, 1);
+        world.rebuild_id_to_idx();
+        world
+    }
+
+    #[test]
+    fn set_bond_align_gain_overwrites_every_founder_gene() {
+        let mut world = two_bonded_cells();
+        assert!(world.cells.iter().all(|c| c.genome.align_gain == 0.0));
+        world.set_bond_align_gain(2.0);
+        assert_eq!(world.bond_align_gain, 2.0);
+        assert!(world.cells.iter().all(|c| c.genome.align_gain == 2.0));
+        world.set_bond_align_gain(1e9);
+        assert_eq!(world.bond_align_gain, crate::MAX_BOND_ALIGN_GAIN);
+    }
+
+    #[test]
+    fn set_bond_align_gain_is_not_price_selection() {
+        let mut world = two_bonded_cells();
+        world.price_window = world.open_price_window();
+        world.set_bond_align_gain(3.0);
+        let terms = world
+            .price_window
+            .close(world.cells.iter().map(|c| (c.cell_id, super::price_traits(c))));
+        assert!(terms[2].total().abs() < 1e-12, "{:?}", terms[2]);
+    }
+
+    #[test]
+    fn alignment_turns_each_cell_by_its_own_gene() {
+        let mut world = two_bonded_cells();
+        world.set_bond_align_gain(2.0);
+        world.cells[1].genome.align_gain = 0.0;
+        world.apply_bond_alignment(0.1);
+        // 2.0 · 0.1 · sin(π/2 − 0)
+        assert!((world.cells[0].heading - 0.2).abs() < 1e-6, "{}", world.cells[0].heading);
+        assert_eq!(world.cells[1].heading, PI / 2.0);
+    }
+
+    #[test]
+    fn all_zero_gene_leaves_headings_untouched() {
+        let mut world = two_bonded_cells();
+        world.apply_bond_alignment(0.1);
+        assert_eq!(world.cells[0].heading, 0.0);
+        assert_eq!(world.cells[1].heading, PI / 2.0);
+    }
+}
+
+/// Lesion assay membership: a pure function of the cell id, so it is random
+/// with respect to genotype, not heritable, and costs no RNG draw.
+pub fn is_lesioned(cell_id: u64, fraction: f32) -> bool {
+    if fraction <= 0.0 {
+        return false;
+    }
+    let mut z = cell_id.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    ((z >> 40) as f32) < fraction * (1u64 << 24) as f32
+}
+
+/// Hidden neurons the GPU brain runs with. A lesioned cell gets none: its
+/// outputs keep their biases but no longer depend on what it senses.
+fn gpu_hidden_n(cell: &Cell, lesion_fraction: f32) -> u32 {
+    if is_lesioned(cell.cell_id, lesion_fraction) {
+        0
+    } else {
+        cell.genome.brain.hidden_n
+    }
+}
+
+/// Per-tick death probability of a Weibull lifespan with the given median.
+fn age_death_probability(age_ticks: u64, median_gens: f32) -> f32 {
+    if median_gens <= 0.0 {
+        return 0.0;
+    }
+    let k = crate::LIFESPAN_HAZARD_SHAPE;
+    let scale = median_gens * crate::TICKS_PER_GENERATION as f32
+        / core::f32::consts::LN_2.powf(1.0 / k);
+    (k / scale * (age_ticks as f32 / scale).powf(k - 1.0)).min(1.0)
+}
+
+#[cfg(test)]
+mod age_mortality_tests {
+    use super::age_death_probability;
+
+    #[test]
+    fn half_the_cohort_survives_to_the_median_lifespan() {
+        let median_gens = 6.0;
+        let median_ticks = (median_gens * crate::TICKS_PER_GENERATION as f32) as u64;
+        let survival = |until: u64| {
+            (0..until).fold(1.0_f64, |s, t| s * (1.0 - age_death_probability(t, median_gens) as f64))
+        };
+        assert!((survival(median_ticks) - 0.5).abs() < 0.01, "{}", survival(median_ticks));
+        assert!(survival(median_ticks / 3) > 0.98, "the young are spared");
+        assert!(survival(median_ticks * 2) < 0.01, "nobody outlives twice the median");
+    }
+
+    #[test]
+    fn zero_median_switches_the_hazard_off() {
+        assert_eq!(age_death_probability(1_000_000, 0.0), 0.0);
+    }
+
+    #[test]
+    fn lesion_membership_matches_the_requested_fraction() {
+        let share = |f: f32| (0..100_000u64).filter(|&id| super::is_lesioned(id, f)).count();
+        assert_eq!(share(0.0), 0);
+        assert_eq!(share(1.0), 100_000);
+        assert!((share(0.05) as i64 - 5_000).abs() < 300, "{}", share(0.05));
+    }
+}
+
+#[cfg(test)]
+mod birth_space_tests {
+    use super::World;
+    use core::f32::consts::TAU;
+    use rand::SeedableRng;
+
+    fn world_with_parent_and_ring(ring: &[f32]) -> World {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(1);
+        let mut world = World::new(
+            &mut rng,
+            crate::WORLD_MAP_SEED,
+            crate::MATING_RADIUS,
+            0,
+            100,
+            crate::EventCalendar::default(),
+        );
+        world.birth_needs_space = true;
+        let mut parent = crate::test_helpers::base_cell();
+        parent.cell_id = 1;
+        parent.position = [0.0, 0.0, 0.0];
+        world.cells.push(parent);
+        let r = world.cells[0].phenotype.effective_radius();
+        // Blockers sit just outside the parent's contact distance.
+        let d = crate::CELL_RADIUS * 2.0 * r * 1.05;
+        for (k, &a) in ring.iter().enumerate() {
+            let mut c = crate::test_helpers::base_cell();
+            c.cell_id = 10 + k as u64;
+            c.position = [a.cos() * d, a.sin() * d, 0.0];
+            world.cells.push(c);
+        }
+        world
+    }
+
+    fn division_child(world: &World) -> crate::Cell {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        crate::make_division_child_no_brain(&world.cells[0], &mut rng, 99, &crate::MUTATION_CONFIG)
+    }
+
+    #[test]
+    fn rationing_puts_the_richest_parents_with_room_first() {
+        let ring: Vec<f32> = (0..12).map(|k| k as f32 * TAU / 12.0).collect();
+        let mut world = world_with_parent_and_ring(&ring);
+        world.cells[0].energy = 500.0; // walled in by the ring
+        world.cells[1].energy = 100.0;
+        world.cells[2].energy = 300.0;
+        let mut fertile: Vec<(usize, [f32; 3])> =
+            (0..3).map(|i| (i, world.cells[i].position)).collect();
+        world.ration_fertile(&mut fertile);
+        assert_eq!(fertile.iter().map(|f| f.0).collect::<Vec<_>>(), vec![2, 1]);
+    }
+
+    #[test]
+    fn food_multiplier_scales_the_influx_not_only_the_target() {
+        let mut world = world_with_parent_and_ring(&[]);
+        world.foods.clear();
+        let full = world.spawn_food_budget();
+        world.food_factor_mult = 0.5;
+        assert_eq!(full, crate::FOOD_SPAWN_RATE * crate::FOOD_SPAWN_PERIOD_TICKS as usize);
+        assert_eq!(world.spawn_food_budget(), full / 2);
+    }
+
+    #[test]
+    fn a_birth_charges_the_parents_for_the_body_once() {
+        let mut world = world_with_parent_and_ring(&[0.0]);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(5);
+        let carrion_yield =
+            crate::CARRION_FOOD_COUNT as f32 * crate::CARRION_FOOD_VALUE * 0.5;
+
+        let before = world.cells[0].energy;
+        let (children, _) = world.spawn_children_from_divisions(&[0], 1, &mut rng);
+        let paid = before - world.cells[0].energy;
+        assert!((paid - children[0].energy - carrion_yield).abs() < 1e-4, "{paid}");
+
+        let (ea, eb) = (world.cells[0].energy, world.cells[1].energy);
+        let (children, _, _) = world.spawn_children_from_matings(&[(0, 1)], &mut rng);
+        let (pa, pb) = (ea - world.cells[0].energy, eb - world.cells[1].energy);
+        assert!((pa + pb - children[0].energy - carrion_yield).abs() < 1e-4, "{pa} {pb}");
+        assert!((pa - pb).abs() < 1e-4, "equal genes split the body evenly");
+    }
+
+    #[test]
+    fn fertility_floor_covers_the_body_cost() {
+        let mut world = world_with_parent_and_ring(&[]);
+        let cell = &mut world.cells[0];
+        cell.genome.reproduce_at_energy = 1.0;
+        cell.last_outputs[2] = 1.0;
+        cell.reproduce_cooldown_ticks = 0;
+        cell.energy =
+            cell.genome.birth_energy + crate::REPRODUCE_BIRTH_SAFETY_MARGIN + 1.0;
+        assert!(world.collect_fertile().is_empty());
+        world.birth_body_cost = 0.0;
+        assert_eq!(world.collect_fertile().len(), 1);
+    }
+
+    #[test]
+    fn surrounded_parent_gets_no_child_and_its_energy_back() {
+        let ring: Vec<f32> = (0..12).map(|k| k as f32 * TAU / 12.0).collect();
+        let mut world = world_with_parent_and_ring(&ring);
+        let energy_before = world.cells[0].energy;
+        let mut to_spawn = vec![division_child(&world)];
+        let (mut reinjected, mut stats, mut matings, mut asexual, mut parents) =
+            (vec![false], Vec::new(), Vec::new(), vec![0usize], vec![Some(0usize)]);
+        world.cells[0].age = crate::KIN_KEY_GRACE_TICKS;
+        world.cells[0].kin_key = 777;
+        world.place_births_in_free_space(
+            &mut to_spawn,
+            &mut reinjected,
+            &mut stats,
+            &mut matings,
+            &mut asexual,
+            &mut parents,
+        );
+        assert!(to_spawn.is_empty() && reinjected.is_empty() && asexual.is_empty() && parents.is_empty());
+        assert_eq!(world.cells[0].kin_key, 777, "a refused birth leaves the kin key alone");
+        assert_eq!(world.births_no_space_gen, 1);
+        let refund = world.cells[0].genome.birth_energy + crate::BIRTH_BODY_COST;
+        assert!((world.cells[0].energy - energy_before - refund).abs() < 1e-5);
+    }
+
+    #[test]
+    fn half_ring_leaves_room_and_the_child_touches_nobody() {
+        let ring: Vec<f32> = (0..6).map(|k| k as f32 * TAU / 12.0).collect();
+        let mut world = world_with_parent_and_ring(&ring);
+        let mut to_spawn = vec![division_child(&world)];
+        let (mut reinjected, mut stats, mut matings, mut asexual, mut parents) =
+            (vec![false], Vec::new(), Vec::new(), vec![0usize], vec![None]);
+        world.place_births_in_free_space(
+            &mut to_spawn,
+            &mut reinjected,
+            &mut stats,
+            &mut matings,
+            &mut asexual,
+            &mut parents,
+        );
+        assert_eq!(to_spawn.len(), 1);
+        assert_eq!(world.births_no_space_gen, 0);
+        let child = &to_spawn[0];
+        let rc = child.phenotype.effective_radius();
+        for c in &world.cells {
+            let d = crate::min_image_delta(child.position, c.position, crate::WORLD_HALF);
+            let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            let contact = crate::CELL_RADIUS * (rc + c.phenotype.effective_radius());
+            assert!(dist >= contact - 1e-4, "child {} from cell {}: {dist} < {contact}", child.cell_id, c.cell_id);
+        }
+    }
+
+    #[test]
+    fn polarity_daughter_keeps_her_spot_when_it_is_free() {
+        let mut world = world_with_parent_and_ring(&[]);
+        world.cells[0].heading = 0.3;
+        world.cells[0].genome.division_angle = 1.1;
+        let child = division_child(&world);
+        let expected = super::division_daughter_position(&world.cells[0], &child);
+        let mut to_spawn = vec![child];
+        let (mut reinjected, mut stats, mut matings, mut asexual, mut parents) =
+            (vec![false], Vec::new(), Vec::new(), vec![0usize], vec![Some(0usize)]);
+        world.place_births_in_free_space(
+            &mut to_spawn,
+            &mut reinjected,
+            &mut stats,
+            &mut matings,
+            &mut asexual,
+            &mut parents,
+        );
+        assert_eq!(to_spawn.len(), 1);
+        assert_eq!(to_spawn[0].position, expected, "the parent never blocks the polarity spot");
+    }
+
+    #[test]
+    fn refused_mating_refunds_both_parents_and_compaction_keeps_vectors_aligned() {
+        let ring: Vec<f32> = (0..12).map(|k| k as f32 * TAU / 12.0).collect();
+        let mut world = world_with_parent_and_ring(&ring);
+        // Second parent far away in open space, mated with the surrounded one:
+        // the child's canonical spot is the surrounded parent's neighbourhood.
+        let mut b = crate::test_helpers::base_cell();
+        b.cell_id = 2;
+        b.position = [300.0, 300.0, 0.0];
+        world.cells.push(b);
+        let b_idx = world.cells.len() - 1;
+        let (ea, eb) = (world.cells[0].energy, world.cells[b_idx].energy);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(3);
+        let mut mating_child = crate::make_mating_child_no_brain(
+            &world.cells[0],
+            &world.cells[b_idx],
+            &mut rng,
+            98,
+            &crate::MUTATION_CONFIG,
+        );
+        mating_child.position = [2.0, 0.0, 0.0]; // inside the surrounded parent
+        let free_child = {
+            let mut c = crate::make_division_child_no_brain(&world.cells[b_idx], &mut rng, 99, &crate::MUTATION_CONFIG);
+            c.position = world.cells[b_idx].position;
+            c
+        };
+        let mut to_spawn = vec![mating_child, free_child];
+        let (mut reinjected, mut stats, mut matings, mut asexual, mut parents) = (
+            vec![false, false],
+            vec![Some((3u64, 4u64))],
+            vec![(0usize, b_idx)],
+            vec![b_idx],
+            vec![None],
+        );
+        world.place_births_in_free_space(
+            &mut to_spawn,
+            &mut reinjected,
+            &mut stats,
+            &mut matings,
+            &mut asexual,
+            &mut parents,
+        );
+        assert_eq!(world.births_no_space_gen, 1);
+        assert!(matings.is_empty() && stats.is_empty(), "the refused mating is gone");
+        assert_eq!((to_spawn.len(), reinjected.len(), asexual.len(), parents.len()), (1, 1, 1, 1));
+        assert_eq!(to_spawn[0].cell_id, 99, "the division child survived compaction");
+        let half_body = 0.5 * crate::BIRTH_BODY_COST;
+        let (ra, rb) = (
+            world.cells[0].genome.birth_energy + half_body,
+            world.cells[b_idx].genome.birth_energy + half_body,
+        );
+        assert!((world.cells[0].energy - ea - ra).abs() < 1e-5);
+        assert!((world.cells[b_idx].energy - eb - rb).abs() < 1e-5);
+    }
+}
+
+#[cfg(test)]
+mod thermal_patch_tests {
+    use super::thermal_patch_stencil;
+
+    #[test]
+    fn thermal_patch_is_a_blob_peaking_at_the_amplitude() {
+        let stencil = thermal_patch_stencil();
+        let peak = stencil.iter().map(|&(_, w)| w).fold(0.0f32, f32::max);
+        let heat: f32 = stencil.iter().map(|&(_, w)| w).sum();
+        assert!((peak - 1.0).abs() < 1e-6, "centre weight {peak}");
+        let voxel: f32 = [crate::SMELL_GRID_RES, crate::SMELL_GRID_RES, crate::SMELL_GRID_RES_Z]
+            .iter()
+            .zip(crate::WORLD_HALF)
+            .map(|(&res, half)| 2.0 * half / res as f32)
+            .product();
+        let gaussian = std::f32::consts::TAU.powf(1.5) * crate::THERMAL_PATCH_SIGMA.powi(3);
+        let carried = heat * voxel / gaussian;
+        assert!(carried > 0.65, "patch carries only {carried} of its Gaussian");
+    }
+}
+
+#[cfg(test)]
+mod bond_share_tests {
+    use super::push_bond_share;
+    use crate::test_helpers::base_cell;
+    use crate::Bond;
+
+    #[test]
+    fn bond_share_is_paid_by_the_donor() {
+        let mut cells: Vec<crate::Cell> = (0..3u64)
+            .map(|k| {
+                let mut c = base_cell();
+                c.cell_id = k + 1;
+                c.kin_key = 7;
+                c
+            })
+            .collect();
+        cells[2].kin_key = 9;
+        for (slot, id) in [2u64, 3].into_iter().enumerate() {
+            cells[0].bonds[slot] = Some(Bond {
+                other_cell_id: id,
+                stiffness: 1.0,
+                damping: 1.0,
+                age_ticks: 0,
+                apart_ticks: 0,
+            });
+        }
+        let id_to_idx: rustc_hash::FxHashMap<u64, usize> =
+            cells.iter().enumerate().map(|(i, c)| (c.cell_id, i)).collect();
+        for (kin_filter, receivers) in [(false, vec![1, 2]), (true, vec![1])] {
+            let mut out = Vec::new();
+            push_bond_share(&cells, &id_to_idx, kin_filter, 0, 4.0, &mut out);
+            let net: f32 = out.iter().map(|d| d.1).sum();
+            assert_eq!(net, 0.0, "a share moves energy, never mints it");
+            let paid: f32 = out.iter().filter(|d| d.0 == 0).map(|d| d.1).sum();
+            assert_eq!(paid, -4.0 * receivers.len() as f32);
+            let mut got: Vec<usize> = out.iter().filter(|d| d.1 > 0.0).map(|d| d.0).collect();
+            got.sort();
+            assert_eq!(got, receivers);
+        }
     }
 }

@@ -19,6 +19,11 @@ pub const MAX_BIRTH_ENERGY: f32 = 150.0;
 /// `reproduce_at_energy ≥ 2 × birth_energy + SAFETY_MARGIN` (each parent
 /// pays `birth_energy`, must keep at least `SAFETY_MARGIN`).
 pub const REPRODUCE_BIRTH_SAFETY_MARGIN: f32 = 20.0;
+/// Energy a birth locks into the newborn's body, on top of `birth_energy`.
+/// Matches what a death hands back as carrion (eaten at half value), so a
+/// life cycle moves energy around instead of creating it.
+pub const BIRTH_BODY_COST: f32 =
+    crate::CARRION_FOOD_COUNT as f32 * crate::CARRION_FOOD_VALUE * 0.5;
 pub const SIZE_RATIO_THRESHOLD: f32 = 1.3;
 /// Sprint 187: per-genome `predation_size_ratio` range. Attackers with low
 /// ratio prey on close-sized victims (risky); high-ratio attackers only
@@ -81,6 +86,24 @@ pub const HERD_RADIUS: f32 = 50.0;
 /// predátora. Drain z prey zůstává plný — utrpení obětí se nemění, mění se jen
 /// payoff útočníka.
 pub const DILUTION_K: f32 = 0.5;
+/// Floor of the bonded-defense multiplier on predation gain and drain; 1.0
+/// switches partner defense off.
+pub const DEFENSE_FLOOR: f32 = 0.4;
+/// Radii the predation size gate compares: 0 = attacker tissue (`cbrt(Σ r³)`
+/// over self + bonded partners) vs victim cell (2026-10 pack hunting),
+/// 1 = cell vs cell, 2 = tissue vs tissue.
+pub const SIZE_GATE_MODE: u32 = 0;
+/// Space as a birth resource: when on, a newborn is only placed into free
+/// space (its canonical spot or a ring around the parent); refused births
+/// refund the parents. Off restores the pre-S228 placement byte-identically.
+pub const BIRTH_NEEDS_SPACE: bool = true;
+/// A spot is free when every occupant is at least this fraction of the
+/// contact distance `CELL_RADIUS × (r + r_other)` away.
+pub const BIRTH_SPACE_FRACTION: f32 = 1.0;
+/// Ring directions tried around the parent after the canonical spot.
+pub const BIRTH_SPACE_ATTEMPTS: usize = 8;
+/// Occupancy-grid bucket (world units); covers the largest contact distance.
+pub const BIRTH_SPACE_BUCKET: f32 = 40.0;
 /// 2026-10 pack hunting: flank bonus. When ≥2 attackers hit the same victim in
 /// one tick from directions whose pairwise cosine is ≤ `PACK_FLANK_MIN_COS`
 /// (0 ⇒ at least 90° apart), every recorded attacker gains an extra

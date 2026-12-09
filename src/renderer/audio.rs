@@ -1,20 +1,27 @@
-//! Vibration sonification — the camera is treated as a virtual mechanoreceptor.
+//! The simulation plays its own dark ambient soundtrack (see `synth`).
 //!
-//! Every Bevy `Update` we sample the shared `World::vibration` field at the
-//! position (amp + gradient), smooth the signals, and write them into fundsp
-//! `Shared` atomics that drive a pink-noise → SVF lowpass → stereo-pan graph
-//! running on a dedicated cpal output thread.
+//! The camera is the listener: births and deaths in frame sound from their
+//! side of the picture, the vibration field under the focus point is heard as
+//! water noise, and the population as a whole sets the drone's chord, fullness
+//! and tension. A cpal output thread renders it.
 //!
 //! Audio is renderer-only; the headless binary never builds this module.
+
+mod synth;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use bevy::prelude::*;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use fundsp::prelude32::*;
+use rustc_hash::FxHashMap;
 
+use bioscape::{VIBRATION_GRID_RES_Z, WORLD_HALF};
+
+use super::config::CAMERA_FOV_RADIANS;
+use super::diagnostics::sim_view_stale;
 use super::resources::{OrbitCamera, SimWorld};
+use synth::{Rig, Sieve, Synth};
 
 /// `gradient_at` sampling step. Matches the existing brain-sensor stencil
 /// (`crate::sensors`) so audio hears what the cells hear.
@@ -25,37 +32,38 @@ const GRAD_EPSILON: f32 = 1.0;
 const AMP_GAIN: f32 = 10.0;
 const GRAD_GAIN: f32 = 1000.0;
 
-const CUTOFF_BASE_HZ: f32 = 120.0;
-const CUTOFF_RANGE_HZ: f32 = 4000.0;
-const FILTER_Q: f32 = 0.7;
-
 const SMOOTH_TAU_SEC: f32 = 0.08;
 
-#[derive(Resource, Clone)]
+const DEFAULT_VOLUME: f32 = 4.0;
+
+const BIRTHS_PER_SEC_MAX: f32 = 1.8;
+const DEATHS_PER_SEC_MAX: f32 = 0.9;
+
+/// Heights of the visible slice of the world that count as a close-up and as a full view.
+const CLOSE_UP_HEIGHT: f32 = 110.0;
+const FULL_VIEW_HEIGHT: f32 = 640.0;
+
+#[derive(Resource)]
 pub(super) struct VibrationAudio {
-    master_amp: Shared,
-    cutoff_hz: Shared,
-    pan_x: Shared,
     pub(super) enabled: Arc<AtomicBool>,
     pub(super) ui_volume: Arc<atomic_float::AtomicF32>,
     smoothed_amp: f32,
     smoothed_grad_mag: f32,
     smoothed_pan: f32,
-    debug_frames: u32,
 }
+
+/// Present only while an output stream is open.
+#[derive(Resource)]
+struct Instrument(Synth);
 
 impl Default for VibrationAudio {
     fn default() -> Self {
         Self {
-            master_amp: shared(0.0),
-            cutoff_hz: shared(CUTOFF_BASE_HZ),
-            pan_x: shared(0.0),
             enabled: Arc::new(AtomicBool::new(true)),
-            ui_volume: Arc::new(atomic_float::AtomicF32::new(4.0)),
+            ui_volume: Arc::new(atomic_float::AtomicF32::new(DEFAULT_VOLUME)),
             smoothed_amp: 0.0,
             smoothed_grad_mag: 0.0,
             smoothed_pan: 0.0,
-            debug_frames: 0,
         }
     }
 }
@@ -71,19 +79,26 @@ impl Plugin for BioscapeAudioPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<VibrationAudio>()
             .add_systems(Startup, init_audio_stream)
-            .add_systems(Update, (sample_vibration_at_camera, toggle_audio_input));
+            .add_systems(
+                Update,
+                (
+                    (sample_vibration_at_camera, play_life.run_if(sim_view_stale))
+                        .run_if(resource_exists::<Instrument>),
+                    toggle_audio_input,
+                ),
+            );
     }
 }
 
 fn init_audio_stream(world: &mut World) {
-    let audio = world.resource::<VibrationAudio>().clone();
-    match build_stream(&audio) {
-        Ok((stream, info)) => {
+    match build_stream(world.resource::<VibrationAudio>()) {
+        Ok((stream, synth, info)) => {
             if let Err(e) = stream.play() {
                 warn!("audio: stream.play() failed: {e}");
                 return;
             }
             world.insert_non_send(AudioStream(stream));
+            world.insert_resource(Instrument(synth));
             info!(
                 "audio: stream up — device={:?} sample_rate={} channels={} format={:?}",
                 info.device_name, info.sample_rate, info.channels, info.format
@@ -100,7 +115,7 @@ struct StreamInfo {
     format: cpal::SampleFormat,
 }
 
-fn build_stream(audio: &VibrationAudio) -> Result<(cpal::Stream, StreamInfo), String> {
+fn build_stream(audio: &VibrationAudio) -> Result<(cpal::Stream, Synth, StreamInfo), String> {
     let host = cpal::default_host();
     let device = host
         .default_output_device()
@@ -125,25 +140,17 @@ fn build_stream(audio: &VibrationAudio) -> Result<(cpal::Stream, StreamInfo), St
         format: sample_format,
     };
 
-    let cutoff = audio.cutoff_hz.clone();
-    let amp = audio.master_amp.clone();
-    let pan = audio.pan_x.clone();
     let enabled = audio.enabled.clone();
     let ui_volume = audio.ui_volume.clone();
-
-    let filt = (pink() | var(&cutoff) | constant(FILTER_Q)) >> lowpass();
-    let panned = (filt * var(&amp) | var(&pan)) >> panner();
-    let mut node = panned;
-    node.set_sample_rate(sample_rate);
-    node.reset();
+    let (synth, mut rig): (Synth, Rig) = synth::build(sample_rate);
 
     let err_fn = |err| eprintln!("audio stream error: {err}");
 
     let mut render = move |buf: &mut [f32]| {
         let on = enabled.load(Ordering::Relaxed);
-        let vol = ui_volume.load(Ordering::Relaxed);
+        let vol = ui_volume.load(Ordering::Relaxed) / DEFAULT_VOLUME;
         for frame in buf.chunks_mut(channels) {
-            let (l, r) = node.get_stereo();
+            let [l, r] = rig.frame();
             // tanh soft clip after volume so users can crank ui_volume >> 1
             // without the output blowing past full-scale into hard clipping.
             let (l, r) = if on {
@@ -166,12 +173,12 @@ fn build_stream(audio: &VibrationAudio) -> Result<(cpal::Stream, StreamInfo), St
     match sample_format {
         cpal::SampleFormat::F32 => device
             .build_output_stream(
-                &stream_config,
+                stream_config,
                 move |data: &mut [f32], _| render(data),
                 err_fn,
                 None,
             )
-            .map(|s| (s, stream_info))
+            .map(|s| (s, synth, stream_info))
             .map_err(|e| format!("build_output_stream(f32): {e}")),
         other => Err(format!("unsupported sample format: {other:?}")),
     }
@@ -179,6 +186,7 @@ fn build_stream(audio: &VibrationAudio) -> Result<(cpal::Stream, StreamInfo), St
 
 fn sample_vibration_at_camera(
     mut audio: ResMut<VibrationAudio>,
+    instrument: Res<Instrument>,
     sim_world: Res<SimWorld>,
     time: Res<Time>,
     orbit: Res<OrbitCamera>,
@@ -189,13 +197,17 @@ fn sample_vibration_at_camera(
     };
     // Read the CPU shadow of the GPU vibration field (refreshed at ~10 Hz by
     // `gizmos::sync_vibration_shadow`).
-    // Sample at the orbit focus, not the camera eye — the camera sits ~3000
-    // units above the scene, far outside the vibration grid's thin z-slab
-    // (|z| ≤ 100), so `sample` at the eye would always return 0.0.
-    let pos = [orbit.target.x, orbit.target.y, 0.0];
+    // Listen under the orbit focus, at the depth where it is loudest: the eye
+    // is far outside the grid's thin z-slab, and cells crowd into a few layers.
+    let field = &sim_world.0.vibration;
+    let layer = 2.0 * WORLD_HALF[2] / VIBRATION_GRID_RES_Z as f32;
+    let pos = (0..VIBRATION_GRID_RES_Z)
+        .map(|i| [orbit.target.x, orbit.target.y, (i as f32 + 0.5) * layer - WORLD_HALF[2]])
+        .max_by(|a, b| field.sample(*a).total_cmp(&field.sample(*b)))
+        .unwrap_or([orbit.target.x, orbit.target.y, 0.0]);
 
-    let amp_raw = sim_world.0.vibration.sample(pos).max(0.0);
-    let grad = sim_world.0.vibration.gradient_at(pos, GRAD_EPSILON);
+    let amp_raw = field.sample(pos).max(0.0);
+    let grad = field.gradient_at(pos, GRAD_EPSILON);
     let grad_vec = Vec3::new(grad[0], grad[1], grad[2]);
     let grad_mag = grad_vec.length();
 
@@ -210,21 +222,89 @@ fn sample_vibration_at_camera(
     audio.smoothed_grad_mag += alpha * (grad_mag - audio.smoothed_grad_mag);
     audio.smoothed_pan += alpha * (pan_axis - audio.smoothed_pan);
 
-    let amp_norm = (audio.smoothed_amp * AMP_GAIN).tanh();
-    let cutoff_hz = CUTOFF_BASE_HZ + CUTOFF_RANGE_HZ * (audio.smoothed_grad_mag * GRAD_GAIN).tanh();
-    let pan_val = (audio.smoothed_pan * GRAD_GAIN).clamp(-1.0, 1.0);
+    instrument.0.set_vibration(
+        (audio.smoothed_amp * AMP_GAIN).tanh(),
+        (audio.smoothed_grad_mag * GRAD_GAIN).tanh(),
+        (audio.smoothed_pan * GRAD_GAIN).clamp(-1.0, 1.0),
+    );
+}
 
-    audio.master_amp.set(amp_norm);
-    audio.cutoff_hz.set(cutoff_hz);
-    audio.pan_x.set(pan_val);
+struct Listener {
+    known: FxHashMap<u64, (Vec3, u8)>,
+    births: Sieve,
+    deaths: Sieve,
+    generation: u64,
+    heard_at: f32,
+}
 
-    audio.debug_frames = audio.debug_frames.wrapping_add(1);
-    if audio.debug_frames % 60 == 0 {
-        debug!(
-            "audio: pos=({:.1},{:.1},{:.1}) amp_raw={:.4} amp_norm={:.3} grad_mag={:.5} cutoff={:.0}Hz pan={:.2}",
-            pos[0], pos[1], pos[2], amp_raw, amp_norm, grad_mag, cutoff_hz, pan_val
-        );
+impl Default for Listener {
+    fn default() -> Self {
+        Self {
+            known: FxHashMap::default(),
+            births: Sieve::new(BIRTHS_PER_SEC_MAX),
+            deaths: Sieve::new(DEATHS_PER_SEC_MAX),
+            generation: 0,
+            heard_at: 0.0,
+        }
     }
+}
+
+fn play_life(
+    mut instrument: ResMut<Instrument>,
+    sim_world: Res<SimWorld>,
+    time: Res<Time>,
+    orbit: Res<OrbitCamera>,
+    camera: Query<(&Camera, &GlobalTransform, &Projection), With<Camera3d>>,
+    mut listener: Local<Listener>,
+) {
+    let Ok((camera, eye, projection)) = camera.single() else {
+        return;
+    };
+    let synth = &mut instrument.0;
+    let Listener { known, births, deaths, generation, heard_at } = &mut *listener;
+    let dt = time.elapsed_secs() - *heard_at;
+    *heard_at = time.elapsed_secs();
+
+    let world = &sim_world.0;
+    let mean_energy = world.cells.iter().map(|c| c.energy).sum::<f32>() / world.cells.len().max(1) as f32;
+    let fov = match projection {
+        Projection::Perspective(p) => p.fov,
+        _ => CAMERA_FOV_RADIANS,
+    };
+    let view_height = 2.0 * orbit.distance() * (fov / 2.0).tan();
+    let closeness = (FULL_VIEW_HEIGHT - view_height) / (FULL_VIEW_HEIGHT - CLOSE_UP_HEIGHT);
+    synth.set_scene(world.clock.generation, world.cells.len(), mean_energy, closeness);
+    if *generation != world.clock.generation {
+        *generation = world.clock.generation;
+        synth.heartbeat(mean_energy);
+    }
+
+    let alive: FxHashMap<u64, (Vec3, u8)> = world
+        .cells
+        .iter()
+        .map(|c| (c.cell_id, (Vec3::from(c.position), c.genome.adhesion_type)))
+        .collect();
+    let survivors = known.keys().filter(|id| alive.contains_key(id)).count();
+    // A restart or a loaded checkpoint swaps the population; that is no massacre.
+    if survivors * 2 > known.len() {
+        // (cell id, color, side of the picture, gain) of those in frame.
+        let in_frame = |(id, (pos, color)): (&u64, &(Vec3, u8))| {
+            let ndc = camera.world_to_ndc(eye, *pos)?;
+            let gain = (orbit.distance() / eye.translation().distance(*pos)).clamp(0.4, 1.2);
+            (ndc.x.abs() < 1.0 && ndc.y.abs() < 1.0 && ndc.z > 0.0).then_some((*id, *color, 0.8 * ndc.x, gain))
+        };
+        let born: Vec<_> = alive.iter().filter(|(id, _)| !known.contains_key(id)).filter_map(in_frame).collect();
+        let died: Vec<_> = known.iter().filter(|(id, _)| !alive.contains_key(id)).filter_map(in_frame).collect();
+        let share = births.share(born.len(), dt);
+        for (_, color, side, gain) in born.into_iter().filter(|b| Sieve::passes(share, b.0)) {
+            synth.birth(color, side, gain);
+        }
+        let share = deaths.share(died.len(), dt);
+        for (_, color, side, gain) in died.into_iter().filter(|d| Sieve::passes(share, d.0)) {
+            synth.death(color, side, gain);
+        }
+    }
+    *known = alive;
 }
 
 fn toggle_audio_input(keys: Res<ButtonInput<KeyCode>>, audio: Res<VibrationAudio>) {

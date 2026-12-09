@@ -12,7 +12,11 @@ pub(super) fn tick_start(mut counter: ResMut<TickCounter>) {
     counter.tick_start = Some(Instant::now());
 }
 
-pub(super) fn tick_end(mut counter: ResMut<TickCounter>, mut fixed: ResMut<Time<Fixed>>) {
+pub(super) fn tick_end(
+    mut counter: ResMut<TickCounter>,
+    mut fixed: ResMut<Time<Fixed>>,
+    virtual_time: Res<Time<Virtual>>,
+) {
     if let Some(t0) = counter.tick_start.take() {
         counter.sim_ms_this_frame += t0.elapsed().as_secs_f64() * 1000.0;
     }
@@ -24,7 +28,23 @@ pub(super) fn tick_end(mut counter: ResMut<TickCounter>, mut fixed: ResMut<Time<
     if counter.sim_ms_this_frame >= SIM_BUDGET_MS_PER_FRAME {
         let overstep = fixed.overstep();
         fixed.discard_overstep(overstep);
+    } else if virtual_time.relative_speed() <= 1.0 && fixed.overstep() >= fixed.timestep() {
+        // A catch-up tick makes this frame long, which owes the next frames
+        // another one: a single hiccup locks into 30 ms / 3 ms frames. Skip it
+        // and keep half a period, so vsync jitter neither drops nor adds ticks.
+        let excess = fixed.overstep() - fixed.timestep() / 2;
+        fixed.discard_overstep(excess);
     }
+}
+
+/// Frames per second over the diagnostic history (~2 s). Bevy's smoothed FPS
+/// is effectively the last frame's `1 / dt` at 60 Hz.
+pub(super) fn average_fps(store: &DiagnosticsStore) -> f64 {
+    store
+        .get(&FrameTimeDiagnosticsPlugin::FRAME_TIME)
+        .and_then(|d| d.average())
+        .filter(|ms| *ms > 0.0)
+        .map_or(0.0, |ms| 1000.0 / ms)
 }
 
 /// Run condition for the per-frame visual mirror of `world.cells`: true when

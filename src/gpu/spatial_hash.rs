@@ -9,7 +9,9 @@ use super::*;
 // `shaders/spatial_hash.wgsl`: bucket storage is fixed at 64 × 32 × 4 = 8192
 // buckets, while the populated xy extent is `toroidal_bucket_count` per axis
 // (30 × 16 for the ±960 / ±540 world at `GRID_CELL_SIZE = 64`) so that xy
-// index wrap coincides with the world seam. z covers ±128 world units.
+// index wrap coincides with the world seam. z layers split ±128 world units;
+// whatever is higher or lower clamps into the outer two, which stay correct
+// but hold more.
 
 pub const GPU_HASH_GRID_NX: i32 = 64;
 pub const GPU_HASH_GRID_NY: i32 = 32;

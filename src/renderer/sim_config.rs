@@ -12,7 +12,23 @@
 //! {
 //!   "seed": 100,
 //!   "initial_izhikevich_frac": 0.5,
-//!   "maze": "medium"
+//!   "maze": "medium",
+//!   "elite_reinject_fraction": 0.0,
+//!   "brain_cost_per_util": 0.0,
+//!   "basal_drain": 0.8,
+//!   "regrowth": true,
+//!   "regrowth_rate": 0.05,
+//!   "regrowth_depletion": 0.05,
+//!   "food_patch_drift": 0.02,
+//!   "food_patch_contrast": 0.7,
+//!   "food_sink_rate": 8.0,
+//!   "bond_align": 0.0,
+//!   "bond_align_sigma": 0.0,
+//!   "pack_flank_bonus": 1.0,
+//!   "size_gate": "tissue",
+//!   "defense_floor": 0.4,
+//!   "birth_needs_space": true,
+//!   "birth_space_fraction": 1.0
 //! }
 //! ```
 //!
@@ -53,6 +69,70 @@ pub(super) struct SimConfig {
     /// right-click menu switches at runtime; `BIOSCAPE_THEME` overrides.
     #[serde(default)]
     pub theme: Option<String>,
+    /// Evolution tunables mirrored from the headless CLI
+    /// (`--elite-reinject-fraction`, `--brain-cost-per-util`, `--basal-drain`).
+    /// `None` → lib defaults.
+    #[serde(default)]
+    pub elite_reinject_fraction: Option<f32>,
+    #[serde(default)]
+    pub brain_cost_per_util: Option<f32>,
+    #[serde(default)]
+    pub basal_drain: Option<f32>,
+    /// Median lifespan in generations under the age hazard; 0 disables it.
+    #[serde(default)]
+    pub lifespan_median_gens: Option<f32>,
+    /// Share of cells run with the hidden layer off (lesion assay); 0 disables it.
+    #[serde(default)]
+    pub lesion_fraction: Option<f32>,
+    /// Energy a birth locks into the newborn's body; 0 makes bodies free.
+    #[serde(default)]
+    pub birth_body_cost: Option<f32>,
+    /// Multiplier on the food influx and its standing target (1 = baseline).
+    #[serde(default)]
+    pub food_factor_mult: Option<f32>,
+    /// Depletable plant-food resource field, mirrored from headless
+    /// `--regrowth` / `--regrowth-rate` / `--regrowth-depletion`.
+    #[serde(default)]
+    pub regrowth: Option<bool>,
+    #[serde(default)]
+    pub regrowth_rate: Option<f32>,
+    #[serde(default)]
+    pub regrowth_depletion: Option<f32>,
+    /// `FOOD_PATCH_DRIFT` override (radians per generation).
+    #[serde(default)]
+    pub food_patch_drift: Option<f32>,
+    #[serde(default)]
+    pub food_patch_contrast: Option<f32>,
+    /// `FOOD_SINK_RATE` override (units per second; 0 = food floats).
+    #[serde(default)]
+    pub food_sink_rate: Option<f32>,
+    /// `BOND_ALIGN_GAIN` override (founders' heading coupling along bonds, rad/s).
+    #[serde(default)]
+    pub bond_align: Option<f32>,
+    /// `SIGMA_ALIGN_GAIN` override (per-birth drift of the `align_gain` gene).
+    #[serde(default)]
+    pub bond_align_sigma: Option<f32>,
+    /// `PACK_FLANK_BONUS` override; 0 disables the flank energy bonus.
+    #[serde(default)]
+    pub pack_flank_bonus: Option<f32>,
+    /// `SIZE_GATE_MODE` override: `"tissue"`, `"cell"` or `"symmetric"`.
+    #[serde(default)]
+    pub size_gate: Option<String>,
+    /// `DEFENSE_FLOOR` override; 1.0 switches partner defense off.
+    #[serde(default)]
+    pub defense_floor: Option<f32>,
+    /// `SPIKE_COST_PER_SEC` override.
+    #[serde(default)]
+    pub spike_cost_per_sec: Option<f32>,
+    /// `SPIKE_DEFENSE_GAIN` override; 0 switches spine defense off.
+    #[serde(default)]
+    pub spike_defense_gain: Option<f32>,
+    /// `BIRTH_NEEDS_SPACE` override: newborns need free space.
+    #[serde(default)]
+    pub birth_needs_space: Option<bool>,
+    /// `BIRTH_SPACE_FRACTION` override.
+    #[serde(default)]
+    pub birth_space_fraction: Option<f32>,
 }
 
 fn default_seed() -> u64 {
@@ -70,6 +150,28 @@ impl Default for SimConfig {
             initial_izhikevich_frac: 0.0,
             maze: None,
             theme: None,
+            elite_reinject_fraction: None,
+            brain_cost_per_util: None,
+            basal_drain: None,
+            lifespan_median_gens: None,
+            lesion_fraction: None,
+            birth_body_cost: None,
+            food_factor_mult: None,
+            regrowth: None,
+            regrowth_rate: None,
+            regrowth_depletion: None,
+            food_patch_drift: None,
+            food_patch_contrast: None,
+            food_sink_rate: None,
+            bond_align: None,
+            bond_align_sigma: None,
+            pack_flank_bonus: None,
+            size_gate: None,
+            defense_floor: None,
+            spike_cost_per_sec: None,
+            spike_defense_gain: None,
+            birth_needs_space: None,
+            birth_space_fraction: None,
         }
     }
 }

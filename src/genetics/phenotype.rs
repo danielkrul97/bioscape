@@ -113,17 +113,6 @@ impl Phenotype {
         (self.body_length + self.body_width + self.body_height) / 3.0
     }
 
-    /// Ellipsoid extent along unit direction `n` (world frame, in body units),
-    /// mirroring `ellipsoid_support` in `collision.wgsl`. Pitch is ignored like
-    /// in the collision footprint.
-    pub fn support(&self, n: [f32; 3], heading: f32) -> f32 {
-        let (sh, ch) = heading.sin_cos();
-        let fwd = self.body_length * (n[0] * ch + n[1] * sh);
-        let right = self.body_width * (-n[0] * sh + n[1] * ch);
-        let up = self.body_height * n[2];
-        (fwd * fwd + right * right + up * up).sqrt()
-    }
-
     /// Largest of the three axes. Broad-phase bucketing for the eat zone
     /// uses this because an elongated ellipsoid can extend past the
     /// `effective_radius` sphere along its long axis.

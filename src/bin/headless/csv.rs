@@ -1,9 +1,14 @@
 //! CSV per-generation logging and analytics for headless harness.
 
-use bioscape::sim::{bin_unit, vertical_niche_z, World, EDGE_FRAC_THRESHOLD};
+use bioscape::sim::stats::{
+    attack_entropy, behavioral_entropy, bond_cluster_roots, largest_bond_cluster, mean_std,
+    normalized_shannon, saturation_frac, w1_effective_rank_avg, w1_row_norm_avg,
+    ALTRUIST_STATE_THRESHOLD,
+};
+use bioscape::sim::{World, EDGE_FRAC_THRESHOLD};
 
 use bioscape::{
-    Cell, EventCalendar, SpatialGrid, BRAIN_INPUTS_SENSORY, BRAIN_RECURRENT, GRID_CELL_SIZE,
+    Cell, EventCalendar, SpatialGrid, GRID_CELL_SIZE,
     N_PHEROMONE_CHANNELS, TICKS_PER_GENERATION, WORLD_HALF,
 };
 use std::io::{BufWriter, Write};
@@ -11,7 +16,7 @@ use std::path::Path;
 
 /// Flow columns (`births`, `xover_*`, the Price `*_sel_*` / `*_trans` terms)
 /// describe the generation that just ended; see `write_stats`.
-pub const CSV_HEADER: &str = "gen,cells,spd_avg,spd_dev,vis_avg,vis_dev,len_avg,wid_avg,hgt_avg,asp_avg,asp_dev,spk_avg,spk_max,food,density,lineages,oldest,ph_emit_ch0_avg,ph_emit_ch1_avg,ph_emit_ch2_avg,ph_emit_ch0_dev,ph_emit_ch1_dev,ph_emit_ch2_dev,ph_burst_score_ch0,ph_burst_score_ch1,ph_burst_score_ch2,abs_x,abs_y,edge_frac,corner_frac,mean_x,mean_y,energy_avg,births,deaths,fertile_ticks,atk_emit,predation_events,recurrent_io,nn_dist_avg,density_avg,density_dev,dmg_avg,noise_avg,bonds_formed,bonds_broken,mean_bond_count,bond_active_frac,bond_signal_avg,adhesion_entropy,bond_stiff_avg,bond_damp_avg,state_avg,state_dev,altruist_frac,fov_avg,fov_dev,temp_avg,topt_avg,topt_dev,carnivore_avg,gain_vis_avg,gain_chem_avg,gain_def_avg,gain_vis_dev,gain_chem_dev,gain_def_dev,cppn_compat,shock_active_count,shock_hazard_intensity_max,shock_climate_offset,shock_food_factor,lineage_count,behavioral_entropy_attack,weight_diversity_w1_norm,spike_count_avg,spike_complexity_avg,spike_total_length_avg,ticks_per_sec,coop_food_solved,coop_food_failed,coop_food_arrivals_avg,bonded_attack_eff,swarm_attack_frac,pack_attack_frac,flank_attack_frac,vib_emit_avg,vib_amp_avg,vib_grad_mag_avg,gain_mech_avg,gain_mech_dev,maze_active,maze_in_goal_frac,maze_unique_reach_frac,maze_first_reach_total,lr_avg,lr_std,decay_avg,decay_std,w_norm_avg,neural_spike_frac,izhikevich_frac,repro_avg,repro_std,birth_avg,birth_std,altruism_avg,altruism_std,cluster_bonus_avg,cluster_bonus_std,attack_gate_avg,attack_gate_std,size_ratio_avg,size_ratio_std,defense_avg,defense_std,rw_eatfood_avg,rw_novelty_avg,rw_predation_avg,rw_escape_avg,rw_damage_avg,rw_bondformed_avg,rw_mating_avg,brain_w1_rank_avg,hidden_n_avg,hidden_n_max,rw_hazard_avoided_avg,rw_threat_escaped_avg,vib_emit_active_avg,complexity_floor,cppn_nodes_avg,cppn_links_avg,behavioral_entropy,species_count,elite_coverage,sexual_pref_avg,bond_inherit_pref_avg,cluster_size_max,morphogen_max,kin_key_count,speciation_threshold,functional_links_avg,xover_match_frac,xover_count,hidden_n_sel_surv,hidden_n_sel_repro,hidden_n_trans,cppn_nodes_sel_surv,cppn_nodes_sel_repro,cppn_nodes_trans,hidden_n_trans_reinject,cppn_nodes_trans_reinject,reinject_count";
+pub const CSV_HEADER: &str = "gen,cells,spd_avg,spd_dev,vis_avg,vis_dev,len_avg,wid_avg,hgt_avg,asp_avg,asp_dev,spk_avg,spk_max,food,density,lineages,oldest,ph_emit_ch0_avg,ph_emit_ch1_avg,ph_emit_ch2_avg,ph_emit_ch0_dev,ph_emit_ch1_dev,ph_emit_ch2_dev,ph_burst_score_ch0,ph_burst_score_ch1,ph_burst_score_ch2,abs_x,abs_y,edge_frac,corner_frac,mean_x,mean_y,energy_avg,births,deaths,fertile_ticks,atk_emit,predation_events,recurrent_io,nn_dist_avg,density_avg,density_dev,dmg_avg,noise_avg,bonds_formed,bonds_broken,mean_bond_count,bond_active_frac,bond_signal_avg,adhesion_entropy,bond_stiff_avg,bond_damp_avg,state_avg,state_dev,altruist_frac,fov_avg,fov_dev,temp_avg,topt_avg,topt_dev,carnivore_avg,gain_vis_avg,gain_chem_avg,gain_def_avg,gain_vis_dev,gain_chem_dev,gain_def_dev,cppn_compat,shock_active_count,shock_hazard_intensity_max,shock_climate_offset,shock_food_factor,lineage_count,behavioral_entropy_attack,weight_diversity_w1_norm,spike_count_avg,spike_complexity_avg,spike_total_length_avg,spike_gene_length_avg,ticks_per_sec,coop_food_solved,coop_food_failed,coop_food_arrivals_avg,bonded_attack_eff,swarm_attack_frac,pack_attack_frac,flank_attack_frac,vib_emit_avg,vib_amp_avg,vib_grad_mag_avg,gain_mech_avg,gain_mech_dev,maze_active,maze_in_goal_frac,maze_unique_reach_frac,maze_first_reach_total,lr_avg,lr_std,decay_avg,decay_std,w_norm_avg,neural_spike_frac,izhikevich_frac,repro_avg,repro_std,birth_avg,birth_std,altruism_avg,altruism_std,cluster_bonus_avg,cluster_bonus_std,attack_gate_avg,attack_gate_std,size_ratio_avg,size_ratio_std,defense_avg,defense_std,rw_eatfood_avg,rw_novelty_avg,rw_predation_avg,rw_escape_avg,rw_damage_avg,rw_bondformed_avg,rw_mating_avg,brain_w1_rank_avg,hidden_n_avg,hidden_n_max,rw_hazard_avoided_avg,rw_threat_escaped_avg,vib_emit_active_avg,complexity_floor,cppn_nodes_avg,cppn_links_avg,behavioral_entropy,species_count,elite_coverage,sexual_pref_avg,bond_inherit_pref_avg,cluster_size_max,morphogen_max,kin_key_count,speciation_threshold,functional_links_avg,xover_match_frac,xover_count,hidden_n_sel_surv,hidden_n_sel_repro,hidden_n_trans,cppn_nodes_sel_surv,cppn_nodes_sel_repro,cppn_nodes_trans,hidden_n_trans_reinject,cppn_nodes_trans_reinject,reinject_count,brain_cost_avg,regrowth_avg,regrowth_min,regrowth_depleted_frac,speed_cell_avg,speed_centroid_avg,cluster3_mobility_ratio,big_cluster_count,big_cells_frac,big_rot_coh,big_trans_coh,largest_rot_coh,largest_trans_coh,mill_cells_frac,align_gain_avg,align_gain_sel_surv,align_gain_sel_repro,align_gain_trans,pred_gain_energy,pred_drain_energy,births_no_space,age_deaths,intact_cell_ticks,lesion_cell_ticks,intact_births,lesion_births,intact_deaths,lesion_deaths";
 
 /// Sprint 48: versioned binary header pro checkpoint files.
 /// Sprint 66 bump: Cell rozšířen o `cell_id` + `bonds`, BRAIN_OUTPUTS 9→10.
@@ -62,8 +67,10 @@ pub fn write_stats<W: Write>(w: &mut W, world: &World, ticks_per_sec: f64) -> st
             //   bonded_attack_eff, swarm_attack_frac, pack_attack_frac, flank_attack_frac,
             //   maze_active, maze_in_goal_frac, maze_unique_reach_frac, maze_first_reach_total,
             //   …, 0(kin_key_count), speciation_threshold, 0.00(functional_links_avg),
-            //   xover_match_frac, xover_count, 6×Price terms, 2×trans_reinject, reinject_count
-            "{},0,0,0,0,0,0,0,0,0,0,0,0,{},{:.3},0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,{},{},{},0,{},0,0,0,0,0,0,{},{},0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,{},{:.3},0.000,{:.3},0,0.000,0.000,0,0,0,{:.1},{},{},{:.3},0.000,0.000,0.000,0.000,0.000,0.000,0.000,0.000,0.000,{},0.000,0.000,{},0.000000,0.000000,0.0000,0.0000,0.000,0.0000,0.0000,0.00,0.00,0.00,0.00,0.000,0.000,0.000,0.000,0.000,0.000,0.000,0.000,0.0000,0.0000,0.000,0.0000,0.000,0.000,0.000,0.000,0.000,0,0.00,0,0.000,0.000,0.0000,0,0.000,0.000,0.000,0,0,0.0000,0.0000,0,0.0000,0,{:.3},0.00,{:.4},{},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{}",
+            //   xover_match_frac, xover_count, 6×Price terms, 2×trans_reinject, reinject_count,
+            //   brain_cost_avg, 3×regrowth (population-independent), 3×0(mobility),
+            //   7×0(mill), 0(align_gain_avg), 3×Price terms(align_gain), 2×predation energy, births_no_space, age_deaths, 6×lesion tally
+            "{},0,0,0,0,0,0,0,0,0,0,0,0,{},{:.3},0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,{},{},{},0,{},0,0,0,0,0,0,{},{},0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,{},{:.3},0.000,{:.3},0,0.000,0.000,0,0,0,0.000,{:.1},{},{},{:.3},0.000,0.000,0.000,0.000,0.000,0.000,0.000,0.000,0.000,{},0.000,0.000,{},0.000000,0.000000,0.0000,0.0000,0.000,0.0000,0.0000,0.00,0.00,0.00,0.00,0.000,0.000,0.000,0.000,0.000,0.000,0.000,0.000,0.0000,0.0000,0.000,0.0000,0.000,0.000,0.000,0.000,0.000,0,0.00,0,0.000,0.000,0.0000,0,0.000,0.000,0.000,0,0,0.0000,0.0000,0,0.0000,0,{:.3},0.00,{:.4},{},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{},{:.5},{:.4},{:.4},{:.4},0.0000,0.0000,0.0000,0,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,{:.5},{:.5},{:.5},{:.1},{:.1},{},{},{},{},{},{},{},{}",
             world.clock.generation,
             world.foods.len(),
             world.density_factor,
@@ -94,6 +101,23 @@ pub fn write_stats<W: Write>(w: &mut W, world: &World, ticks_per_sec: f64) -> st
             world.price_terms[0].trans_reinject,
             world.price_terms[1].trans_reinject,
             world.reinject_count_gen,
+            brain_cost_avg(world),
+            world.resource.mean(),
+            world.resource.min(),
+            world.resource.frac_below(REGROWTH_DEPLETED_THRESHOLD),
+            world.price_terms[2].sel_surv,
+            world.price_terms[2].sel_repro,
+            world.price_terms[2].trans,
+            world.pred_gain_energy_gen,
+            world.pred_drain_energy_gen,
+            world.births_no_space_gen,
+            world.age_deaths_gen,
+            world.lesion.cell_ticks[0],
+            world.lesion.cell_ticks[1],
+            world.lesion.births[0],
+            world.lesion.births[1],
+            world.lesion.deaths[0],
+            world.lesion.deaths[1],
         );
     }
     let mut spd_sum = 0.0_f64;
@@ -110,6 +134,7 @@ pub fn write_stats<W: Write>(w: &mut W, world: &World, ticks_per_sec: f64) -> st
     let mut spike_count_sum = 0_u64;
     let mut spike_complexity_sum = 0.0_f64;
     let mut spike_total_length_sum = 0.0_f64;
+    let mut spike_gene_length_sum = 0.0_f64;
     // Sprint 126: per-channel emit statistics. ph_emit_sum nahrazen polem
     // (avg + sumsq pro stddev). burst_score = mean ((emit_now - emit_prev)²)
     // — vyšší = víc bursty (vs. continuous emission).
@@ -304,6 +329,12 @@ pub fn write_stats<W: Write>(w: &mut W, world: &World, ticks_per_sec: f64) -> st
         // Sprint 123: per-cell aggregates pro multi-spike observability.
         spike_count_sum += c.phenotype.spike_count as u64;
         spike_total_length_sum += c.phenotype.total_spike_length() as f64;
+        // Genome lengths: the phenotype sum above includes in-life morphing.
+        let gene_n = c.genome.spike_count.min(bioscape::SPIKE_SLOTS as u8) as usize;
+        spike_gene_length_sum += c.genome.spikes[..gene_n]
+            .iter()
+            .map(|s| s.length as f64)
+            .sum::<f64>();
         let active_n = c.phenotype.spike_count.min(bioscape::SPIKE_SLOTS as u8) as usize;
         if active_n > 0 {
             let mut cmplx_sum = 0.0_f64;
@@ -322,15 +353,14 @@ pub fn write_stats<W: Write>(w: &mut W, world: &World, ticks_per_sec: f64) -> st
             ph_burst_sums[ch] += c.burst_accum[ch] as f64;
         }
         atk_emit_sum += c.last_outputs[6].max(0.0) as f64;
-        // Sprint 28 adoption metric: jak silně se používá recurrent state.
-        // Mean |last_hidden| napříč 8 dimenzemi → ∈ [0, 1]. Pokud je ~0,
-        // brain ignoruje paměť (recurrent weights se nepřipojily k hidden);
-        // pokud roste, paměť je aktivně modulovaná.
+        // Sprint 28 adoption metric: mean hidden activity over the active
+        // neurons → ∈ [0, 1]. ~0 means the brain ignores its recurrent state.
+        let hidden_n = c.genome.brain.hidden_n as usize;
         let mut h_abs = 0.0_f64;
-        for &h in c.last_hidden.iter() {
-            h_abs += h.abs() as f64;
+        for &h in c.last_hidden.iter().take(hidden_n) {
+            h_abs += c.genome.neuron_model.activity(h) as f64;
         }
-        recurrent_io_sum += h_abs / BRAIN_RECURRENT as f64;
+        recurrent_io_sum += h_abs / hidden_n.max(1) as f64;
         // Sprint 29 quorum sensing metric: index 13 = local_density input.
         let dens = c.last_inputs[13] as f64;
         density_sum += dens;
@@ -380,7 +410,7 @@ pub fn write_stats<W: Write>(w: &mut W, world: &World, ticks_per_sec: f64) -> st
         let cs = c.cell_state as f64;
         state_sum += cs;
         state_sumsq += cs * cs;
-        if cs > 0.6 {
+        if c.cell_state > ALTRUIST_STATE_THRESHOLD {
             altruist_count += 1;
         }
     }
@@ -483,6 +513,11 @@ pub fn write_stats<W: Write>(w: &mut W, world: &World, ticks_per_sec: f64) -> st
     };
     let spike_total_length_avg = if n > 0 {
         spike_total_length_sum / nf
+    } else {
+        0.0
+    };
+    let spike_gene_length_avg = if n > 0 {
+        spike_gene_length_sum / nf
     } else {
         0.0
     };
@@ -709,6 +744,17 @@ pub fn write_stats<W: Write>(w: &mut W, world: &World, ticks_per_sec: f64) -> st
     } else {
         0.0
     };
+    // S225: mean heritable heading-coupling gain along bonds.
+    let align_gain_avg = if n > 0 {
+        world
+            .cells
+            .iter()
+            .map(|c| c.genome.align_gain as f64)
+            .sum::<f64>()
+            / nf
+    } else {
+        0.0
+    };
     // S213: mean division bond-inheritance gene — tracks whether selection
     // favours heritable multicellularity (1.0 = always inherit, 0.0 = never).
     let bond_inherit_pref_avg = if n > 0 {
@@ -725,10 +771,20 @@ pub fn write_stats<W: Write>(w: &mut W, world: &World, ticks_per_sec: f64) -> st
     // connected component (organism size). `morphogen_max` = deepest interiority
     // reached (cluster compactness proxy).
     let morphogen_max = world.morphogen.values().copied().fold(0.0_f32, f32::max) as f64;
-    let cluster_size_max = largest_bond_cluster(&world.cells) as f64;
+    let cluster_roots = bond_cluster_roots(&world.cells);
+    let cluster_size_max = largest_bond_cluster(&cluster_roots) as f64;
+    let velocities: Vec<[f32; 3]> = world.cells.iter().map(|c| c.velocity).collect();
+    let mobility = mobility_from_clusters(&velocities, &cluster_roots);
+    let positions: Vec<[f32; 3]> = world.cells.iter().map(|c| c.position).collect();
+    let mill = mill_from_clusters(
+        &positions,
+        &velocities,
+        &cluster_roots,
+        [bioscape::WORLD_HALF[0], bioscape::WORLD_HALF[1], 0.0],
+    );
     writeln!(
         w,
-        "{},{},{:.2},{:.3},{:.2},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{:.3},{},{},{:.3},{:.3},{:.3},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.2},{},{},{},{:.3},{},{:.3},{:.2},{:.3},{:.3},{:.3},{:.3},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.2},{:.2},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{:.3},{:.3},{:.3},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.1},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.4},{:.4},{:.4},{:.3},{:.3},{},{:.4},{:.4},{},{:.6},{:.6},{:.4},{:.4},{:.3},{:.4},{:.4},{:.2},{:.2},{:.2},{:.2},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.4},{:.4},{:.3},{:.4},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.2},{},{:.3},{:.3},{:.4},{},{:.3},{:.3},{:.3},{},{},{:.4},{:.4},{:.0},{:.4},{},{:.3},{:.2},{:.4},{},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{}",
+        "{},{},{:.2},{:.3},{:.2},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{:.3},{},{},{:.3},{:.3},{:.3},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.2},{},{},{},{:.3},{},{:.3},{:.2},{:.3},{:.3},{:.3},{:.3},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.2},{:.2},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{:.3},{:.3},{:.3},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.4},{:.1},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.4},{:.4},{:.4},{:.3},{:.3},{},{:.4},{:.4},{},{:.6},{:.6},{:.4},{:.4},{:.3},{:.4},{:.4},{:.2},{:.2},{:.2},{:.2},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.4},{:.4},{:.3},{:.4},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.2},{},{:.3},{:.3},{:.4},{},{:.3},{:.3},{:.3},{},{},{:.4},{:.4},{:.0},{:.4},{},{:.3},{:.2},{:.4},{},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{},{:.5},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.5},{:.5},{:.5},{:.1},{:.1},{},{},{},{},{},{},{},{}",
         world.clock.generation,
         n,
         spd_m,
@@ -822,6 +878,7 @@ pub fn write_stats<W: Write>(w: &mut W, world: &World, ticks_per_sec: f64) -> st
         spike_count_avg,
         spike_complexity_avg,
         spike_total_length_avg,
+        spike_gene_length_avg,
         ticks_per_sec,
         // Sprint 128: cooperative food packet events.
         world.coop_food_solved_gen,
@@ -914,7 +971,44 @@ pub fn write_stats<W: Write>(w: &mut W, world: &World, ticks_per_sec: f64) -> st
         world.price_terms[0].trans_reinject,
         world.price_terms[1].trans_reinject,
         world.reinject_count_gen,
+        brain_cost_avg(world),
+        world.resource.mean(),
+        world.resource.min(),
+        world.resource.frac_below(REGROWTH_DEPLETED_THRESHOLD),
+        mobility.speed_cell_avg,
+        mobility.speed_centroid_avg,
+        mobility.cluster3_mobility_ratio,
+        mill.big_cluster_count,
+        mill.big_cells_frac,
+        mill.big_rot_coh,
+        mill.big_trans_coh,
+        mill.largest_rot_coh,
+        mill.largest_trans_coh,
+        mill.mill_cells_frac,
+        align_gain_avg,
+        world.price_terms[2].sel_surv,
+        world.price_terms[2].sel_repro,
+        world.price_terms[2].trans,
+        world.pred_gain_energy_gen,
+        world.pred_drain_energy_gen,
+        world.births_no_space_gen,
+        world.age_deaths_gen,
+        world.lesion.cell_ticks[0],
+        world.lesion.cell_ticks[1],
+        world.lesion.births[0],
+        world.lesion.births[1],
+        world.lesion.deaths[0],
+        world.lesion.deaths[1],
     )
+}
+
+/// Mean brain-metabolism drain per cell per second over the generation.
+fn brain_cost_avg(world: &World) -> f64 {
+    if world.brain_cost_cell_secs_gen > 0.0 {
+        world.brain_cost_energy_gen / world.brain_cost_cell_secs_gen
+    } else {
+        0.0
+    }
 }
 
 fn xover_match_frac(world: &World) -> f64 {
@@ -924,163 +1018,203 @@ fn xover_match_frac(world: &World) -> f64 {
     world.xover_matched_gen as f64 / world.xover_links_gen as f64
 }
 
-/// Largest connected component over the bond graph (= biggest multicellular
-/// organism). Union-find with path compression; O(N·MAX_BONDS·α).
-fn largest_bond_cluster(cells: &[bioscape::Cell]) -> u32 {
-    let n = cells.len();
+/// Grid cells with resource below this count as depleted (`regrowth_depleted_frac`).
+const REGROWTH_DEPLETED_THRESHOLD: f32 = 0.2;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct Mobility {
+    speed_cell_avg: f64,
+    /// Size-weighted mean over bond clusters (singletons included) of the
+    /// speed of the cluster's mean member velocity.
+    speed_centroid_avg: f64,
+    /// Over clusters of ≥ 3 cells: size-weighted centroid speed divided by
+    /// mean member speed. A cluster spinning in place moves its cells but not
+    /// its centroid (→ 0); pure translation gives 1. 0 without such clusters.
+    cluster3_mobility_ratio: f64,
+}
+
+/// `cluster_of[i]` labels cell `i`'s cluster with an index `< velocities.len()`.
+fn mobility_from_clusters(velocities: &[[f32; 3]], cluster_of: &[usize]) -> Mobility {
+    let n = velocities.len();
+    assert_eq!(cluster_of.len(), n, "one cluster label per cell");
     if n == 0 {
-        return 0;
+        return Mobility::default();
     }
-    let idx: std::collections::HashMap<u64, usize> = cells
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (c.cell_id, i))
-        .collect();
-    let mut parent: Vec<usize> = (0..n).collect();
-    fn find(parent: &mut [usize], mut x: usize) -> usize {
-        while parent[x] != x {
-            parent[x] = parent[parent[x]];
-            x = parent[x];
-        }
-        x
-    }
-    for (i, c) in cells.iter().enumerate() {
-        for bond in c.bonds.iter().flatten() {
-            if let Some(&j) = idx.get(&bond.other_cell_id) {
-                let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
-                if ri != rj {
-                    parent[ri] = rj;
-                }
-            }
+    let norm = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let mut size = vec![0usize; n];
+    let mut vel_sum = vec![[0.0_f64; 3]; n];
+    let mut speed_sum = vec![0.0_f64; n];
+    let mut cell_speed_total = 0.0_f64;
+    for (v, &c) in velocities.iter().zip(cluster_of) {
+        let v = [v[0] as f64, v[1] as f64, v[2] as f64];
+        let speed = norm(v);
+        cell_speed_total += speed;
+        size[c] += 1;
+        speed_sum[c] += speed;
+        for a in 0..3 {
+            vel_sum[c][a] += v[a];
         }
     }
-    let mut sizes = vec![0u32; n];
-    let mut best = 1u32;
-    for i in 0..n {
-        let r = find(&mut parent, i);
-        sizes[r] += 1;
-        best = best.max(sizes[r]);
-    }
-    best
-}
-
-/// Sprint 140: shared mean/stddev reducer for the new per-cell genome
-/// rate columns. Returns `(0.0, 0.0)` for an empty iterator so the empty-
-/// population row stays well-formed.
-fn mean_std<I: IntoIterator<Item = f64>>(it: I) -> (f64, f64) {
-    let mut sum = 0.0_f64;
-    let mut sumsq = 0.0_f64;
-    let mut n = 0_u64;
-    for v in it {
-        sum += v;
-        sumsq += v * v;
-        n += 1;
-    }
-    if n == 0 {
-        return (0.0, 0.0);
-    }
-    let nf = n as f64;
-    let mean = sum / nf;
-    let var = (sumsq / nf - mean * mean).max(0.0);
-    (mean, var.sqrt())
-}
-
-/// Sprint 142 SNN bridge: fraction of (cell, hidden_neuron) pairs whose
-/// final-tick `last_hidden` magnitude crossed the `0.8` saturation
-/// threshold. A passive proxy for "spike events" — high values indicate
-/// the population is running brains near tanh saturation, which is what a
-/// future Izhikevich + STDP path would explicitly model.
-fn saturation_frac(cells: &[Cell]) -> f64 {
-    if cells.is_empty() {
-        return 0.0;
-    }
-    const THRESHOLD: f32 = 0.8;
-    let mut saturated = 0_u64;
-    let mut total = 0_u64;
-    for cell in cells {
-        let h_n = cell.genome.brain.hidden_n as usize;
-        for h in 0..h_n {
-            if cell.last_hidden[h].abs() > THRESHOLD {
-                saturated += 1;
-            }
-            total += 1;
-        }
-    }
-    if total == 0 {
-        0.0
-    } else {
-        saturated as f64 / total as f64
-    }
-}
-
-/// Sprint 140: mean L2 norm of `w1` rows across the population. Each
-/// cell contributes `BRAIN_HIDDEN` row norms; we average over `n_cells ×
-/// BRAIN_HIDDEN` samples. With the S138 synaptic scaling cap at
-/// `W_NORM_CAP = 8.0`, healthy populations sit at `1–4`; saturation toward
-/// the cap signals chronic Hebbian overgrowth.
-fn w1_row_norm_avg(cells: &[Cell]) -> f64 {
-    if cells.is_empty() {
-        return 0.0;
-    }
-    let mut sum = 0.0_f64;
-    let mut count = 0_u64;
-    for cell in cells {
-        let h_n = cell.genome.brain.hidden_n as usize;
-        for row in cell.genome.brain.w1.iter().take(h_n) {
-            let sq: f64 = row.iter().map(|v| (*v as f64) * (*v as f64)).sum();
-            sum += sq.sqrt();
-            count += 1;
-        }
-    }
-    if count == 0 {
-        0.0
-    } else {
-        sum / count as f64
-    }
-}
-
-/// Mean participation ratio (effective rank) of `w1` across the population.
-/// Per cell `PR = (Σ‖rowᵢ‖²)² / Σᵢⱼ(rowᵢ·rowⱼ)²` over the active rows
-/// `[0, hidden_n)` and active columns `[0, BRAIN_INPUTS_SENSORY + hidden_n)`
-/// — dead-zone recurrent slots hold CPPN garbage on fresh cells and would
-/// poison the dot products. The identity `PR = trace(G)² / ‖G‖_F²` for the
-/// Gram matrix `G = W Wᵀ` yields the effective rank from pairwise dot
-/// products alone, no SVD. `PR = 1` ⇒ rank-1 collapse (every hidden neuron
-/// shares one receptive field); `PR → hidden_n` ⇒ fully decorrelated.
-fn w1_effective_rank_avg(cells: &[Cell]) -> f64 {
-    if cells.is_empty() {
-        return 0.0;
-    }
-    let mut sum = 0.0_f64;
-    for cell in cells {
-        let h_n = cell.genome.brain.hidden_n as usize;
-        if h_n == 0 {
+    let mut centroid_weighted = 0.0_f64;
+    let mut big_centroid_weighted = 0.0_f64;
+    let mut big_cell_speed = 0.0_f64;
+    for c in 0..n {
+        if size[c] == 0 {
             continue;
         }
-        let active = BRAIN_INPUTS_SENSORY + h_n;
-        let w1 = &cell.genome.brain.w1;
-        let mut trace = 0.0_f64;
-        let mut frob_sq = 0.0_f64;
-        for i in 0..h_n {
-            let row_i = &w1[i];
-            // Diagonal: G_ii = ‖rowᵢ‖².
-            let g_ii: f64 = row_i[..active]
-                .iter()
-                .map(|v| (*v as f64) * (*v as f64))
-                .sum();
-            trace += g_ii;
-            frob_sq += g_ii * g_ii;
-            // Off-diagonal pairs counted twice (G symmetric).
-            for row_j in w1.iter().take(h_n).skip(i + 1) {
-                let g_ij: f64 = (0..active).map(|k| row_i[k] as f64 * row_j[k] as f64).sum();
-                frob_sq += 2.0 * g_ij * g_ij;
-            }
-        }
-        if frob_sq > 1e-12 {
-            sum += (trace * trace) / frob_sq;
+        // size × |mean velocity| = |Σ velocity|.
+        let weighted = norm(vel_sum[c]);
+        centroid_weighted += weighted;
+        if size[c] >= 3 {
+            big_centroid_weighted += weighted;
+            big_cell_speed += speed_sum[c];
         }
     }
-    sum / cells.len() as f64
+    Mobility {
+        speed_cell_avg: cell_speed_total / n as f64,
+        speed_centroid_avg: centroid_weighted / n as f64,
+        cluster3_mobility_ratio: if big_cell_speed > 0.0 {
+            big_centroid_weighted / big_cell_speed
+        } else {
+            0.0
+        },
+    }
+}
+
+/// Clusters at or above this size count as organisms for the mill diagnostics;
+/// the size-weighted `cluster3_mobility_ratio` is dominated by the many small
+/// clusters, whose uncoordinated motion already scores ~1/sqrt(size).
+const BIG_CLUSTER_MIN: usize = 8;
+/// A big cluster is a "mill" when its members circle the centroid coherently
+/// while the centroid itself barely moves.
+const MILL_ROT_MIN: f64 = 0.6;
+const MILL_TRANS_MAX: f64 = 0.3;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct MillStats {
+    big_cluster_count: usize,
+    /// Share of all cells living in clusters of >= `BIG_CLUSTER_MIN`.
+    big_cells_frac: f64,
+    /// Size-weighted mean over big clusters of |Σ r'×v'| / Σ |r'||v'| with
+    /// r', v' relative to the cluster centroid: rigid spin → 1, random → ~1/sqrt(n).
+    big_rot_coh: f64,
+    /// Size-weighted mean over big clusters of |Σ v| / Σ |v|: translation → 1.
+    big_trans_coh: f64,
+    largest_rot_coh: f64,
+    largest_trans_coh: f64,
+    /// Share of all cells living in big clusters classified as mills.
+    mill_cells_frac: f64,
+}
+
+/// `wrap_half[a]` > 0 marks a toroidal axis; member positions are unwrapped
+/// around the first member before the centroid is taken so a cluster
+/// straddling the seam is not torn in two.
+fn mill_from_clusters(
+    positions: &[[f32; 3]],
+    velocities: &[[f32; 3]],
+    cluster_of: &[usize],
+    wrap_half: [f32; 3],
+) -> MillStats {
+    let n = positions.len();
+    assert_eq!(velocities.len(), n, "one velocity per cell");
+    assert_eq!(cluster_of.len(), n, "one cluster label per cell");
+    if n == 0 {
+        return MillStats::default();
+    }
+    // Ordered by cluster label so equal-size clusters tie-break the same way
+    // in every process; a hash map would make `largest_*` run-dependent.
+    let mut members: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+    for (i, &c) in cluster_of.iter().enumerate() {
+        members.entry(c).or_default().push(i);
+    }
+    let norm = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let unwrap = |a: f32, b: f32, half: f32| -> f64 {
+        let d = (a - b) as f64;
+        if half > 0.0 {
+            let w = 2.0 * half as f64;
+            d - (d / w).round() * w
+        } else {
+            d
+        }
+    };
+    let mut stats = MillStats::default();
+    let mut big_cells = 0usize;
+    let mut rot_weighted = 0.0_f64;
+    let mut trans_weighted = 0.0_f64;
+    let mut mill_cells = 0usize;
+    let mut largest = 0usize;
+    for ids in members.values() {
+        let size = ids.len();
+        if size < BIG_CLUSTER_MIN {
+            continue;
+        }
+        let r0 = positions[ids[0]];
+        let rel: Vec<[f64; 3]> = ids
+            .iter()
+            .map(|&i| {
+                let p = positions[i];
+                [
+                    unwrap(p[0], r0[0], wrap_half[0]),
+                    unwrap(p[1], r0[1], wrap_half[1]),
+                    unwrap(p[2], r0[2], wrap_half[2]),
+                ]
+            })
+            .collect();
+        let vel: Vec<[f64; 3]> = ids
+            .iter()
+            .map(|&i| [velocities[i][0] as f64, velocities[i][1] as f64, velocities[i][2] as f64])
+            .collect();
+        let mut centroid = [0.0_f64; 3];
+        let mut vel_sum = [0.0_f64; 3];
+        let mut speed_sum = 0.0_f64;
+        for (r, v) in rel.iter().zip(&vel) {
+            for a in 0..3 {
+                centroid[a] += r[a] / size as f64;
+                vel_sum[a] += v[a];
+            }
+            speed_sum += norm(*v);
+        }
+        let v_c = [vel_sum[0] / size as f64, vel_sum[1] / size as f64, vel_sum[2] / size as f64];
+        let mut ang = [0.0_f64; 3];
+        let mut ang_max = 0.0_f64;
+        for (r, v) in rel.iter().zip(&vel) {
+            let rp = [r[0] - centroid[0], r[1] - centroid[1], r[2] - centroid[2]];
+            let vp = [v[0] - v_c[0], v[1] - v_c[1], v[2] - v_c[2]];
+            let c = cross(rp, vp);
+            for a in 0..3 {
+                ang[a] += c[a];
+            }
+            ang_max += norm(rp) * norm(vp);
+        }
+        let rot = if ang_max > 0.0 { norm(ang) / ang_max } else { 0.0 };
+        let trans = if speed_sum > 0.0 { norm(vel_sum) / speed_sum } else { 0.0 };
+        stats.big_cluster_count += 1;
+        big_cells += size;
+        rot_weighted += rot * size as f64;
+        trans_weighted += trans * size as f64;
+        if rot >= MILL_ROT_MIN && trans <= MILL_TRANS_MAX {
+            mill_cells += size;
+        }
+        if size > largest {
+            largest = size;
+            stats.largest_rot_coh = rot;
+            stats.largest_trans_coh = trans;
+        }
+    }
+    if big_cells > 0 {
+        stats.big_cells_frac = big_cells as f64 / n as f64;
+        stats.big_rot_coh = rot_weighted / big_cells as f64;
+        stats.big_trans_coh = trans_weighted / big_cells as f64;
+        stats.mill_cells_frac = mill_cells as f64 / n as f64;
+    }
+    stats
 }
 
 /// Sprint 111: aktivní shock summary pro CSV. Vrací `(count, hazard_intensity_max)`,
@@ -1102,74 +1236,6 @@ pub fn shock_summary(world: &World) -> (u32, f64) {
         }
     }
     (count, hazard_max)
-}
-
-/// Sprint 111: Shannon entropy histogramu `cell.last_outputs[6]` (attack signal).
-/// 8 bins na intervalu [-1, 1], hodnoty mimo se clampují. Empty population → 0.0.
-pub fn attack_entropy(cells: &[Cell]) -> f64 {
-    if cells.is_empty() {
-        return 0.0;
-    }
-    const BINS: usize = 8;
-    let mut hist = [0_u64; BINS];
-    for c in cells {
-        let v = c.last_outputs[6].clamp(-1.0, 1.0);
-        let mut idx = ((v + 1.0) * 0.5 * BINS as f32) as usize;
-        if idx >= BINS {
-            idx = BINS - 1;
-        }
-        hist[idx] += 1;
-    }
-    let total = cells.len() as f64;
-    let mut h = 0.0_f64;
-    for &count in hist.iter() {
-        if count == 0 {
-            continue;
-        }
-        let p = count as f64 / total;
-        h -= p * p.log2();
-    }
-    h
-}
-
-/// Sprint 203: normalized base-2 Shannon entropy of a histogram. Divided by
-/// `log2(bins)` so a uniform spread returns 1.0 and a single occupied bin 0.0.
-fn normalized_shannon(hist: &[u64]) -> f64 {
-    let total: u64 = hist.iter().sum();
-    let bins = hist.len();
-    if total == 0 || bins <= 1 {
-        return 0.0;
-    }
-    let t = total as f64;
-    let mut h = 0.0_f64;
-    for &count in hist {
-        if count == 0 {
-            continue;
-        }
-        let p = count as f64 / t;
-        h -= p * p.log2();
-    }
-    h / (bins as f64).log2()
-}
-
-/// Sprint 203: strategy-space diversity — normalized Shannon entropy over a
-/// 4×4×4 grid of (carnivore_score, vertical niche z_norm, vision_fov). 1.0 =
-/// strategies spread across the whole space, 0.0 = monoculture. Complements
-/// the behaviour-signal `attack_entropy` with a genotype-strategy view of how
-/// the population is partitioned across ecological niches.
-fn behavioral_entropy(cells: &[Cell]) -> f64 {
-    if cells.is_empty() {
-        return 0.0;
-    }
-    const B: usize = 4;
-    let mut hist = [0_u64; B * B * B];
-    for c in cells {
-        let carn = bin_unit(c.genome.carnivore_score, B);
-        let zb = bin_unit(vertical_niche_z(c.position, WORLD_HALF), B);
-        let fb = bin_unit(c.genome.vision_fov / std::f32::consts::PI, B);
-        hist[carn * B * B + zb * B + fb] += 1;
-    }
-    normalized_shannon(&hist)
 }
 
 /// Sprint 111: zapíše scheduled shock events do sidecar CSV vedle hlavního

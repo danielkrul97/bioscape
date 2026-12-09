@@ -1,4 +1,4 @@
-use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
+use bevy::diagnostic::DiagnosticsStore;
 use bevy::prelude::*;
 use rustc_hash::FxHashSet;
 
@@ -53,10 +53,7 @@ pub(super) fn update_stats_overlay(
     // every tick.
     sim_world.0.sync_vibration_from_gpu();
 
-    let fps = diagnostics
-        .get(&FrameTimeDiagnosticsPlugin::FPS)
-        .and_then(|d| d.smoothed())
-        .unwrap_or(0.0);
+    let fps = super::diagnostics::average_fps(&diagnostics);
     let speed = if time.is_paused() {
         "paused".to_string()
     } else {

@@ -15,7 +15,11 @@
 /// nezměněné — cell_size_z naroste 6.25 → 12.5, stále jemnější než xy
 /// (cell_size_x=30, cell_size_y≈17), takže thin-world aspect rationale
 /// ze S53 platí dál. Food count auto-scaluje přes `food_target` z_factor.
-pub const WORLD_HALF: [f32; 3] = [960.0, 540.0, 100.0];
+///
+/// z=100 → z=200: room for a water column above the benthos. Only inhabited
+/// when food stays up there (`World::food_sink_rate`); older checkpoints load
+/// with their floor kept, see `Checkpoint::fit_world_height`.
+pub const WORLD_HALF: [f32; 3] = [960.0, 540.0, 200.0];
 
 pub const WORLD_MAP_RES: usize = 64;
 /// Sprint 53: WorldMap z-axis resolution.

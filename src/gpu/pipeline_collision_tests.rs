@@ -8,7 +8,7 @@ use crate::{
     MAX_BONDS_PER_CELL, MAX_COLLISION_CONTACTS_PER_CELL, VELOCITY_CAP_FACTOR, WORLD_HALF,
 };
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use wgpu::util::DeviceExt;
 
 const CS: f32 = GRID_CELL_SIZE;

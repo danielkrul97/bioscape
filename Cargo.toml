@@ -13,6 +13,11 @@ path = "src/lib.rs"
 name = "bioscape"
 path = "src/main.rs"
 
+# stdio MCP bridge Claude Code launches; relays to the renderer's TCP endpoint.
+[[bin]]
+name = "bioscape-mcp"
+path = "src/bin/mcp_bridge.rs"
+
 # Trimmed Bevy feature set: skips `bevy_gilrs` (libudev) and `audio` (alsa)
 # so we don't need system packages for an evolution sim that uses neither.
 [dependencies]
@@ -57,7 +62,7 @@ bevy = { version = "0.20", default-features = false, features = [
     # `tonemapping_luts` pulls in zstd; pick the pure-Rust backend.
     "zstd_rust",
 ] }
-rand = "0.9"
+rand = "0.10"
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -71,19 +76,21 @@ rustc-hash = "2"
 # BRAIN_INPUTS=80 a padded BRAIN_HIDDEN=56.
 wide = "1"
 # Wave N: GPU compute is mandatory — wgpu / bytemuck / pollster no longer
-# gated by the `gpu` feature flag (removed). Pinned to 27 to share a single
+# gated by the `gpu` feature flag (removed). Pinned to 30 to share a single
 # wgpu copy with bevy_render 0.20 (which depends on wgpu 30).
 wgpu = "30"
 bytemuck = { version = "1", features = ["derive"] }
-pollster = "0.4"
+pollster = "1"
 clap = { version = "4", features = ["derive"] }
 bevy_egui = "0.43.1"
-rfd = "0.17"
+# PNG encoding for MCP screenshots; the same version Bevy already builds.
+image = { version = "0.25", default-features = false, features = ["png"] }
+rfd = "0.18"
 # Vibration sonification (renderer-only). `cpal` opens an OS audio stream
 # directly; `fundsp` builds the procedural DSP graph (noise → SVF → pan).
 # Both optional behind the `audio` feature so headless CI can build on boxes
 # without `libasound2-dev`.
-cpal = { version = "0.17", optional = true }
+cpal = { version = "0.18", optional = true }
 fundsp = { version = "0.23", optional = true, default-features = false, features = ["std"] }
 
 [features]
@@ -97,7 +104,7 @@ audio = ["dep:cpal", "dep:fundsp"]
 dev = ["bevy/dynamic_linking"]
 
 [dev-dependencies]
-criterion = { version = "0.5", features = ["html_reports"] }
+criterion = { version = "0.8", features = ["html_reports"] }
 
 [[bench]]
 name = "headless_phases"

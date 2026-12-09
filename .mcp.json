@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "bioscape": {
+      "type": "stdio",
+      "command": "${CLAUDE_PROJECT_DIR:-.}/scripts/bioscape-mcp",
+      "args": []
+    }
+  }
+}
